@@ -1,0 +1,22 @@
+# SKU 台账（通用化三件套之三：换行业=换台账数据）
+inventory:
+  # 两级仓：前店（档口当日量）+ 后仓（市场冻库）
+  warehouses:
+    front: 档口
+    back: 冻库
+  # 档口余量监控：低于 reorder_threshold 触发补货建议
+  skus:
+    - id: SKU001
+      name: 示例商品A
+      unit: 箱
+      reorder_threshold: 10
+      target_stock: 50
+    - id: SKU002
+      name: 示例商品B
+      unit: 袋
+      reorder_threshold: 20
+      target_stock: 100
+  # 盘点方式：VLM 估箱数 + OCR 读标签
+  count_method:
+    vision_prompt: "数一数画面中该商品的包装数量（箱/袋），只输出 JSON：{\"sku_id\": \"...\", \"count\": 数字}。无法确认时输出 {\"sku_id\": \"...\", \"count\": null, \"reason\": \"...\"}"
+    ocr_label_prompt: "读出画面中所有标签上的商品编号和名称，输出 JSON 数组"

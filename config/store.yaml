@@ -1,0 +1,44 @@
+# 门店画像（通用化三件套之一：换行业=换数据，不改代码）
+store:
+  name: "批发档口示例店"
+  industry: wholesale
+  timezone: Asia/Shanghai
+  business_hours:
+    open: "05:00"
+    close: "17:00"
+
+# 考勤（D2 主动式打卡 / D8 时间戳+宽限阈值 / D12 兜底）
+attendance:
+  grace_minutes: 15
+  clock_in_window: ["04:45", "06:30"]
+  clock_out_window: ["17:00", "17:30"]
+  confidence_threshold: 0.75   # 低于此值→pending 人工复核，不自动写考勤
+  low_confidence_action: manual_review
+
+# 员工花名册（参考照片放 assets/roster/，此处登记路径）
+staff:
+  - id: S001
+    name: 员工一
+    reference_photos:
+      - assets/roster/S001_a.jpg
+      - assets/roster/S001_b.jpg
+
+# 通知（D13：飞书纯推送五类卡片，单群颜色区分）
+notify:
+  channel: feishu
+  # webhook URL 走环境变量 FEISHU_WEBHOOK，绝不进仓库
+  announce_throttle_min: 10     # VoxCPM2 播报节流：同类告警 N 分钟内不重复播
+  card_styles:
+    attendance: blue
+    daily_report: indigo
+    alert: red
+    restock: orange
+    review: yellow
+
+# 时段调度（D10：单摄多任务帧流调度）
+schedule:
+  attendance_windows:
+    - ["04:45", "06:30"]
+    - ["17:00", "17:30"]
+  inventory_interval_min: 30    # 营业时段盘点间隔
+  patrol_interval_min: 5        # 夜间巡检抽帧间隔

@@ -29,6 +29,31 @@
 - [板子文档地图.md](./板子文档地图.md) — 松果CAM 官方文档链接总表 + 按模块查阅路线
 - [演示拍摄脚本.md](./演示拍摄脚本.md) — 自测拍摄脚本、采集指标、演示视频分镜
 
+## 项目结构
+
+```
+config/
+  store.yaml        # 门店画像三件套①：营业时间/考勤规则/花名册/调度（通用化：换行业=换数据）
+  rules.yaml        # 三件套②：巡检规则+播报话术（自然语言可配）
+  inventory.yaml    # 三件套③：SKU 台账+补货阈值
+src/
+  clients/
+    minicpm.py      # MAP 平台统一客户端（OpenAI 兼容，能力单出口）
+    feishu.py       # 飞书 webhook 五类卡片推送（D13 纯推送）
+  db.py             # SQLite 台账（D3 本地唯一源，可导出 Excel/CSV）
+  modules/
+    attendance.py   # 模块1 考勤：YOLO 预筛→VLM 比对→置信度分流（normal/pending/abnormal）
+    patrol.py       # 模块2 巡检：规则集逐条判定→告警卡+播报节流
+    ledger.py       # 模块3 单据：OCR→Jev 质检→MiniCPM5 结构化→needs_review 兜底
+    inventory.py    # 模块4 库存：VLM 盘点→阈值比对→补货建议
+scripts/
+  probe_api.py      # D0 探针：板子到手前本机即可逐模型验证连通性
+docs/               # 方案/接口分析/文档地图/拍摄脚本（即本仓根目录四份 .md）
+metrics/            # 自测指标原始记录（提交材料证据链）
+```
+
+**隐私红线**：`data/`（台账库）、`assets/roster/`（人脸底册）、`assets/frames/`（现场帧）已进 .gitignore——本仓公开，生物特征与经营数据永不入库。
+
 ## 时间线
 
 - 2026-12-18 松果CAM 开发板到手（官方免押借用，14 天借用期至 2027-01-01）

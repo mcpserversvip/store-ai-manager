@@ -10,3 +10,9 @@ __pycache__/
 
 # 系统
 .DS_Store
+
+# 隐私红线（本仓公开）：台账库、人脸底册、现场帧永不入库
+data/
+assets/roster/
+assets/frames/
+*.db

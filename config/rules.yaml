@@ -1,0 +1,33 @@
+# 巡检规则集（通用化三件套之二：告警类型+触发条件+播报话术，自然语言可配）
+patrol:
+  # 夜间时段（打烊后）
+  night_rules:
+    - type: person_after_close
+      enabled: true
+      prompt: "图中是否有人？如果有，描述人数、位置和正在做的动作。"
+      level: high
+      announce: "注意，店里有人，请确认是否本店员工"
+    - type: smoke_fire
+      enabled: true
+      prompt: "图中是否有烟雾、明火或焦糊迹象？"
+      level: critical
+      announce: "紧急，检测到烟火迹象，请立即处理"
+    - type: aisle_blocked
+      enabled: true
+      prompt: "通道是否被货物堵塞？"
+      level: medium
+      announce: "通道被堵住了，请及时清理"
+    - type: camera_moved
+      enabled: false   # 依赖 IMU（板子六轴），D0 后验证再启用
+      prompt: ""
+      level: medium
+      announce: "设备被移动，请检查"
+
+  # 营业时段误报抑制：白班期间 person_after_close 不触发
+  business_hours_suppress:
+    - person_after_close
+
+  # 补货告警（与 inventory.yaml 联动）
+  restock_rule:
+    enabled: true
+    announce: "档口余量低于警戒线，请及时从冻库补货"
