@@ -1,0 +1,12 @@
+# 密钥与敏感文件永不入库
+.env
+*.key
+*.pem
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# 系统
+.DS_Store
