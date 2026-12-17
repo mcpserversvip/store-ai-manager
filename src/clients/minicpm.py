@@ -25,9 +25,9 @@ MODELS = {
     "text": "MiniCPM5-15B-A2.5B",
     "ocr": "MiniCPM-OCR-1.0",
     "jev": "MiniCPM-OCR-Jev",
-    # 未接入（待拍板/待核实）：
-    # "realtime": "MiniCPM-o-4.5-Realtime"  # R4 选型待定，烧积分
-    # "tts": "VoxCPM2"                       # endpoint 以平台控制台文档为准
+    "tts": "VoxCPM2",          # POST /v1/audio/speech（2026-12-17 实证 0.6s/48kHz）
+    # 未接入（待拍板）：
+    # "realtime_o45": "MiniCPM-o-4.5-Realtime"   # WSS /v1/realtime；o5-realtime 绑板后确认
 }
 
 _MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
@@ -131,6 +131,52 @@ def jev_score(image_path, candidate_text: str, region: str = "text") -> float:
         return float(item["prob_yes"])
     except (KeyError, IndexError, TypeError, ValueError) as e:
         raise RuntimeError(f"Jev 响应解析失败: {e}；raw={str(msg)[:200]}") from e
+
+
+def tts(text: str, out_path: str = "/tmp/tts_out.wav", timeout: int = 60) -> str:
+    """VoxCPM2 语音生成（官方 endpoint 2026-12-17 实证：POST /v1/audio/speech，0.6s 出 48kHz wav）。
+
+    - 声音描述写文本前括号：如 "(温柔)你好，考勤正常"
+    - SSE 分片：speech.audio.delta 携带 base64 音频，至 speech.audio.done/[DONE]
+    - 克隆：payload 加 ref_audio/ref_text（见社区文档 02-模型API）
+    返回输出文件路径；未收集到音频显式抛错，不静默返回空文件。
+    """
+    import base64
+    payload = {"model": MODELS.get("tts", "VoxCPM2"), "input": text, "stream": True}
+    req = urllib.request.Request(
+        f"{BASE_URL}/audio/speech",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {_api_key()}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        },
+        method="POST",
+    )
+    audio = b""
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                delta = ev.get("delta") or {}
+                b64 = delta.get("audio") or ev.get("audio")
+                if b64:
+                    audio += base64.b64decode(b64)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"TTS HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}") from e
+    if not audio:
+        raise RuntimeError("TTS 未收集到音频分片——检查 endpoint/分片格式")
+    Path(out_path).write_bytes(audio)
+    return out_path
 
 
 def extract_json(out: str):
