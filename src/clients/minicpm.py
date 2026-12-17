@@ -1,17 +1,21 @@
-"""MAP 平台统一客户端（api.modelbest.cn，OpenAI 兼容）——能力单出口。
+"""MAP 平台统一客户端（api.modelbest.cn，OpenAI 兼容 HTTP）——能力单出口。
 
+纯标准库实现（urllib），零第三方依赖：任何 python3 可跑，板端部署也省心。
 模型选型与接口要点见《模型接口分析.md》：
 - 视觉：MiniCPM-V-4.7-1B / 35B-A3B（限时免费）
 - 文本+工具：MiniCPM5-15B-A2.5B
 - OCR：MiniCPM-OCR-1.0（限时免费）；质检：MiniCPM-OCR-Jev（限时免费）
 - TTS：VoxCPM2（endpoint 待 D0 核实，见 probe_api.py）
 """
+from __future__ import annotations  # py3.9 兼容：int | None 注解延迟求值
+
 import base64
 import json
 import os
+import urllib.error
+import urllib.request
 from pathlib import Path
-
-from openai import OpenAI
+from types import SimpleNamespace
 
 BASE_URL = "https://api.modelbest.cn/v1"
 
@@ -28,18 +32,24 @@ MODELS = {
 
 _MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 
-_client = None
+_timeout = 120
+
+# 自动加载仓库根 .env（key 永不进命令行/仓库；.gitignore 已挡）
+_env_file = Path(__file__).resolve().parent.parent.parent / ".env"
+if _env_file.exists():
+    for _line in _env_file.read_text().splitlines():
+        _line = _line.strip()
+        if _line and not _line.startswith("#") and "=" in _line:
+            _k, _v = _line.split("=", 1)
+            os.environ.setdefault(_k.strip(), _v.strip())
 
 
-def client() -> OpenAI:
-    """单例客户端。key 只从环境变量读，永不进仓库（.gitignore 已挡 .env）。"""
-    global _client
-    if _client is None:
-        key = os.environ.get("MAP_API_KEY", "").strip()
-        if not key:
-            raise RuntimeError("MAP_API_KEY 未设置：cp .env.example .env 并填入 platform.modelbest.cn 创建的 key")
-        _client = OpenAI(base_url=BASE_URL, api_key=key, timeout=120)
-    return _client
+def _api_key() -> str:
+    """key 只从环境变量读，永不进仓库（.gitignore 已挡 .env）。"""
+    key = os.environ.get("MAP_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("MAP_API_KEY 未设置：cp .env.example .env 并填入 platform.modelbest.cn 创建的 key")
+    return key
 
 
 def image_data_url(path) -> str:
@@ -49,9 +59,30 @@ def image_data_url(path) -> str:
     return f"data:{mime};base64,{base64.b64encode(p.read_bytes()).decode()}"
 
 
-def chat(model: str, messages: list, **kw):
-    resp = client().chat.completions.create(model=model, messages=messages, **kw)
-    return resp.choices[0].message
+def chat(model: str, messages: list, max_tokens: int | None = 800, **extra):
+    """OpenAI 兼容 POST /chat/completions。返回 SimpleNamespace(content=..., reasoning=...)。
+    max_tokens=None 时不发送该字段（Jev 等分类接口禁止设置）。
+    extra 顶层字段透传（如 minicpm_ocr_jev 配置对象、stream=False）。"""
+    payload = {"model": model, "messages": messages, **extra}
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    req = urllib.request.Request(
+        f"{BASE_URL}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {_api_key()}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", "replace")[:300]
+        raise RuntimeError(f"HTTP {e.code}: {err_body}") from e
+    msg = body["choices"][0]["message"]
+    return SimpleNamespace(content=msg.get("content"), reasoning=msg.get("reasoning"))
 
 
 def ask_vision(prompt: str, image_paths: list, model: str = None, max_tokens: int = 800) -> str:
@@ -63,7 +94,7 @@ def ask_vision(prompt: str, image_paths: list, model: str = None, max_tokens: in
     msg = chat(model, [{"role": "user", "content": content}], max_tokens=max_tokens)
     if not msg.content:
         # 接口分析要点：空 content = 预算被思考吃光或截断，显式报错不静默
-        raise RuntimeError(f"视觉调用返回空 content（finish_reason={msg.refusal or 'unknown'}），加大 max_tokens 或降图片体积")
+        raise RuntimeError(f"视觉调用返回空 content，加大 max_tokens 或降图片体积（原始返回：{str(msg)[:200]}）")
     return msg.content
 
 
@@ -73,24 +104,50 @@ def ocr(image_path, prompt: str = "Text Recognition:", model: str = None) -> str
 
 
 def jev_score(image_path, candidate_text: str, region: str = "text") -> float:
-    """Jev 质检：0~1 质量分。请求体格式以平台文档为准（D0 probe 核实），此处为最佳努力实现。"""
-    payload_text = json.dumps(
-        {"image": image_data_url(image_path), "candidate_text": candidate_text, "region": region},
-        ensure_ascii=False,
+    """Jev 质检（官方格式，2026-12-17 探针实证修正）。
+
+    要点（docs/minicpm_ocr_jev_api_en.md）：
+    - 顶层 minicpm_ocr_jev 配置对象：{"mode":"score","category":"text|formula|table"}
+    - 禁止设置 temperature/top_p/max_tokens/prompt
+    - messages = 原图 image_url + 候选文本 text
+    - 响应 content 是 JSON 字符串：results[0].verdict=="scored" 时 prob_yes 即 0~1 分
+    解析失败/verdict 异常 → 显式抛错，不静默给 0 分（显式失败优于静默降级）。
+    """
+    msg = chat(
+        MODELS["jev"],
+        [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": image_data_url(image_path)}},
+            {"type": "text", "text": candidate_text},
+        ]}],
+        max_tokens=None,
+        minicpm_ocr_jev={"mode": "score", "category": region},
+        stream=False,
     )
-    out = ask_vision(f"对以下 OCR 识别结果打质量分（0~1），只输出 JSON {{\"score\": 数字}}。识别内容：{payload_text}",
-                     [image_path], model=MODELS["jev"], max_tokens=100)
     try:
-        return float(json.loads(out[out.index("{"):out.rindex("}") + 1])["score"])
-    except Exception:
-        return 0.0  # 解析失败按 0 分处理→触发重识别，显式失败优于静默降级
+        j = json.loads(msg.content)
+        item = j["results"][0]
+        if item.get("verdict") != "scored":
+            raise RuntimeError(f"Jev verdict={item.get('verdict')}: {item.get('detail', '')}")
+        return float(item["prob_yes"])
+    except (KeyError, IndexError, TypeError, ValueError) as e:
+        raise RuntimeError(f"Jev 响应解析失败: {e}；raw={str(msg)[:200]}") from e
 
 
 def extract_json(out: str):
-    """从模型输出中抠 JSON（容忍前后废话）。"""
-    s, e = out.find("{"), out.rfind("}")
-    if s == -1 or e <= s:
-        s, e = out.find("["), out.rfind("]")
-    if s == -1 or e <= s:
-        raise ValueError(f"模型输出无 JSON：{out[:200]}")
-    return json.loads(out[s:e + 1])
+    """从模型输出中抠 JSON（容忍 markdown 代码块与前后废话）。
+    先剥 ``` 围栏；再依次尝试最外层 {…} 与 […].
+    12-17 踩坑：数组输出 [{...},{...}] 若只抠 {} 会截成非法片段（Extra data）。"""
+    s = out.strip()
+    if "```" in s:  # 剥 markdown 代码围栏
+        parts = s.split("```")
+        s = parts[1] if len(parts) > 1 else s
+        if s.strip().startswith(("json", "JSON")):
+            s = s.strip()[4:]
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        a, b = s.find(open_ch), s.rfind(close_ch)
+        if a != -1 and b > a:
+            try:
+                return json.loads(s[a:b + 1])
+            except json.JSONDecodeError:
+                continue
+    raise ValueError(f"模型输出无有效 JSON：{out[:200]}")

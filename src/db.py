@@ -1,4 +1,5 @@
 """SQLite 台账（D3：板子本地唯一源，数据不出档口；可导出 Excel）。"""
+from __future__ import annotations  # py3.9 兼容
 import sqlite3
 from pathlib import Path
 

@@ -1,4 +1,5 @@
 """模块2 异常巡检告警（D10 夜巡 5 分钟/帧 + D6 VoxCPM2 播报 + 节流）。"""
+from __future__ import annotations  # py3.9 兼容
 from datetime import datetime
 
 import yaml

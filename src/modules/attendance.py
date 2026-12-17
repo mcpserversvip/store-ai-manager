@@ -5,6 +5,7 @@
   无人/识别失败 → 记 abnormal 事件，不硬猜。
 语音确认段由板端 Harness 麦克风工具触发，本模块只处理视觉判定与入库。
 """
+from __future__ import annotations  # py3.9 兼容
 import json
 from datetime import datetime
 from pathlib import Path

@@ -1,4 +1,5 @@
 """模块4 库存监控（两级仓：档口前店 VLM 估余量 → 低于阈值 → 冻库补货建议）。"""
+from __future__ import annotations  # py3.9 兼容
 from datetime import datetime
 
 import yaml

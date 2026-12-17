@@ -3,6 +3,8 @@
 自定义机器人 webhook 只能推卡片、收不到按钮回调——交互按钮在路线图，
 补录校对走「群里回复文字」通道。webhook URL 走环境变量 FEISHU_WEBHOOK。
 """
+from __future__ import annotations  # py3.9 兼容
+
 import json
 import os
 import urllib.request

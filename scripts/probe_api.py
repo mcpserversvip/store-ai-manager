@@ -13,6 +13,16 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# 自动加载 .env（不依赖 shell export；key 永不进命令行）
+_env = Path(__file__).resolve().parent.parent / ".env"
+if _env.exists():
+    for _line in _env.read_text().splitlines():
+        _line = _line.strip()
+        if _line and not _line.startswith("#") and "=" in _line:
+            _k, _v = _line.split("=", 1)
+            os.environ.setdefault(_k.strip(), _v.strip())
+
 from src.clients import minicpm  # noqa: E402
 
 # 默认测试图：仓库内造一张纯色图即可验证链路（真实质量测试用实测素材）

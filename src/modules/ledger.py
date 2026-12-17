@@ -3,6 +3,7 @@
 D12 同款纪律：Jev 分数低于阈值 → 自动重识别一次 → 仍低分/字段缺失 → needs_review=1
 推飞书补录卡，人工校对后入库。零留空、显式失败优于静默降级。
 """
+from __future__ import annotations  # py3.9 兼容
 import json
 from datetime import datetime
 
@@ -32,15 +33,14 @@ def digitize_page(image_path: str, jev_threshold: float = 0.6,
         score = minicpm.jev_score(image_path, raw)
 
     # MiniCPM5 结构化抽取（免费档主力文本模型）
-    try:
-        out = minicpm.chat(minicpm.MODELS["text"],
-                           [{"role": "user", "content": EXTRACT_PROMPT.format(text=raw)}],
-                           max_tokens=2000)
-        rows = minicpm.extract_json(out.content)
-        if isinstance(rows, dict):
-            rows = rows.get("rows", [])
-    except (ValueError, Exception):
-        rows = []
+    # 注意：prompt 里的 JSON 示例花括号与 .format 冲突——用 replace 不用 format（12-17 踩坑实录）
+    # 抽取失败显式抛错，不吞异常不静默空数组（显式失败优于静默降级）
+    out = minicpm.chat(minicpm.MODELS["text"],
+                       [{"role": "user", "content": EXTRACT_PROMPT.replace("{text}", raw)}],
+                       max_tokens=2000)
+    rows = minicpm.extract_json(out.content)
+    if isinstance(rows, dict):
+        rows = rows.get("rows", [])
 
     needs_review = 1 if (score < jev_threshold or not rows) else 0
     with conn() as c:
