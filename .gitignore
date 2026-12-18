@@ -16,3 +16,5 @@ data/
 assets/roster/
 assets/frames/
 *.db
+# 社区文档快照（无LICENSE，仅本地参考不入库）
+docs/pineacam-docs/
