@@ -66,7 +66,7 @@
 
 - Harness **前台只支持 MiniCPM-o 5**；我们的 key `/v1/models` 实测（12-17）**没有 minicpm-o5-realtime**，只有 o-4.5-Realtime
 - 社区文档称「内测中，参赛者已开通」——但**以绑板后实测为准**：D0 自制程序跑通后再验 Harness 能否启动（401 也可能是凭证无效，先核实绑定和凭证来源）
-- **开通通道已找到（12-20 群资料）**：o5 内测信息收集表 `shrcnwOLizp9YHwI5tQcrWZ64wb`（12-07 发布，用于开通 MiniCPM-o 5 API 权限）——**到板前先填**；权限问题走开白登记表 `shrcnq3BTtUZr90u9wUon7gVWPd`。**404 判定顺序**（官方口径）：先查 `/v1/models`——无 o5=账号/项目授权或模型发布问题，先解决权限；有 o5 但 WSS 失败=再查实时协议/endpoint/残留配置/网关。**勿用 chat/completions 调实时模型**；无 Key 返 401 只证明网关可达不证明模型权限；12-19 凌晨 API 平台压测曾致连不上（当天恢复），演示日避开压测窗口
+- **🎉 实测已开通（12-20，生死线提前突破）**：`scripts/probe_o5.py` 个人 key 直连 o5 WSS **两次 PASS**（模型回「你好，我听到你」/「你好，已收到」）——**无需等绑板、无需填内测表**（12-07 的收集表 `shrcnwOLizp9YHwI5tQcrWZ64wb` 仅程序性确认；且其第 2 题只有 Her Story/BayHack/TechFlow 三个黑客松选项、无火种计划项）。两个关键协议发现：①**`/v1/models` 不显示 ≠ WSS 无权限**（模型列表与实时权限是两套体系，12-17 的「清单无 o5」实测不构成阻塞证据）；②**Unit 必须实时节奏发送（1s/Unit）**——连发只收 kind=listen 永不响应；实时节奏+末 Unit `force_listen:true`+尾部补静音才出 text（文档「用户没说话也要按真实时间发送静音」是硬约束）。剩余验证：Harness 前台（板端凭证）与 video 模式，D0 进行。权限类问题走开白登记表 `shrcnq3BTtUZr90u9wUon7gVWPd`。**404 判定顺序**（官方口径）：先查 `/v1/models`——无 o5 不等于 WSS 不通（见上），WSS 失败再查实时协议/endpoint/残留配置/网关。**勿用 chat/completions 调实时模型**；无 Key 返 401 只证明网关可达不证明模型权限；12-19 凌晨 API 平台压测曾致连不上（当天恢复），演示日避开压测窗口
 - **历史备选，当前不引入 PicoClaw**（Sipeed Go 版轻量智能体，单静态二进制）：
   - 有**定时任务**（缺口①官方解法！）+ 原生 Function Call + MCP + Markdown 记忆
   - `maixcam` 通道自带「检测到人」事件——夜巡触发源的现成方案
