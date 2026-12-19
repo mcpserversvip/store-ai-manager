@@ -66,6 +66,7 @@
 
 - Harness **前台只支持 MiniCPM-o 5**；我们的 key `/v1/models` 实测（12-17）**没有 minicpm-o5-realtime**，只有 o-4.5-Realtime
 - 社区文档称「内测中，参赛者已开通」——但**以绑板后实测为准**：D0 自制程序跑通后再验 Harness 能否启动（401 也可能是凭证无效，先核实绑定和凭证来源）
+- **开通通道已找到（12-20 群资料）**：o5 内测信息收集表 `shrcnwOLizp9YHwI5tQcrWZ64wb`（12-07 发布，用于开通 MiniCPM-o 5 API 权限）——**到板前先填**；权限问题走开白登记表 `shrcnq3BTtUZr90u9wUon7gVWPd`。**404 判定顺序**（官方口径）：先查 `/v1/models`——无 o5=账号/项目授权或模型发布问题，先解决权限；有 o5 但 WSS 失败=再查实时协议/endpoint/残留配置/网关。**勿用 chat/completions 调实时模型**；无 Key 返 401 只证明网关可达不证明模型权限；12-19 凌晨 API 平台压测曾致连不上（当天恢复），演示日避开压测窗口
 - **历史备选，当前不引入 PicoClaw**（Sipeed Go 版轻量智能体，单静态二进制）：
   - 有**定时任务**（缺口①官方解法！）+ 原生 Function Call + MCP + Markdown 记忆
   - `maixcam` 通道自带「检测到人」事件——夜巡触发源的现成方案
@@ -110,3 +111,5 @@
 - **配置坑**：config 走**白名单校验**（字段拼错=初始化失败）；长 system 时 `session.created` 可能延迟十几秒（预填，不是卡死）；`max_spoken_tokens` 默认 24；`decoding_policy` 推荐 constrained_decoding
 - **排障**：握手响应头 `X-Request-Id`（req_xxx）是平台请求号，找官方支持必须带
 - **对我们的意义**：自建 WebSocket 客户端成本高（Unit 节奏+静音补发+帧约束三重实时约束），**优先走板端 Harness 封装**；自建客户端只用于 D0 权限验证（发一段短音频看会话能否建立）。o5 ID 为小写 `minicpm-o5-realtime`，我们 key 的 /v1/models 无此模型——§4 生死线结论不变，以绑板后实测为准
+- **🔴 MiniCPM5 空 tool-call 缺陷（12-20 群资料，影响 E4/Harness 工具链）**：有开发者记录 MiniCPM5-15B-A2.5B 返回 **id/name 为空的 tool-call**，下游写入空 toolCallId 后会话卡死在固定 seq。防御：**解析 FC 结果必须校验 id/name 非空**，空则显式失败转人工（我们的纪律），并保留原始 SSE 帧+X-Request-Id 以区分模型/网关责任
+- **设备独占与 AX_POOL**：摄像头/麦克风/扬声器同时只能一个应用占用；抢占→AX_POOL 错误，严重时触发重启——调试最小预览前完全退出通话/视觉应用（与 pineacam-docs 04 约定一致）
