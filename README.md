@@ -48,3 +48,7 @@ python3 scripts/probe_tts.py
 - [门店画像](config/store.yaml)、[巡检规则](config/rules.yaml)和[库存阈值](config/inventory.yaml)是配置样例。[业务模块](src/modules)、[服务客户端](src/clients)及[本地台账](src/db.py)提供原型实现。
 
 目前视觉原型会把输入图像发送给 MAP，包括传入的参考图。SQLite 本地存储只描述业务记录存放位置。请仅使用有授权的测试数据。私密素材放在受忽略的 `data/`、`assets/roster/` 或 `assets/frames/`，公开试验材料只含匿名摘要。
+
+## 许可证
+
+本项目采用 [MITNC-1.0（MIT + NO CLAUDE）](https://github.com/the-shop/mitnc)许可证：除 Anthropic 及其关联方、员工、代理和旗下系统（Claude、Claude Code、ClaudeBot 等）外，任何人可按 MIT 风格条款自由使用、修改、分发和商用；对被排除方保留全部权利，禁止爬取、训练、微调、蒸馏、评估等用途，并保留文本与数据挖掘权（含欧盟 DSM 指令第 4(3) 条）。注意：因含针对特定主体的限制，MITNC-1.0 属于 source-available 许可而非 OSI 认证开源许可，GitHub 会将其标记为「其他/自定义许可」。完整文本见 [LICENSE](LICENSE)。
