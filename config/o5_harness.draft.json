@@ -1,0 +1,144 @@
+{
+  "_comment": "O5 Harness 配置草稿（2026-12-21）——部署时复制此文件内容到板子 /root/o5_config.json。依据 pineacam-docs 03-CPM-Harness：以 config.example.json 为底改，不要只写几个字段。待主子拍板：①voice 音色 ②前台记忆开关 ③后台委派何时开",
+
+  "version": 1,
+
+  "foregroundMemory": {
+    "enabled": true,
+    "prewarm": true,
+    "switchTokens": 64000,
+    "database": "/root/o5_foreground.sqlite3"
+  },
+
+  "foreground": {
+    "endpoint": "wss://api.modelbest.cn/v1/realtime?model=minicpm-o5-realtime",
+    "apiKey": "",
+    "protocolVersion": "5",
+    "mode": "omni",
+    "omniMode": "video",
+    "queueGate": true,
+    "progressTimeoutSeconds": 60,
+    "ackTimeoutSeconds": 30,
+    "connectTimeoutSeconds": 15,
+    "tlsInsecureSkipVerify": false,
+    "shellPrompt": "",
+    "refAudioSegment": true,
+    "taskPrompt": "你是早市档口的 AI 店长助手，通过松果CAM 服务批发档口的一个早市班次。你的职责：①回答店长关于库存、账目、待核记录的查询——只通过工具获取数据，绝不编造数字；②看到货架画面时可描述所见箱数，与账目比对后提示差异，请店长复点确认；③语音记账属于写操作，必须转交后台委派并在执行前向店长口头复述确认，你不直接写入。说话风格：简短、口语化、适合播报，每次回答不超过两三句；数字必须报清楚（几箱、多少钱）。查不到就说查不到，不要猜。",
+    "initPayload": {},
+    "voice": "builtin:zh-female-calm.wav",
+    "autoStartSession": false
+  },
+
+  "background": {
+    "enabled": false,
+    "endpoint": "",
+    "apiKey": "",
+    "model": "",
+    "timeoutSeconds": 60,
+    "maxConcurrent": 1,
+    "systemPrompt": "返回可以直接口播的简短结论。数字类结论必须给出依据来源。"
+  },
+
+  "audio": {
+    "inputVolume": 85,
+    "outputVolume": 30,
+    "outputSampleRate": 24000,
+    "micGateWhilePlaying": false,
+    "gateTailMs": 200,
+    "residualEchoGuard": false,
+    "micDebugDump": false,
+    "maxSessionMinutes": 0,
+    "echoMode": "swref_axfixed",
+    "echoCancel": true,
+    "nearAgc": true,
+    "echoDebugDump": false,
+    "echoTrace": false,
+    "micDuckWhilePlaying": 1.0,
+    "echoMaxDelayMs": 1000
+  },
+
+  "video": {
+    "enabled": true,
+    "jpegQuality": 60,
+    "width": 512,
+    "height": 384,
+    "hmirror": false,
+    "vflip": false,
+    "fps": 15
+  },
+
+  "log": {
+    "file": "",
+    "level": "info"
+  },
+
+  "tools": {
+    "tavilyApiKey": "",
+    "serperApiKey": "",
+    "braveApiKey": "",
+    "amapApiKey": "",
+    "amapServiceHost": "",
+    "custom": {
+      "http": [
+        {
+          "name": "query_inventory",
+          "description": "查询档口库存：给定 SKU 名称返回账面箱数、阈值与最近盘点时间；不传 SKU 返回全部在管 SKU 概览。只读。",
+          "url": "http://127.0.0.1:8000/tools/inventory",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "sku": { "type": "string", "description": "SKU 名称，可省略" }
+            }
+          },
+          "foreground": true,
+          "background": true
+        },
+        {
+          "name": "query_ledger",
+          "description": "查询手写账目记录：按日期或关键词返回流水条目（时间、品名、数量、金额）。只读。",
+          "url": "http://127.0.0.1:8000/tools/ledger",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "date": { "type": "string", "description": "YYYY-MM-DD，可省略" },
+              "keyword": { "type": "string", "description": "品名关键词，可省略" }
+            }
+          },
+          "foreground": true,
+          "background": true
+        },
+        {
+          "name": "query_pending_reviews",
+          "description": "查询待店长复核的记录（账实差异、OCR 低置信度条目）。只读。",
+          "url": "http://127.0.0.1:8000/tools/pending",
+          "parameters": { "type": "object", "properties": {} },
+          "foreground": true,
+          "background": true
+        }
+      ],
+      "mcp": []
+    }
+  },
+
+  "asr": {
+    "enabled": false,
+    "endpoint": "wss://tts-center.ea.modelbest.co/api/v1/asr/realtime",
+    "apiKey": "",
+    "serviceId": 2,
+    "maxReconnects": 3,
+    "gateWhilePlaying": true
+  },
+
+  "network": {
+    "mode": "wifi",
+    "usbRelay": { "host": "", "portMap": {} },
+    "publicNetwork": false
+  },
+
+  "device": {
+    "label": "zaoshi-ai-manager",
+    "touchVariant": 2,
+    "cameraFeederPath": "",
+    "displayFeederPath": ""
+  }
+}
