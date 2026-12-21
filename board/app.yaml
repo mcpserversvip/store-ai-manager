@@ -1,0 +1,8 @@
+id: zaoshi_manager
+name: Market AI Demo
+name[zh]: 早市店长演示
+version: 0.1.0
+author: Store AI Manager
+desc: Voice queries with a separate demo ledger
+desc[zh]: 只读语音查账，演示数据
+icon: icon.png

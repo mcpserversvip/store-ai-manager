@@ -1,6 +1,6 @@
 """MAP 平台统一客户端（api.modelbest.cn，OpenAI 兼容 HTTP）——能力单出口。
 
-纯标准库实现（urllib），零第三方依赖：任何 python3 可跑，板端部署也省心。
+电脑端使用 urllib，松果 CAM 可复用固件的设备绑定和 MAP SDK。
 模型选型与接口要点见《模型接口分析.md》：
 - 视觉：MiniCPM-V-4.7-1B / 35B-A3B（限时免费）
 - 文本+工具：MiniCPM5-15B-A2.5B
@@ -12,6 +12,8 @@ from __future__ import annotations  # py3.9 兼容：int | None 注解延迟求�
 import base64
 import json
 import os
+import struct
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -33,6 +35,7 @@ MODELS = {
 _MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 
 _timeout = 120
+_FIRMWARE = Path("/maixapp/modelbest/current/apps/map_vision_cam2")
 
 # 自动加载仓库根 .env（key 永不进命令行/仓库；.gitignore 已挡）
 _env_file = Path(__file__).resolve().parent.parent.parent / ".env"
@@ -52,6 +55,24 @@ def _api_key() -> str:
     return key
 
 
+def _device_client():
+    """板上复用原厂 MAP SDK。个人密钥已配置时沿用原有请求方式。"""
+    if os.getenv("MAP_API_KEY", "").strip() or not (_FIRMWARE / "map_demos").is_dir():
+        return None
+    if str(_FIRMWARE) not in sys.path:
+        sys.path.insert(0, str(_FIRMWARE))
+    from map_demos import config, devsig, speech, vision
+    from map_demos.map_http import open_no_redirect
+
+    if (config.relay_enabled() or not config.has_credentials()
+            or vision.chat_url() != BASE_URL + "/chat/completions"):
+        raise RuntimeError("请检查板端 MAP 绑定及网络模式")
+    auth = config.credentials()
+    if auth.signer is None:
+        raise RuntimeError("缺少板端绑定，请检查设备或显式设置 MAP_API_KEY")
+    return SimpleNamespace(auth=auth, sdk=devsig, speech=speech, open=open_no_redirect)
+
+
 def image_data_url(path) -> str:
     """图片 → base64 data URL（接口分析：图片走 image_url 内联）。"""
     p = Path(path)
@@ -66,21 +87,24 @@ def chat(model: str, messages: list, max_tokens: int | None = 800, **extra):
     payload = {"model": model, "messages": messages, **extra}
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
-    req = urllib.request.Request(
-        f"{BASE_URL}/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {_api_key()}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
+    url = f"{BASE_URL}/chat/completions"
+    device = _device_client()
+    if device:
+        signed = device.sdk.build(device.auth.signer, "POST", url, payload=payload,
+                                  api_key=device.auth.api_key)
+        req = urllib.request.Request(signed.url, data=signed.body, headers=signed.headers, method="POST")
+        opener = device.open
+    else:
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Authorization": f"Bearer {_api_key()}",
+                                              "Content-Type": "application/json"},
+                                     method="POST")
+        opener = urllib.request.urlopen
     try:
-        with urllib.request.urlopen(req, timeout=_timeout) as resp:
+        with opener(req, timeout=_timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", "replace")[:300]
-        raise RuntimeError(f"HTTP {e.code}: {err_body}") from e
+        raise RuntimeError(f"MAP HTTP {e.code}") from e
     msg = body["choices"][0]["message"]
     return SimpleNamespace(content=msg.get("content"), reasoning=msg.get("reasoning"))
 
@@ -133,6 +157,26 @@ def jev_score(image_path, candidate_text: str, region: str = "text") -> float:
         raise RuntimeError(f"Jev 响应解析失败: {e}；raw={str(msg)[:200]}") from e
 
 
+def _finish_wav(path):
+    """MAP 流式 PCM 使用未定长度。仅在收到完整文件后补写标准 44 字节头中的占位符。"""
+    path = Path(path)
+    size = path.stat().st_size
+    with path.open("r+b") as f:
+        head = f.read(44)
+        if size <= 44 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+            raise RuntimeError("语音未返回有效 WAV")
+        if (head[12:22] == b"fmt \x10\0\0\0\x01\0" and head[36:40] == b"data"
+                and head[4:8] == head[40:44] == b"\xff" * 4):
+            align = int.from_bytes(head[32:34], "little")
+            if not align or (size - 44) % align:
+                raise RuntimeError("语音 PCM 帧截断")
+            f.seek(4)
+            f.write(struct.pack("<I", size - 8))
+            f.seek(40)
+            f.write(struct.pack("<I", size - 44))
+    return str(path)
+
+
 def tts(text: str, out_path: str = "/tmp/tts_out.wav", timeout: int = 60) -> str:
     """VoxCPM2 语音生成（官方 endpoint 2026-12-17 实证：POST /v1/audio/speech，0.6s 出 48kHz wav）。
 
@@ -141,7 +185,10 @@ def tts(text: str, out_path: str = "/tmp/tts_out.wav", timeout: int = 60) -> str
     - 克隆：payload 加 ref_audio/ref_text（见社区文档 02-模型API）
     返回输出文件路径；未收集到音频显式抛错，不静默返回空文件。
     """
-    import base64
+    device = _device_client()
+    if device:
+        device.speech.synthesize_wav(device.auth.api_key, text, out_path, signer=device.auth.signer)
+        return _finish_wav(out_path)
     payload = {"model": MODELS.get("tts", "VoxCPM2"), "input": text, "stream": True}
     req = urllib.request.Request(
         f"{BASE_URL}/audio/speech",
@@ -176,24 +223,21 @@ def tts(text: str, out_path: str = "/tmp/tts_out.wav", timeout: int = 60) -> str
     if not audio:
         raise RuntimeError("TTS 未收集到音频分片——检查 endpoint/分片格式")
     Path(out_path).write_bytes(audio)
-    return out_path
+    return _finish_wav(out_path)
 
 
 def extract_json(out: str):
-    """从模型输出中抠 JSON（容忍 markdown 代码块与前后废话）。
-    先剥 ``` 围栏；再依次尝试最外层 {…} 与 […].
-    12-17 踩坑：数组输出 [{...},{...}] 若只抠 {} 会截成非法片段（Extra data）。"""
+    """保留最外层数组或对象，容忍围栏和普通文字，拒绝截断或拼接的结果。"""
+    if not isinstance(out, str):
+        raise ValueError("模型未返回 JSON 文本")
     s = out.strip()
-    if "```" in s:  # 剥 markdown 代码围栏
-        parts = s.split("```")
-        s = parts[1] if len(parts) > 1 else s
-        if s.strip().startswith(("json", "JSON")):
-            s = s.strip()[4:]
-    for open_ch, close_ch in (("{", "}"), ("[", "]")):
-        a, b = s.find(open_ch), s.rfind(close_ch)
-        if a != -1 and b > a:
-            try:
-                return json.loads(s[a:b + 1])
-            except json.JSONDecodeError:
-                continue
-    raise ValueError(f"模型输出无有效 JSON：{out[:200]}")
+    if "```" in s:
+        s = s.split("```", 2)[1].strip()
+        if s[:4].lower() == "json":
+            s = s[4:].strip()
+    # 不从坏数组中截取内部的某一行，否则可能把残缺的账页当完整单据。
+    start = next((i for i, char in enumerate(s) if char in "[{"), None)
+    if start is None:
+        raise ValueError("模型输出无 JSON 对象或数组")
+    end = max(s.rfind("}"), s.rfind("]"))
+    return json.loads(s[start:end + 1])
