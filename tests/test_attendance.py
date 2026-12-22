@@ -1,10 +1,11 @@
 """主动签到/签退的离线回归。只使用临时库、合成工号和模拟硬件。"""
+import io
 import json
 import subprocess
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -38,6 +39,13 @@ class AttendanceTest(unittest.TestCase):
 
     def missing(self, clock="06:30", direction="in"):
         return att.missing_punches(direction, now=at(clock), roster=ROSTER)
+
+    def count(self, table):
+        # 尝试表只在出现异常时惰性创建；表不存在即零写入。
+        with closing(db.conn()) as c:
+            names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            return 0 if table not in names else c.execute(
+                f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
     def test_windows_grace_and_duplicate(self):
         for clock in ("04:44:59", "06:30", "16:59:59", "17:30"):
@@ -160,6 +168,119 @@ class AttendanceTest(unittest.TestCase):
         self.assertEqual(row["status"], "late")
         query = cmd + ["missing", "--direction", "in", "--at", "2026-12-22T06:30:00"]
         self.assertEqual(json.loads(subprocess.check_output(query + demo))["recorded"], ["S001"])
+
+    def test_acceptance_sequence_fresh_databases(self):
+        # K01 验收：独立库分别跑首次 04:45、05:15:00、05:15:01 → normal、normal、late
+        for clock, expected in (("04:45:00", "normal"), ("05:15:00", "normal"), ("05:15:01", "late")):
+            with TemporaryDirectory() as folder:
+                path = Path(folder) / "fresh.db"
+                with patch.object(db, "DB_PATH", path):
+                    result = self.punch(clock)
+                    self.assertEqual(result["status"], expected, clock)
+                    self.assertTrue(result["recorded"])
+                    self.assertEqual(self.count("attendance"), 1)
+                    self.assertEqual(self.count("attendance_attempts"), 0)
+
+    def test_missing_query_after_open_window(self):
+        # K01 验收：06:30 查缺卡——已签到入列，未签到列缺卡，待核为空
+        self.assertEqual(self.punch("04:45:00")["status"], "normal")
+        report = self.missing("06:30:00")
+        self.assertTrue(report["due"])
+        self.assertEqual(report["recorded"], ["S001"])
+        self.assertEqual(report["missing"], ["S002"])
+        self.assertEqual(report["pending"], [])
+
+    def test_clock_out_bounds_and_one_each(self):
+        # K01 验收：17:00 起签退、17:30 结束；签到签退各一条；重复返回同一 ID
+        self.assertEqual(self.punch("04:45:00")["direction"], "in")
+        first_out = self.punch("17:00:00")
+        self.assertEqual((first_out["direction"], first_out["recorded"]), ("out", True))
+        again = self.punch("17:10:00")
+        self.assertTrue(again["duplicate"])
+        self.assertFalse(again["recorded"])
+        self.assertEqual(again["id"], first_out["id"])
+        self.assertEqual(self.punch("17:29:59", staff_id="S002")["direction"], "out")
+        self.assertEqual(self.punch("17:30:00", staff_id="S002")["reason"], "outside_window")
+        with closing(db.conn()) as c:
+            rows = c.execute("SELECT staff_id, direction, COUNT(*) AS n FROM attendance "
+                             "GROUP BY staff_id, direction ORDER BY staff_id, direction").fetchall()
+            attempts = c.execute("SELECT staff_id, reason FROM attendance_attempts").fetchall()
+        self.assertEqual([(r["staff_id"], r["direction"], r["n"]) for r in rows],
+                         [("S001", "in", 1), ("S001", "out", 1), ("S002", "out", 1)])
+        self.assertEqual([(a["staff_id"], a["reason"]) for a in attempts],
+                         [("S002", "outside_window")])
+
+    def test_camera_request_vs_execution_vs_not_triggered(self):
+        # K01 执行字段：区分请求相机、实际执行检测和未触发；花名册底册零读取
+        with patch.object(att, "yolo_precheck", return_value=True) as cam, \
+             patch.object(att, "_cloud_candidate") as cloud:
+            self.assertEqual(self.punch("12:00", use_camera=True)["reason"], "outside_window")
+            cam.assert_not_called()  # 窗外：请求了相机但未触发检测
+            self.assertEqual(self.punch("05:00", staff_id="ghost", use_camera=True)["reason"],
+                             "unknown_staff")
+            cam.assert_not_called()  # 未知工号：未触发
+            result = self.punch("05:00", use_camera=True)
+            self.assertEqual((result["status"], result["recorded"]), ("normal", True))
+            cam.assert_called_once()  # 窗内 + 在册：实际执行检测
+            cloud.assert_not_called()  # 身份候选从未被调用 → 不读花名册底册
+            self.assertIsNone(result["frame_path"])  # 不落图
+            with closing(db.conn()) as c:
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM attendance_attempts").fetchone()[0], 2)
+
+    def test_multi_person_detection_not_recorded(self):
+        # K01 反例：YOLO 检出多人 → 在场未知，不加正式行，尝试表留痕
+        import src.camera
+        fake = Mock()
+        person = SimpleNamespace(class_id=0)
+        detector = fake.nn.YOLO11.return_value
+        detector.labels = ["person"]
+        detector.detect.side_effect = [[person, person], [person, person]]
+        with patch.dict(sys.modules, {"maix": fake}), \
+             patch.object(src.camera, "_BUSY", self.folder / "busy"):
+            result = self.punch(use_camera=True)
+        self.assertEqual(result["reason"], "presence_unknown")
+        self.assertFalse(result["recorded"])
+        with closing(db.conn()) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM attendance").fetchone()[0], 0)
+            self.assertEqual([r["reason"] for r in c.execute(
+                "SELECT reason FROM attendance_attempts")], ["presence_unknown"])
+        self.assertFalse((self.folder / "busy").exists())
+
+    def test_cli_presence_source_and_default_db_rejection(self):
+        # K01 反例：--at 指向当前默认库拒绝；--present 标 manual；--camera 标 yolo；
+        # 窗外 presence_source 存在也不判成功。每例独立库，检测一律 mock，不触真实硬件。
+        from scripts import attendance as cli
+        # 1) --at + 当前 DB_PATH → 拒绝，exit 2（parser.error 在改库前触发）
+        err = io.StringIO()
+        with redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.main(["punch", "S001", "--confirm", "--present",
+                          "--at", "2026-12-22T05:00:00", "--db", str(self.path)])
+        self.assertEqual(ctx.exception.code, 2)
+        # 2) --present → presence_source=manual，窗内正常入账
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.main(["punch", "S001", "--present", "--confirm",
+                      "--at", "2026-12-22T05:00:00", "--db", str(self.folder / "cli1.db")])
+        row = json.loads(out.getvalue())
+        self.assertEqual((row["presence_source"], row["recorded"], row["status"]),
+                         ("manual", True, "normal"))
+        # 3) --camera → presence_source=yolo，mock 检测下正常入账
+        out = io.StringIO()
+        with patch.object(att, "yolo_precheck", return_value=True), redirect_stdout(out):
+            cli.main(["punch", "S001", "--camera", "--confirm",
+                      "--at", "2026-12-22T05:00:00", "--db", str(self.folder / "cli2.db")])
+        row = json.loads(out.getvalue())
+        self.assertEqual((row["presence_source"], row["recorded"]), ("yolo", True))
+        # 4) 窗外：presence_source 仍是 yolo，但不入正式记录，且相机未触发
+        out = io.StringIO()
+        with patch.object(att, "yolo_precheck") as cam, redirect_stdout(out):
+            cli.main(["punch", "S001", "--camera", "--confirm",
+                      "--at", "2026-12-22T12:00:00", "--db", str(self.folder / "cli3.db")])
+        row = json.loads(out.getvalue())
+        self.assertEqual((row["reason"], row["recorded"], row["presence_source"]),
+                         ("outside_window", False, "yolo"))
+        cam.assert_not_called()
 
 
 if __name__ == "__main__":
