@@ -43,6 +43,16 @@ TESTS = (
     "docs/examples/replay_restock.py", "docs/examples/replay_stall.py",
 )
 DEFAULT_MANIFEST = (("runtime", RUNTIME), ("test", TESTS))
+# 候选 X（实验）增量：核心 K 之外的实验模块（V02；候选 X 白名单相对 B02 的 delta）
+LAB_RUNTIME = (
+    "src/jobs.py", "src/capture_worker.py", "src/lab_tools.py",
+    "board/lab.py", "config/o5_lab.json",
+)
+LAB_TESTS = (
+    "tests/test_camera_owner.py", "tests/test_jobs.py", "tests/test_capture_worker.py",
+    "tests/test_lab_tools.py", "tests/test_lab_entry.py",
+)
+CANDIDATE_X_MANIFEST = (("runtime", RUNTIME + LAB_RUNTIME), ("test", TESTS + LAB_TESTS))
 
 # 硬红线：与 .gitignore 的密钥与隐私规则对齐，永不进包
 FORBIDDEN_NAMES = {".env"}
@@ -97,15 +107,19 @@ def _source_head(base: Path) -> str:
         return "unknown"
 
 
-def build(out, manifest=None, base=_ROOT) -> dict:
-    """构建候选包。两次空目录构建产出逐字节一致的 SHA256SUMS 与 MANIFEST.json。"""
+def build(out, manifest=None, base=_ROOT, candidate="K") -> dict:
+    """构建候选包。两次空目录构建的 SHA256SUMS 与 MANIFEST.json 逐字节一致。
+
+    candidate：K=核心保底（内建全清单），X=实验（K + 实验模块增量）。
+    """
     out = Path(out)
     if out.exists():
         raise BuildError(f"目标目录已存在，拒绝覆盖：{out}")
     if not out.parent.is_dir():
         raise BuildError(f"目标目录不存在：{out.parent}")
     if manifest is None:
-        entries = [(kind, rel) for kind, rels in DEFAULT_MANIFEST for rel in rels]
+        chosen = CANDIDATE_X_MANIFEST if candidate == "X" else DEFAULT_MANIFEST
+        entries = [(kind, rel) for kind, rels in chosen for rel in rels]
     else:
         entries = [(_classify(rel), rel) for rel in load_manifest(manifest)]
     entries.sort(key=lambda item: (item[0], item[1]))  # 排序保证清单顺序与构建一致
@@ -123,7 +137,8 @@ def build(out, manifest=None, base=_ROOT) -> dict:
         (out / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
         (out / "MANIFEST.json").write_text(json.dumps(
             {"runtime": sections["runtime"], "test": sections["test"],
-             "source": _source_head(base)}, ensure_ascii=False, indent=2) + "\n",
+             "candidate": candidate, "source": _source_head(base)},
+            ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8")
     except BaseException:
         shutil.rmtree(out, ignore_errors=True)  # 只清本次产物
@@ -138,9 +153,11 @@ def main(argv=None) -> int:
     parser.add_argument("--out", required=True, type=Path, help="新候选目录；既有目标直接拒绝")
     parser.add_argument("--manifest", type=Path,
                         help="核准路径表（一行一个相对路径）；缺省用内置全量清单")
+    parser.add_argument("--candidate", choices=("K", "X"), default="K",
+                        help="K=核心保底，X=实验（K + 实验模块增量）")
     args = parser.parse_args(argv)
     try:
-        result = build(args.out, manifest=args.manifest)
+        result = build(args.out, manifest=args.manifest, candidate=args.candidate)
     except BuildError as exc:
         print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False),
               file=sys.stderr)
