@@ -23,6 +23,8 @@ from src.camera import camera_session
 
 def _camera_frame(target: Path) -> str:
     with camera_session() as cam:
+        if hasattr(cam, "skip_frames"):
+            cam.skip_frames(20)  # 等待 MaixCAM AE/AWB 收敛，避免首帧过曝
         jpeg = cam.read().to_jpeg(90).to_bytes()
     if not jpeg:
         raise RuntimeError("相机未返回图像")

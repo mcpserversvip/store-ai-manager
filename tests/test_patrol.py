@@ -142,6 +142,7 @@ class PatrolTest(unittest.TestCase):
 
         self.vision.side_effect = vision
         self.assertEqual(patrol.check_once(capture, now=NIGHT)["status"], "clear")
+        cam.skip_frames.assert_called_once_with(20)
         cam.read.side_effect = RuntimeError()
         self.assertEqual(patrol.check_once(capture, now=NIGHT)["status"], "unknown")
         self.assertEqual(cam.close.call_count, 2)
