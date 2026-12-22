@@ -223,6 +223,8 @@ def yolo_precheck(frame_path: str | None = None) -> bool | None:
     from src.camera import camera_session
 
     with camera_session(detector.input_width(), detector.input_height(), detector.input_format()) as cam:
+        if hasattr(cam, "skip_frames"):
+            cam.skip_frames(20)  # 等待 MaixCAM AE 收敛，避免首帧过曝导致双帧不一致
         first = exactly_one(cam.read())
         second = exactly_one(cam.read())
         return first if first is second else None
