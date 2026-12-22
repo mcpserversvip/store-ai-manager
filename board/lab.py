@@ -127,9 +127,11 @@ def main(argv=None) -> int:
 
     def run_wrapper(config_path, mode, log_path, ledger_path, server_address):
         # 生产包装器读配置里的工具 URL（端口 8001），server_address 仅测试替身使用
+        # 原生 o5-harness-rs 仅接受 audio/omni/video，分时(split)下以纯音频(audio)启动
+        wrapper_mode = "audio" if mode == "split" else mode
         os.environ["O5_HARNESS_CONFIG"] = config_path
         os.chdir(APP)
-        sys.argv = [str(APP / "main.py"), "--config", config_path, "--mode", mode,
+        sys.argv = [str(APP / "main.py"), "--config", config_path, "--mode", wrapper_mode,
                     "--log-file", log_path]
         runpy.run_path(str(APP / "main.py"), run_name="__main__")
 
