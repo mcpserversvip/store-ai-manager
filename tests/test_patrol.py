@@ -174,6 +174,87 @@ class PatrolTest(unittest.TestCase):
         self.assertIn("缺少", json.loads(output.getvalue())["detail"])
         self.assertEqual(self.vision.call_count, 1)
 
+    def test_exact_second_shift_boundaries(self):
+        # N01 验收：17:29:59 与次日 04:45:00 抑制，相机与模型调用均为 0
+        capture = Mock(return_value="image.jpg")
+        for moment in (NIGHT.replace(hour=17, minute=29, second=59),
+                       datetime(2026, 12, 22, 4, 45, 0)):
+            self.assertEqual(patrol.check_once(capture, now=moment)["status"], "suppressed")
+        capture.assert_not_called()
+        self.vision.assert_not_called()
+        self.assertFalse(db.DB_PATH.exists())
+        # 17:30:00 整点进入闭店班次
+        self.vision.side_effect = [NO]
+        r = patrol.check_once(iter(["1.jpg"]).__next__, now=NIGHT.replace(hour=17, minute=30))
+        self.assertEqual((r["status"], r["night"]), ("clear", "2026-12-21"))
+        # 04:44:59 仍属前一晚班次
+        self.vision.side_effect = [NO]
+        r = patrol.check_once(iter(["1.jpg"]).__next__, now=datetime(2026, 12, 22, 4, 44, 59))
+        self.assertEqual((r["status"], r["night"]), ("clear", "2026-12-21"))
+
+    def test_acceptance_sequence_single_night(self):
+        # N01 验收：同库跑 clear、双真、双真、unknown、双真、clear、双真
+        # → 状态依次 clear、alert、ongoing、unknown、ongoing、clear、alert，正式告警 2 条
+        steps = [[NO], [YES, YES], [YES, YES], [TimeoutError("timeout")],
+                 [YES, YES], [NO], [YES, YES]]
+        expected = ["clear", "alert", "ongoing", "unknown", "ongoing", "clear", "alert"]
+        frames, counts, rows = [], [], []
+
+        def capture():
+            frames.append(str(len(frames)))
+            return frames[-1]
+
+        for outputs in steps:
+            before = len(frames)
+            self.vision.side_effect = outputs
+            rows.append(patrol.check_once(capture, now=NIGHT))
+            counts.append(len(frames) - before)
+        self.assertEqual([r["status"] for r in rows], expected)
+        self.assertEqual(counts, [1, 2, 2, 1, 2, 1, 2])  # 每步采集与模型调用次数
+        self.assertEqual(self.vision.call_count, 11)
+        checks = self._read("SELECT * FROM patrol_checks ORDER BY id")
+        self.assertEqual(len(checks), 7)
+        self.assertEqual({r["night"] for r in checks}, {"2026-12-21"})
+        alerts = self._read("SELECT * FROM alerts")
+        self.assertEqual(len(alerts), 2)
+        self.assertNotEqual(alerts[0]["id"], alerts[1]["id"])
+        # 仅第 2、7 步落正式告警；ongoing/unknown/clear 不占告警号
+        self.assertEqual([r["alert_id"] for r in checks],
+                         [None, alerts[0]["id"], None, None, None, None, alerts[1]["id"]])
+        # unknown 可追踪：原因落 detail，且不复位持续事件（第 5 步仍 ongoing）
+        self.assertIn("TimeoutError", checks[3]["detail"])
+        self.card.assert_not_called()
+        self.player.assert_not_called()
+
+    def test_persistent_event_crosses_midnight(self):
+        # 23:00 告警后跨午夜：次日 03:00 仍属同一闭店班次 → ongoing，04:00 空场才复位
+        self.vision.side_effect = [YES, YES]
+        a = patrol.check_once(iter(["1.jpg", "2.jpg"]).__next__, now=datetime(2026, 12, 21, 23, 0))
+        self.assertEqual((a["status"], a["night"]), ("alert", "2026-12-21"))
+        self.vision.side_effect = [YES, YES]
+        b = patrol.check_once(iter(["1.jpg", "2.jpg"]).__next__, now=datetime(2026, 12, 22, 3, 0))
+        self.assertEqual((b["status"], b["night"]), ("ongoing", "2026-12-21"))
+        self.vision.side_effect = [NO]
+        c = patrol.check_once(iter(["1.jpg"]).__next__, now=datetime(2026, 12, 22, 4, 0))
+        self.assertEqual((c["status"], c["night"]), ("clear", "2026-12-21"))
+        self.assertEqual(len(self._read("SELECT * FROM alerts")), 1)
+
+    def test_same_file_cannot_act_as_two_frames(self):
+        # N01 反例：同一文件作两帧不发告警——去重后只采集一次，结果 unknown
+        self.vision.side_effect = [YES]
+        self.assertEqual(patrol.check_frame("a.jpg", True, confirm_path="./a.jpg"), [])
+        self.assertEqual(self.vision.call_count, 1)
+        self.assertFalse(self._read("SELECT * FROM alerts"))
+
+    def test_only_entry_rule_consulted(self):
+        # N01 反例：不扩展到烟火检测——只读 person_after_close，其余规则保持关闭
+        self.assertEqual(patrol._EVENT, "person_after_close")
+        self.assertEqual(patrol._rule()["type"], "person_after_close")
+        rules = patrol._config("rules.yaml")["patrol"]["night_rules"]
+        for rule in rules:
+            if rule["type"] != "person_after_close":
+                self.assertFalse(rule["enabled"], rule["type"])
+
 
 if __name__ == "__main__":
     unittest.main()
