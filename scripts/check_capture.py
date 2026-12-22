@@ -49,10 +49,13 @@ def probe(width: int, height: int, repeat: int, out) -> list:
         for index in range(1, repeat + 1):
             started = time.monotonic()
             with camera_session(width, height) as cam:
+                if hasattr(cam, "skip_frames"):
+                    cam.skip_frames(20)
                 frame = cam.read()
                 if frame is None:
                     raise ValueError("相机返回空帧")
-                measured_w, measured_h = frame.width, frame.height
+                measured_w = frame.width() if callable(frame.width) else frame.width
+                measured_h = frame.height() if callable(frame.height) else frame.height
                 captured = time.monotonic()
                 jpeg = frame.to_jpeg(90).to_bytes()
             finished = time.monotonic()  # with 退出即释放：close 与 busy 清理已在 camera_session 内完成
