@@ -162,16 +162,15 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(calls, [])  # 相机不可用 → 识别从未调用，无假成功
 
     def test_queue_full_rejects_without_submitting(self):
-        # 反例：队列满——拒绝、不产生假成功、零新增落表；不同类不受同类限长影响
-        self._start(patch.object(capture_worker, "MAX_QUEUED_PER_KIND", 2))
-        for n in range(2):
-            capture_worker.enqueue(self.conn, f"REQ-Q{n}", "receipt", {"n": n})
+        # 反例：队列满——同类最多一项等待（契约「同类最多一项等待，队满明确拒绝」），
+        # 超出拒绝、不产生假成功、零新增落表；不同类不受同类限长影响
+        capture_worker.enqueue(self.conn, "REQ-Q0", "receipt", {"n": 0})
         with self.assertRaises(capture_worker.WorkerError):
-            capture_worker.enqueue(self.conn, "REQ-OVER", "receipt", {"n": 9})
+            capture_worker.enqueue(self.conn, "REQ-Q1", "receipt", {"n": 1})
         capture_worker.enqueue(self.conn, "REQ-SHELF", "shelf", {})  # 另一类不受影响
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 3)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 2)
         self.assertEqual(self.conn.execute(
-            "SELECT COUNT(*) FROM jobs WHERE request_id='REQ-OVER'").fetchone()[0], 0)
+            "SELECT COUNT(*) FROM jobs WHERE request_id='REQ-Q1'").fetchone()[0], 0)
         # 同号重放不受限长影响（返回原任务，不重复入队）
         replay = capture_worker.enqueue(self.conn, "REQ-Q0", "receipt", {"n": 0})
         self.assertTrue(replay["replayed"])
@@ -204,30 +203,43 @@ class WorkerTest(unittest.TestCase):
 
     def test_active_request_claimed_first_then_fifo(self):
         # 执行：优先主动请求，同级按入队顺序；队列空返回 None
-        bg1 = capture_worker.enqueue(self.conn, "REQ-BG1", "receipt", {})
-        ac = capture_worker.enqueue(self.conn, "REQ-AC", "receipt", {}, active=True)
-        bg2 = capture_worker.enqueue(self.conn, "REQ-BG2", "shelf", {})
-        images = iter([b"\xff\xd81", b"\xff\xd82", b"\xff\xd83"])
+        # 契约「同类最多一项等待」：每类至多一项等待、异类可共存。
+        # 关键：主动任务后入队（seq 更大）——纯 FIFO 下它会后排，只有「主动优先」才让它先被认领，
+        # 故移除 ORDER BY active DESC 会被本测试捕获（二轮复核变异修复：此前主动任务先入队致断言空转）。
+        bg = capture_worker.enqueue(self.conn, "REQ-BG", "shelf", {})                 # 非主动 seq1
+        ac = capture_worker.enqueue(self.conn, "REQ-AC", "receipt", {}, active=True)  # 主动 seq2（后入队）
+        images = iter([b"\xff\xd81", b"\xff\xd82", b"\xff\xd83", b"\xff\xd84"])
 
         def collector(size):
             return next(images)
 
         order = []
-        capture_worker.claim_next(self.conn, collector, lambda i: order.append(i) or {"ok": True})
-        self.assertEqual(jobs.get(self.conn, ac["job_id"])["state"], "succeeded")  # 主动优先
-        capture_worker.claim_next(self.conn, collector, lambda i: order.append(i) or {"ok": True})
-        self.assertEqual(jobs.get(self.conn, bg1["job_id"])["state"], "succeeded")  # 同级按序
-        capture_worker.claim_next(self.conn, collector, lambda i: order.append(i) or {"ok": True})
+
+        def rec(image):
+            order.append(image)
+            return {"ok": True}
+
+        capture_worker.claim_next(self.conn, collector, rec)
+        # 主动优先：seq2 的主动 receipt 抢在 seq1 非主动 shelf 之前——纯 FIFO 会先认领 shelf
+        self.assertEqual(jobs.get(self.conn, ac["job_id"])["state"], "succeeded")
+        self.assertEqual(jobs.get(self.conn, bg["job_id"])["state"], "queued")  # 非主动未被提前认领
+        capture_worker.claim_next(self.conn, collector, rec)
+        self.assertEqual(jobs.get(self.conn, bg["job_id"])["state"], "succeeded")
+        # 同级（均非主动）按入队顺序：receipt(seq3) 先于 shelf(seq4)
+        bg1 = capture_worker.enqueue(self.conn, "REQ-BG1", "receipt", {})
+        bg2 = capture_worker.enqueue(self.conn, "REQ-BG2", "shelf", {})
+        capture_worker.claim_next(self.conn, collector, rec)
+        self.assertEqual(jobs.get(self.conn, bg1["job_id"])["state"], "succeeded")
+        capture_worker.claim_next(self.conn, collector, rec)
         self.assertEqual(jobs.get(self.conn, bg2["job_id"])["state"], "succeeded")
-        self.assertEqual(order, [b"\xff\xd81", b"\xff\xd82", b"\xff\xd83"])
-        self.assertIsNone(capture_worker.claim_next(self.conn, collector,
-                                                    lambda i: {"ok": True}))
+        self.assertEqual(order, [b"\xff\xd81", b"\xff\xd82", b"\xff\xd83", b"\xff\xd84"])
+        self.assertIsNone(capture_worker.claim_next(self.conn, collector, rec))
 
     def test_restart_lost_task_not_reshoot_but_queued_continues(self):
         # 验收：进程重启不偷偷重新拍摄——认领后「死亡」的任务保持 running 待核，
         # 从未执行的 queued 任务仍可被正常认领
         job = capture_worker.enqueue(self.conn, "REQ-RUN", "receipt", {})
-        queued = capture_worker.enqueue(self.conn, "REQ-Q2", "receipt", {})
+        queued = capture_worker.enqueue(self.conn, "REQ-Q2", "shelf", {})  # 异类：同类最多一项等待
         jobs.claim(self.conn, job["job_id"], job["version"])  # 认领后「进程死亡」，未写终态
         self.conn.close()
         self.conn = work_db.connect(self.path)

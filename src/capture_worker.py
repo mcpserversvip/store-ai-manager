@@ -16,7 +16,7 @@ import sqlite3
 from src import jobs
 
 SIZES = ((1280, 720), (1920, 1080))   # 授权尺寸（C01 白名单）；实际档位由 C02 现场定，装配层注入
-MAX_QUEUED_PER_KIND = 8                # 同类排队限长（超出拒绝，不产生假成功）
+MAX_QUEUED_PER_KIND = 1                # 同类排队限长：同类最多一项等待（契约「接口与真值」C03/T03 行「同类最多一项等待，队满明确拒绝」）
 
 _SCHEDULE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS capture_schedule(
