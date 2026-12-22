@@ -75,6 +75,17 @@ def _review_hint(problem, score, threshold):
     return problem
 
 
+def _rows_diff(new_rows, saved_rows):
+    """重复扫描差异：新识别值逐字段对比已存值，只列差异、不覆盖已存内容。"""
+    diff = []
+    for new, saved in zip(new_rows, saved_rows):
+        changes = {k: {"new": new.get(k), "saved": saved.get(k)}
+                   for k in _FIELDS if new.get(k) != saved.get(k)}
+        if changes:
+            diff.append(changes)
+    return diff
+
+
 def stage_page(rows: list[dict], *, doc_no: str, direction: str = "sale", date: str | None = None,
                store_id: str = "default", image_path: str | None = None,
                raw: str = "", score: float | None = None, jev_threshold: float = _JEV_THRESHOLD) -> dict:
@@ -118,6 +129,7 @@ def stage_page(rows: list[dict], *, doc_no: str, direction: str = "sale", date: 
                     (entry.lastrowid, *key, n, json.dumps(row, ensure_ascii=False)))
     return {"doc_no": doc_no, "ids": ids, "rows": values, "ocr_score": score,
             "states": states, "needs_review": int(1 in states), "duplicate": bool(saved),
+            "diff": _rows_diff(candidates, values) if saved else [],
             "problems": [_review_hint(_problem(row), score if state == 1 else None, jev_threshold)
                          for row, state in zip(values, states)]}
 
