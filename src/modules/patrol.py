@@ -178,6 +178,19 @@ def _speak(text: str, wav: str | None) -> str:
     return "played"
 
 
+def _receipt_ok(receipt) -> bool:
+    """飞书回执须为字典且状态码无歧义；空对象、冲突状态码、布尔或畸形一律不记成功。"""
+    if not isinstance(receipt, dict):
+        return False
+    code, status = receipt.get("code"), receipt.get("StatusCode")
+    if code is None and status is None:
+        return False
+    if any(type(v) is bool for v in (code, status)):
+        return False
+    values = {code, status} - {None}
+    return len(values) == 1 and next(iter(values)) == 0
+
+
 def deliver(alert_id: int, *, send: bool = False, speak: bool = False,
             wav: str | None = None) -> dict:
     """按事件号补发。已确认发送和播放的通道不重复。中断后 running 状态需先核对回执。"""
@@ -200,7 +213,7 @@ def deliver(alert_id: int, *, send: bool = False, speak: bool = False,
                     receipt = feishu.send_card("alert", "闭店后入口有人，请复核",
                                                {"编号": alert_id, "时间": row["ts"],
                                                 "判定": row["detail"]})
-                    ok = receipt.get("code", receipt.get("StatusCode")) == 0
+                    ok = _receipt_ok(receipt)
                 except Exception:
                     ok = False
                 with c:

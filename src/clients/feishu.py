@@ -49,7 +49,11 @@ def send_card(kind: str, title: str, fields: dict, announce_text: str | None = N
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
         body = json.loads(resp.read().decode("utf-8"))
-    # 飞书返回 code!=0 即失败——显式抛出，不静默
+    # 飞书返回 code!=0 即失败——显式抛出，不静默。两键并存且冲突同样按失败处理。
+    if isinstance(body, dict):
+        code, status = body.get("code"), body.get("StatusCode")
+        if code is not None and status is not None and code != status:
+            raise RuntimeError(f"飞书回执状态码冲突：{body}")
     if body.get("code", body.get("StatusCode", 0)) != 0:
         raise RuntimeError(f"飞书推送失败：{body}")
     return body
