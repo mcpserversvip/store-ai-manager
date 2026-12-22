@@ -124,6 +124,7 @@ def main(argv=None) -> int:
     parser.add_argument("--mode", choices=("split", "audio"), default="split", help="分时或纯音频")
     parser.add_argument("--port", type=int, default=8001, help="实验 HTTP 端口（仅回环）")
     parser.add_argument("--headless", action="store_true", help="无屏纯语音启动原生包装器（避免与桌面 launcher 抢显示）")
+    parser.add_argument("--grant-seconds", type=float, default=0, help="受信任本地入口显式开启抓拍授权窗口时长（秒），默认不开启")
     args = parser.parse_args(argv)
 
     def run_wrapper(config_path, mode, log_path, ledger_path, server_address):
@@ -139,8 +140,14 @@ def main(argv=None) -> int:
         sys.argv = argv_cmd
         runpy.run_path(str(APP / "main.py"), run_name="__main__")
 
+    auth = None
+    if args.grant_seconds > 0:
+        auth = lab_tools.CaptureAuth()
+        auth.grant(args.grant_seconds)
+
     try:
-        result = launch(args.db, args.ledger, args.mode, run_wrapper=run_wrapper, port=args.port)
+        result = launch(args.db, args.ledger, args.mode, run_wrapper=run_wrapper,
+                        port=args.port, auth=auth)
     except (LaunchError, work_db.WorkDBError) as exc:
         print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False),
               file=sys.stderr)
