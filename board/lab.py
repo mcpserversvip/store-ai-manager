@@ -123,6 +123,7 @@ def main(argv=None) -> int:
     parser.add_argument("--ledger", required=True, type=Path, help="只读三工具的账本库")
     parser.add_argument("--mode", choices=("split", "audio"), default="split", help="分时或纯音频")
     parser.add_argument("--port", type=int, default=8001, help="实验 HTTP 端口（仅回环）")
+    parser.add_argument("--headless", action="store_true", help="无屏纯语音启动原生包装器（避免与桌面 launcher 抢显示）")
     args = parser.parse_args(argv)
 
     def run_wrapper(config_path, mode, log_path, ledger_path, server_address):
@@ -131,8 +132,11 @@ def main(argv=None) -> int:
         wrapper_mode = "audio" if mode == "split" else mode
         os.environ["O5_HARNESS_CONFIG"] = config_path
         os.chdir(APP)
-        sys.argv = [str(APP / "main.py"), "--config", config_path, "--mode", wrapper_mode,
+        argv_cmd = [str(APP / "main.py"), "--config", config_path, "--mode", wrapper_mode,
                     "--log-file", log_path]
+        if args.headless:
+            argv_cmd.append("--headless")
+        sys.argv = argv_cmd
         runpy.run_path(str(APP / "main.py"), run_name="__main__")
 
     try:
