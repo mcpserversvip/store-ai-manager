@@ -55,6 +55,25 @@ LAB_TESTS = (
     "tests/test_stock.py", "tests/test_reservations.py", "tests/test_voice_order.py",
 )
 CANDIDATE_X_MANIFEST = (("runtime", RUNTIME + LAB_RUNTIME), ("test", TESTS + LAB_TESTS))
+# 候选 S（最小业务路径，J03）：候选 X + L01/M01/J01/J03 业务模块、配置与联调单测
+STALL_RUNTIME = (
+    "src/receipt_flow.py", "src/reconcile.py",
+    "config/stall_demo.yaml",
+    "scripts/check_stock.py", "scripts/review_order.py", "scripts/seed_stall.py",
+)
+STALL_TESTS = (
+    "tests/test_receipt_flow.py", "tests/test_reconcile.py",
+    "tests/test_review_order.py", "tests/test_stall_flow.py",
+)
+CANDIDATE_S_MANIFEST = (
+    ("runtime", RUNTIME + LAB_RUNTIME + STALL_RUNTIME),
+    ("test", TESTS + LAB_TESTS + STALL_TESTS),
+)
+CANDIDATE_MANIFESTS = {
+    "K": DEFAULT_MANIFEST,
+    "X": CANDIDATE_X_MANIFEST,
+    "S": CANDIDATE_S_MANIFEST,
+}
 
 # 硬红线：与 .gitignore 的密钥与隐私规则对齐，永不进包
 FORBIDDEN_NAMES = {".env"}
@@ -112,7 +131,7 @@ def _source_head(base: Path) -> str:
 def build(out, manifest=None, base=_ROOT, candidate="K") -> dict:
     """构建候选包。两次空目录构建的 SHA256SUMS 与 MANIFEST.json 逐字节一致。
 
-    candidate：K=核心保底（内建全清单），X=实验（K + 实验模块增量）。
+    candidate：K=核心保底（内建全清单），X=实验（K + 实验模块增量），S=最小业务路径（X + L01/M01/J01/J03）。
     """
     out = Path(out)
     if out.exists():
@@ -120,7 +139,9 @@ def build(out, manifest=None, base=_ROOT, candidate="K") -> dict:
     if not out.parent.is_dir():
         raise BuildError(f"目标目录不存在：{out.parent}")
     if manifest is None:
-        chosen = CANDIDATE_X_MANIFEST if candidate == "X" else DEFAULT_MANIFEST
+        if candidate not in CANDIDATE_MANIFESTS:
+            raise BuildError(f"未知候选档位：{candidate}")
+        chosen = CANDIDATE_MANIFESTS[candidate]
         entries = [(kind, rel) for kind, rels in chosen for rel in rels]
     else:
         entries = [(_classify(rel), rel) for rel in load_manifest(manifest)]
@@ -155,8 +176,8 @@ def main(argv=None) -> int:
     parser.add_argument("--out", required=True, type=Path, help="新候选目录；既有目标直接拒绝")
     parser.add_argument("--manifest", type=Path,
                         help="核准路径表（一行一个相对路径）；缺省用内置全量清单")
-    parser.add_argument("--candidate", choices=("K", "X"), default="K",
-                        help="K=核心保底，X=实验（K + 实验模块增量）")
+    parser.add_argument("--candidate", choices=("K", "X", "S"), default="K",
+                        help="K=核心保底，X=实验（K + 实验模块增量），S=最小业务路径（X + 单据/盘点/复核/演示准备）")
     args = parser.parse_args(argv)
     try:
         result = build(args.out, manifest=args.manifest, candidate=args.candidate)
