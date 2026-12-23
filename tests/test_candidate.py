@@ -77,6 +77,22 @@ class CandidateBuildTest(unittest.TestCase):
                                     cwd=out, capture_output=True, text=True, env=env)
             self.assertEqual(result.returncode, 0, f"{module}: {result.stderr[-300:]}")
 
+    @unittest.skipIf(os.environ.get("CANDIDATE_NESTED") == "1",
+                     "已在候选副本内运行，外层已覆盖回归，防止嵌套递归")
+    def test_extracted_candidate_x_passes_regression(self):
+        # 验收：候选 X 解包副本能独立通过全部实验与核心回归，无缺失依赖
+        out = Path(builder.build(self.folder / "X", candidate="X")["out"])
+        env = {**os.environ, "CANDIDATE_NESTED": "1"}
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"],
+            cwd=out, capture_output=True, text=True, env=env, timeout=600)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertIn("OK", result.stderr)
+        for module in ("src.stock", "src.reservations", "src.lab_tools", "board.lab"):
+            result = subprocess.run([sys.executable, "-B", "-c", f"import {module}"],
+                                    cwd=out, capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, f"{module}: {result.stderr[-300:]}")
+
     def _fake_base(self):
         base = self.folder / "fake-repo"
         (base / "src").mkdir(parents=True)

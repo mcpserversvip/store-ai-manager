@@ -43,14 +43,16 @@ TESTS = (
     "docs/examples/replay_restock.py", "docs/examples/replay_stall.py",
 )
 DEFAULT_MANIFEST = (("runtime", RUNTIME), ("test", TESTS))
-# 候选 X（实验）增量：核心 K 之外的实验模块（V02；候选 X 白名单相对 B02 的 delta）
+# 候选 X（实验）增量：核心 K 之外的实验模块（V02 + J02 依赖同步）
 LAB_RUNTIME = (
     "src/jobs.py", "src/capture_worker.py", "src/lab_tools.py",
+    "src/stock.py", "src/reservations.py",
     "board/lab.py", "config/o5_lab.json",
 )
 LAB_TESTS = (
     "tests/test_camera_owner.py", "tests/test_jobs.py", "tests/test_capture_worker.py",
     "tests/test_lab_tools.py", "tests/test_lab_entry.py",
+    "tests/test_stock.py", "tests/test_reservations.py", "tests/test_voice_order.py",
 )
 CANDIDATE_X_MANIFEST = (("runtime", RUNTIME + LAB_RUNTIME), ("test", TESTS + LAB_TESTS))
 
