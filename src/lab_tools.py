@@ -21,10 +21,11 @@ from pathlib import Path
 
 import yaml
 
-from src import jobs, store_tools, work_db
+from src import jobs, reservations, stock, store_tools, work_db
 
 READ_ROUTES = set(store_tools.ROUTES)                 # /tools/pending, /tools/ledger, /tools/inventory
 CAPTURE_ROUTES = {"/tools/request_capture", "/tools/query_job"}
+ORDER_ROUTES = {"/tools/draft_reservation", "/tools/stock_status"}  # J02：只整理草稿与查可售量
 WINDOW_SECONDS = 60                                   # 授权窗口默认时长（秒）
 
 
@@ -89,7 +90,8 @@ class LabHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path not in READ_ROUTES and self.path not in CAPTURE_ROUTES:
+        if (self.path not in READ_ROUTES and self.path not in CAPTURE_ROUTES
+                and self.path not in ORDER_ROUTES):
             return self._reply(404, {"ok": False, "error": "未知工具"})
         try:
             size = int(self.headers.get("Content-Length", "0"))
@@ -102,10 +104,14 @@ class LabHandler(BaseHTTPRequestHandler):
                                            self.server.catalog, demo=False)
             elif self.path == "/tools/request_capture":
                 result = self._request_capture(args)
-            else:
+            elif self.path == "/tools/query_job":
                 result = self._query_job(args)
+            elif self.path == "/tools/draft_reservation":
+                result = self._draft_reservation(args)
+            else:
+                result = self._stock_status(args)
         except AuthRequired:
-            return self._reply(403, {"ok": False, "error": "无有效授权窗口，不能抓拍"})
+            return self._reply(403, {"ok": False, "error": "无有效授权窗口，不能执行该操作"})
         except (ValueError, RecursionError):
             # jobs.JobError 是 ValueError 子类：未知任务/非法参数 → 400（不是 503）
             return self._reply(400, {"ok": False, "error": "参数或请求无效，暂时办不了"})
@@ -140,6 +146,81 @@ class LabHandler(BaseHTTPRequestHandler):
             row = jobs.get(conn, job_id)  # 不存在 → JobError（ValueError 子类）→ 400，非 503
         return {"ok": True, "job_id": row["job_id"], "state": row["state"],
                 "version": row["version"], "result": row["result"]}
+
+    def _draft_reservation(self, args):
+        """J02 draft_reservation：只生成草稿候选（不确认、不占货）。确认权留在本地（J01）。
+
+        关联当次授权（窗口）与请求号；缺单位或指代不清先追问；已确认单修改转本地复核。
+        结构化拒绝：仅收订单参数，多余键（确认/通知/路径/URL/注入参数）一律 400。
+        """
+        allowed = {"sku", "qty", "unit", "channel", "delivery", "order_ref"}
+        if not isinstance(args, dict) or not set(args) <= allowed:
+            raise ValueError("draft_reservation 仅接受 sku/qty/unit/channel/delivery/order_ref")
+        window_id = self.server.auth._current()
+        if window_id is None:
+            raise AuthRequired()  # 关联当次授权：无有效授权窗口不能登记草稿
+        sku, qty, unit = args.get("sku"), args.get("qty"), args.get("unit")
+        order_ref = args.get("order_ref")
+        request_id = f"lab:resv:{window_id}"
+        # 缺单位追问（两斤还是两箱）——不生成草稿
+        if not isinstance(unit, str) or not unit.strip():
+            return {"ok": True, "need": "unit", "question": "请问是两斤还是两箱？",
+                    "request_id": request_id}
+        # 指代不清（缺订单号）追问——不猜订单 ID
+        if not isinstance(order_ref, str) or not order_ref.strip():
+            return {"ok": True, "need": "order_ref", "question": "请问为哪一笔订单留货？请指明订单号",
+                    "request_id": request_id}
+        if not isinstance(sku, str) or not sku.strip():
+            raise ValueError("sku 不能为空")
+        if type(qty) is not int or type(qty) is bool or qty <= 0:
+            raise ValueError("qty 须为正整数箱")
+        with closing(sqlite3.connect(self.server.ledger_path, timeout=10,
+                                     isolation_level=None)) as conn:
+            conn.row_factory = sqlite3.Row
+            try:
+                resv = reservations.draft_reservation(
+                    conn, order_ref, sku, qty, unit,
+                    channel=args.get("channel", ""), delivery=args.get("delivery", ""),
+                    operator="voice-draft")
+            except reservations.ReservationError as exc:
+                if "已确认" in str(exc):
+                    # 已确认单修改转本地：语音侧不改已确认订单
+                    return {"ok": True, "need": "local", "request_id": request_id,
+                            "message": "该订单已确认，修改请走本地复核 review_order.py"}
+                raise ValueError(str(exc))
+        # 只生成候选：草稿不占货，未人工确认前正式预留始终为 0
+        return {"ok": True, "request_id": request_id, "reservation": resv,
+                "note": "已生成草稿候选；未确认不占货，确认须本地人工"}
+
+    def _stock_status(self, args):
+        """J02 stock_status：可授权的实有/已留/可售/原因/更新时间；不泄露客户明细。询价不占货（只读，无需授权）。"""
+        if not isinstance(args, dict) or set(args) != {"sku"}:
+            raise ValueError("stock_status 仅接受 sku 参数")
+        sku = args["sku"]
+        if not isinstance(sku, str) or not sku.strip():
+            raise ValueError("sku 不能为空")
+        with closing(sqlite3.connect(self.server.ledger_path, timeout=10,
+                                     isolation_level=None)) as conn:
+            conn.row_factory = sqlite3.Row
+            st = stock.stock_status(conn, sku)
+            available = reservations.sellable(conn, sku)  # 建 reservations 表并算可售（实有−确认未交付）
+            reserved = conn.execute(
+                "SELECT COALESCE(SUM(qty),0) AS q FROM reservations "
+                "WHERE sku=? AND state='confirmed'", (sku,)).fetchone()["q"]
+            if not st["has_opening"]:
+                reason = "无期初盘点，不承诺可售"
+            elif available is None:
+                reason = "可售未知，不承诺"
+            else:
+                reason = f"可售 = 实有 {st['on_hand']} − 已留(确认未交付) {reserved}"
+            ts = conn.execute("SELECT COALESCE(MAX(updated_at),'') AS a FROM reservations "
+                              "WHERE sku=?", (sku,)).fetchone()["a"]
+            mv = conn.execute("SELECT COALESCE(MAX(created_at),'') AS a FROM stock_moves "
+                              "WHERE sku=?", (sku,)).fetchone()["a"]
+            updated_at = max([x for x in (ts, mv) if x], default=None)
+        # 只报商品级聚合，不泄露单号/渠道等客户明细
+        return {"ok": True, "sku": sku, "on_hand": st["on_hand"], "reserved": reserved,
+                "available": available, "reason": reason, "updated_at": updated_at}
 
 
 def make_lab_server(ledger_path, work_path, *, auth=None, port=0):

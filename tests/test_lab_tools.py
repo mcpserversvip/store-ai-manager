@@ -58,11 +58,12 @@ class LabToolsTest(unittest.TestCase):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
 
     def test_registered_names_and_demo_unchanged(self):
-        # 验收：登记名（5 工具）；原演示配置仍 3 工具（未批准实验不向原版注册）；实验配置纯音频/视频关/自动会话与记忆关
+        # 验收：登记名（V01 五工具 + J02 增 draft_reservation/stock_status = 七）；原演示配置仍 3 工具（未批准实验不向原版注册）；实验配置纯音频/视频关/自动会话与记忆关
         lab = json.loads((ROOT / "config/o5_lab.json").read_text(encoding="utf-8"))
         names = {t["name"] for t in lab["tools"]["custom"]["http"]}
         self.assertEqual(names, {"query_inventory", "query_ledger", "query_pending_reviews",
-                                 "request_capture", "query_job"})
+                                 "request_capture", "query_job",
+                                 "draft_reservation", "stock_status"})
         for t in lab["tools"]["custom"]["http"]:
             self.assertTrue(t["url"].startswith("http://127.0.0.1:"))  # 仅回环
         demo = json.loads((ROOT / "config/o5_harness.draft.json").read_text(encoding="utf-8"))

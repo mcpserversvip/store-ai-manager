@@ -71,7 +71,7 @@ class LabEntryTest(unittest.TestCase):
                 client.getresponse()
 
     def test_build_lab_config_safety_posture(self):
-        # 验收：实验配置纯音频、视频关、自动会话与记忆关、无密钥；五工具登记
+        # 验收：实验配置纯音频、视频关、自动会话与记忆关、无密钥；七工具登记（V01 五 + J02 二）
         config = lab.build_lab_config(LAB_CONFIG)
         self.assertEqual(config["foreground"]["mode"], "audio")
         self.assertFalse(config["video"]["enabled"])
@@ -81,7 +81,8 @@ class LabEntryTest(unittest.TestCase):
         self.assertEqual(config["foreground"]["apiKey"], "")
         names = {t["name"] for t in config["tools"]["custom"]["http"]}
         self.assertEqual(names, {"query_inventory", "query_ledger", "query_pending_reviews",
-                                 "request_capture", "query_job"})
+                                 "request_capture", "query_job",
+                                 "draft_reservation", "stock_status"})
 
     def test_vendor_merge_only_allowed_fields(self):
         # 验收：合并原厂配置仅覆盖允许字段；厂原件零改动；安全 posture 强制
@@ -97,10 +98,11 @@ class LabEntryTest(unittest.TestCase):
         self.assertEqual(vpath.read_bytes(), before)                 # 厂原件零改动
         self.assertNotEqual(config["foreground"]["taskPrompt"], "vendor-prompt")  # 允许字段被实验配置覆盖
         self.assertEqual(config["foreground"]["keepMe"], "kept")     # 非允许字段保留
-        # 五工具替换厂原件（vendor-tool 不再在列）
+        # 七工具替换厂原件（vendor-tool 不再在列；V01 五 + J02 二）
         self.assertEqual({t["name"] for t in config["tools"]["custom"]["http"]},
                          {"query_inventory", "query_ledger", "query_pending_reviews",
-                          "request_capture", "query_job"})
+                          "request_capture", "query_job",
+                          "draft_reservation", "stock_status"})
         self.assertFalse(config["video"]["enabled"])                 # 安全 posture 强制关
         self.assertFalse(config["foregroundMemory"]["enabled"])
         self.assertFalse(config["background"]["enabled"])
