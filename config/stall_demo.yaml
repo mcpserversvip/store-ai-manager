@@ -1,0 +1,12 @@
+# 单商品演示配置（M01 stall_demo）：SKU001、每箱 80 元、期初 6、严格小于 3 才补至 6。
+# 通用配置 inventory.yaml 的 10 / 50 不改（M01 反例：通用阈值不修改）。
+# 销售金额按分校验（接口与真值 §6）；历史金额字段兼容元。
+stall_demo:
+  sku_id: SKU001
+  name: 示例商品A
+  unit: 箱
+  price_per_box: 80          # 每箱 80 元
+  opening: 6                 # 期初 6
+  reorder_threshold: 3       # 触发线 3：严格小于 3 才补
+  target_stock: 6            # 目标 6：补至 6
+  snapshot_ttl_minutes: 30   # 快照过期 30 分钟（可配置，与盘点间隔对齐；未来时间戳拒绝）

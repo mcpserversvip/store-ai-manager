@@ -42,7 +42,11 @@ def snapshot(frame_path: str) -> list[dict]:
 
 
 def restock_suggestions(skus_snapshot: list[dict] | None = None) -> list[dict]:
-    """余量 < reorder_threshold → 生成补货建议（推飞书 restock 卡 + VoxCPM2 播报文案）。"""
+    """【基线，勿用于业务】余量 < reorder_threshold → 生成补货建议（推飞书 restock 卡 + VoxCPM2 播报文案）。
+
+    M01 起业务调用统一走 src.reconcile.decide（新判断：19 算例＋原因码＋暂停承诺）；
+    本函数仅保留作旧阈值基线对照，通用配置 inventory.yaml 的 10 / 50 不改。
+    """
     cfg = _load_cfg()["inventory"]
     latest: dict[str, int | None] = {}
     with conn() as c:
