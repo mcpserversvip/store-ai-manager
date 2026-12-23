@@ -146,6 +146,16 @@ def _default_camera_capture(temp_dir: Path) -> Callable[[], str]:
     return _grab
 
 
+def _interruptible_sleep(seconds: float, stop_event: threading.Event, slice_sec: float = 0.05) -> None:
+    """可被停止信号及时中断的信号安全分段休眠（规避 PEP 475 下 time.sleep 自动重启吞 EINTR）。"""
+    deadline = _time.monotonic() + max(0.0, seconds)
+    while not stop_event.is_set():
+        remaining = deadline - _time.monotonic()
+        if remaining <= 0:
+            break
+        _time.sleep(min(remaining, slice_sec))
+
+
 def run_shift(
     capture_factory: Callable[[datetime], Callable[[], str]],
     *,
@@ -176,8 +186,8 @@ def run_shift(
     tz = cfg["tz"]
     simulated_clock = clock is not None
     now_fn = clock if clock is not None else (lambda: datetime.now(tz))
-    sleeper = sleep_fn if sleep_fn is not None else _time.sleep
     stopper = stop_event if stop_event is not None else threading.Event()
+    sleeper = sleep_fn if sleep_fn is not None else (lambda sec: _interruptible_sleep(sec, stopper))
     interval: timedelta = cfg["interval"]
 
     events = []
@@ -252,6 +262,8 @@ def run_shift(
                         else:
                             exit_reason = "until_reached"
                         break
+                    if current < next_slot:
+                        continue  # 时钟回拨时继续等待至计划点，避免提前采样
 
                 # 时间向前跳变或错过多个周期：绝不补发一串请求，只跳到当前点（记 skipped）
                 if current - next_slot >= interval:

@@ -3,9 +3,13 @@
 纯离线、注入时钟与假模型、临时数据库与临时锁文件；不触真机、不改开机启动、不联网。
 """
 import json
+import signal
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -279,6 +283,95 @@ class PatrolShiftTest(unittest.TestCase):
         self.assertEqual(s_stop["exit_reason"], "stopped")
         self.assertEqual(s_stop["sampled_count"], 1)
         self.assertFalse(self.lock_path.exists())
+
+    def test_default_sleeper_unblocks_promptly_on_stop_event(self):
+        # 返工回归：默认 sleep_fn=None（真实等待）在长休眠期间收到 stop_event 须立即优雅退出且无锁残留
+        stopper = threading.Event()
+        result = {}
+        daytime = datetime(2026, 12, 23, 10, 0, 0, tzinfo=TZ)
+
+        def _worker():
+            result["out"] = patrol_shift.run_shift(
+                lambda _ts: self._new_frame,
+                db_path=self.db_path,
+                clock=lambda: daytime,
+                sleep_fn=None,
+                stop_event=stopper,
+                lock_path=self.lock_path,
+            )
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 2.0
+        while not self.lock_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(self.lock_path.exists())
+        t0 = time.monotonic()
+        stopper.set()
+        t.join(timeout=1.5)
+        elapsed = time.monotonic() - t0
+        self.assertFalse(t.is_alive(), "默认休眠未响应 stop_event 及时退出")
+        self.assertLess(elapsed, 0.8)
+        self.assertEqual(result["out"]["exit_reason"], "stopped")
+        self.assertFalse(self.lock_path.exists())
+
+    def test_real_subprocess_sigint_and_sigterm_exit_promptly_without_lock_residue(self):
+        # 返工回归：独立前台子进程在休眠期间收到 SIGINT / SIGTERM 须迅速退出并自动清除单实例锁
+        script = Path(__file__).resolve().parents[1] / "scripts" / "patrol_shift.py"
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            lock = self.folder / f"sub_{sig.name}.lock"
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(script), "--db", str(self.db_path), "--lock", str(lock)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 3.0
+                while not lock.exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                if proc.poll() is not None:
+                    self.fail(f"子进程提前退出: {proc.stderr.read()}")
+                self.assertTrue(lock.exists(), "单实例锁未创建")
+                t0 = time.monotonic()
+                proc.send_signal(sig)
+                out, err = proc.communicate(timeout=2.0)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(proc.returncode, 0, f"{sig.name} 退出码异常: {err}")
+                self.assertLess(elapsed, 1.5, f"{sig.name} 退出过慢: {elapsed:.2f}s")
+                self.assertFalse(lock.exists(), f"{sig.name} 退出后锁文件残留")
+                payload = json.loads(out)
+                self.assertEqual(payload["exit_reason"], "stopped")
+                self.assertFalse(payload["simulated_clock"])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+    def test_backward_clock_jump_does_not_sample_early(self):
+        # 返工回归：休眠期间时钟回拨（current < next_slot）须继续等待，不提前采样
+        clock = FakeClock(datetime(2026, 12, 23, 18, 0, 0, tzinfo=TZ))
+        sample_times = []
+        rewound = [False]
+
+        def rewind_sleep(seconds: float):
+            if not rewound[0]:
+                rewound[0] = True
+                clock.jump(timedelta(minutes=-3))  # 模拟时钟回拨 3 分钟
+            else:
+                clock.sleep(seconds)
+
+        def cap_factory(ts):
+            sample_times.append(ts)
+            return self._new_frame
+
+        with patch.object(minicpm, "ask_vision", side_effect=self._clear_resp):
+            patrol_shift.run_shift(
+                cap_factory, db_path=self.db_path, clock=clock, sleep_fn=rewind_sleep,
+                lock_path=self.lock_path, max_ticks=2,
+            )
+        self.assertEqual(sample_times, [
+            datetime(2026, 12, 23, 18, 0, 0, tzinfo=TZ),
+            datetime(2026, 12, 23, 18, 5, 0, tzinfo=TZ),
+        ])
 
 
 if __name__ == "__main__":
