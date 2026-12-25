@@ -125,6 +125,19 @@ class FillLightController:
             if not self._is_strobing_locked():
                 self._apply_duty_locked(self.MODE_DUTY[self.mode] if self._active else 0.0)
 
+    def set_capture_light(self, on: bool, *, duty: float = 55.0) -> None:
+        """告警高清抓拍瞬间临时补光（非频闪时生效，拍完自动恢复原档位，避免暗光抓拍全黑）。"""
+        if not self.available:
+            return
+        with self._lock:
+            if self._is_strobing_locked():
+                return
+            if on:
+                self._apply_duty_locked(duty)
+            else:
+                target = self.MODE_DUTY[self.mode] if self._active else 0.0
+                self._apply_duty_locked(target)
+
     def _is_strobing_locked(self) -> bool:
         return self._strobe_thread is not None and self._strobe_thread.is_alive()
 

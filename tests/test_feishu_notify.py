@@ -40,16 +40,22 @@ class FeishuNotifyTests(unittest.TestCase):
         self.db_path = pineakeeper.ensure_persistent_db(self.root / "store.db")
         self._old_webhook = os.environ.pop("FEISHU_WEBHOOK", None)
         self._old_secret = os.environ.pop("FEISHU_SECRET", None)
+        self._old_app_id = os.environ.pop("FEISHU_APP_ID", None)
+        self._old_app_secret = os.environ.pop("FEISHU_APP_SECRET", None)
+        feishu._TOKEN_CACHE.clear()
 
     def tearDown(self):
-        if self._old_webhook is not None:
-            os.environ["FEISHU_WEBHOOK"] = self._old_webhook
-        else:
-            os.environ.pop("FEISHU_WEBHOOK", None)
-        if self._old_secret is not None:
-            os.environ["FEISHU_SECRET"] = self._old_secret
-        else:
-            os.environ.pop("FEISHU_SECRET", None)
+        for k, v in (
+            ("FEISHU_WEBHOOK", self._old_webhook),
+            ("FEISHU_SECRET", self._old_secret),
+            ("FEISHU_APP_ID", self._old_app_id),
+            ("FEISHU_APP_SECRET", self._old_app_secret),
+        ):
+            if v is not None:
+                os.environ[k] = v
+            else:
+                os.environ.pop(k, None)
+        feishu._TOKEN_CACHE.clear()
         self.td.cleanup()
 
     def test_hmac_signing_and_config_masking(self):
@@ -230,8 +236,98 @@ class FeishuNotifyTests(unittest.TestCase):
                 self.assertTrue(r_res["ok"])
                 rt_res = call("POST", "/api/feishu/retry-alerts", {})
                 self.assertTrue(rt_res["ok"])
+
+            # 4. 保存自建应用 App ID / App Secret 后脱敏且开启高清大图标志
+            g2 = call("POST", "/api/feishu/config", {
+                "app_id": "cli_a1234567890abcdef",
+                "app_secret": "super-secret-app-token",
+            })
+            self.assertTrue(g2["feishu"]["has_image_upload"])
+            self.assertNotIn("super-secret-app-token", json.dumps(g2))
+            self.assertNotIn("a1234567890ab", g2["feishu"]["masked_app_id"])
+
+            # 5. 保存一条高清告警图，网页 /api/logs 返回 image_url，/api/evidence/<fname> 返回 JPEG 且拦截穿越
+            rec = imu_guard.record_tamper_event(self.db_path, "倾角偏移 31.2°")
+            fake_jpg = b"\xff\xd8\xff\xe0" + b"JFIF-HD-TEST" * 16 + b"\xff\xd9"
+            ev_path = feishu_notify.save_alert_evidence(self.db_path, rec["alert_id"], fake_jpg, kind="tamper")
+            self.assertEqual(stat.S_IMODE(ev_path.stat().st_mode), 0o600)
+
+            logs = call("GET", "/api/logs")
+            matched = [p for p in logs["patrol_checks"] if p["alert_id"] == rec["alert_id"]]
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0]["image_url"], f"/api/evidence/{ev_path.name}")
+
+            req_img = urllib.request.Request(f"{base}{matched[0]['image_url']}", headers={"Cookie": cookie})
+            with urllib.request.urlopen(req_img, timeout=3) as resp:
+                self.assertEqual(resp.headers["Content-Type"], "image/jpeg")
+                self.assertEqual(resp.read(), fake_jpg)
+
+            req_bad = urllib.request.Request(f"{base}/api/evidence/../feishu.json", headers={"Cookie": cookie})
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_bad, timeout=3)
+            self.assertEqual(ctx.exception.code, 404)
         finally:
             ctrl.stop()
+
+    def test_alert_hd_evidence_upload_and_graceful_fallback(self):
+        fake_jpg = b"\xff\xd8\xff\xe0" + b"HD1080P-FRAME" * 20 + b"\xff\xd9"
+
+        # 1. 未配 App ID 时：不阻塞红卡发送，文字注明本机已高清存档
+        feishu_notify.save_config(
+            self.db_path,
+            webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test-photo-hook",
+            enabled=True,
+            notify_alert=True,
+        )
+        rec1 = imu_guard.record_tamper_event(self.db_path, "倾角偏移 26.0°")
+        ev1 = feishu_notify.save_alert_evidence(self.db_path, rec1["alert_id"], fake_jpg, kind="tamper")
+        posted_payloads: list[dict] = []
+
+        def fake_urlopen(req, timeout=15):
+            url = req.full_url
+            if "tenant_access_token" in url:
+                return _FakeResp({"code": 0, "tenant_access_token": "t-fake-token", "expire": 7200})
+            if "/im/v1/images" in url:
+                self.assertIn(b'name="image_type"', req.data)
+                self.assertIn(b"HD1080P-FRAME", req.data)
+                return _FakeResp({"code": 0, "data": {"image_key": "img_v3_test_1080p_key"}})
+            posted_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeResp({"code": 0})
+
+        with patch.object(feishu.urllib.request, "urlopen", side_effect=fake_urlopen):
+            r1 = feishu_notify.push_tamper_alert(self.db_path, rec1["alert_id"], "倾角偏移 26.0°", image_path=ev1)
+        self.assertTrue(r1["ok"])
+        self.assertFalse(r1["image_sent"])
+        self.assertEqual(r1["image_state"], "no_app_credentials")
+        self.assertEqual(len(posted_payloads[-1]["card"]["elements"]), 1)
+
+        # 2. 配置 App ID + App Secret 后：先传图拿 img_key，再直接嵌进红色交互卡片
+        feishu_notify.save_config(
+            self.db_path,
+            app_id="cli_test_app_id",
+            app_secret="cli_test_app_secret",
+        )
+        rec2 = imu_guard.record_tamper_event(self.db_path, "剧烈晃动 92°/s")
+        ev2 = feishu_notify.save_alert_evidence(self.db_path, rec2["alert_id"], fake_jpg, kind="intrusion")
+        with patch.object(feishu.urllib.request, "urlopen", side_effect=fake_urlopen):
+            r2 = feishu_notify.push_patrol_alert(self.db_path, rec2["alert_id"], "首帧入口有人，复拍入口有人", image_path=ev2)
+        self.assertTrue(r2["ok"])
+        self.assertTrue(r2["image_sent"])
+        elems = posted_payloads[-1]["card"]["elements"]
+        self.assertEqual(len(elems), 2)
+        self.assertEqual(elems[1]["tag"], "img")
+        self.assertEqual(elems[1]["img_key"], "img_v3_test_1080p_key")
+        self.assertEqual(elems[1]["mode"], "fit_horizontal")
+
+        # 3. 传图接口异常时：优雅降级为纯文字红卡，绝不丢告警
+        rec3 = imu_guard.record_tamper_event(self.db_path, "倾角偏移 35.0°")
+        ev3 = feishu_notify.save_alert_evidence(self.db_path, rec3["alert_id"], fake_jpg, kind="tamper")
+        with patch.object(feishu, "upload_image", side_effect=RuntimeError("permission denied")):
+            with patch.object(feishu.urllib.request, "urlopen", side_effect=fake_urlopen):
+                r3 = feishu_notify.push_tamper_alert(self.db_path, rec3["alert_id"], "倾角偏移 35.0°", image_path=ev3)
+        self.assertTrue(r3["ok"])
+        self.assertFalse(r3["image_sent"])
+        self.assertTrue(r3["image_state"].startswith("upload_failed:"))
 
 
 if __name__ == "__main__":

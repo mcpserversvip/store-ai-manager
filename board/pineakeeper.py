@@ -1117,24 +1117,53 @@ def run_app(
 
             threading.Thread(target=_fallback_cap, name="pineakeeper-cap", daemon=True).start()
 
-        # 单次真实闭店巡检（双帧复核）
+        # 告警高清证据抓拍（MaixCAM2 RGB888 实测最高 1600x900 HD+，兜底 1280x720；抓拍瞬间柔亮补光防全黑）
+        def _capture_alert_hd_jpeg(*, with_light: bool = True) -> tuple[Optional[bytes], Optional[bytes]]:
+            """返回 (hd_jpeg, vlm_720p_jpeg)。"""
+            with cam_lock:
+                _close_preview_cam()
+                if with_light and fill_light is not None:
+                    fill_light.set_capture_light(True, duty=55.0)
+                p_cam = None
+                try:
+                    for dims in (RECEIPT_SIZE, (1280, 720)):
+                        try:
+                            p_cam = camera.Camera(dims[0], dims[1], image.Format.FMT_RGB888)
+                            break
+                        except Exception:
+                            p_cam = None
+                    if p_cam is None:
+                        raise ValueError("告警高清相机打开失败")
+                    p_cam.skip_frames(8)
+                    fr = p_cam.read()
+                    if fr is None:
+                        raise ValueError("巡检取帧为空")
+                    hd_jpg = fr.to_jpeg(88).to_bytes()
+                    vlm_fr = fr.resize(1280, 720) if (fr.width() != 1280 or fr.height() != 720) else fr
+                    vlm_jpg = vlm_fr.to_jpeg(85).to_bytes()
+                    return hd_jpg, vlm_jpg
+                finally:
+                    if p_cam is not None:
+                        try:
+                            p_cam.close()
+                        except Exception:
+                            pass
+                    if with_light and fill_light is not None:
+                        fill_light.set_capture_light(False)
+
+        # 单次真实闭店巡检（双帧复核 + 告警瞬间留存 1920x1080 高清图并随飞书红卡发出）
         def _run_patrol_once(*, sim_night: bool = False):
             from src.modules import patrol
 
+            last_hd: dict[str, Optional[bytes]] = {"jpeg": None}
+
             def _cap_frame() -> str:
-                with cam_lock:
-                    _close_preview_cam()
-                    p_cam = camera.Camera(1280, 720, image.Format.FMT_RGB888)
-                    try:
-                        p_cam.skip_frames(10)
-                        fr = p_cam.read()
-                        if fr is None:
-                            raise ValueError("巡检取帧为空")
-                        p_path = tmp_dir / f"patrol_{int(time.time()*1000)}.jpg"
-                        p_path.write_bytes(fr.to_jpeg(85).to_bytes())
-                        return str(p_path)
-                    finally:
-                        p_cam.close()
+                hd_jpg, vlm_jpg = _capture_alert_hd_jpeg(with_light=False)
+                if hd_jpg:
+                    last_hd["jpeg"] = hd_jpg
+                p_path = tmp_dir / f"patrol_{int(time.time()*1000)}.jpg"
+                p_path.write_bytes(vlm_jpg or hd_jpg or b"")
+                return str(p_path)
 
             moment = state.now_dt()
             if sim_night:
@@ -1142,20 +1171,39 @@ def run_app(
             try:
                 send_feishu = feishu_notify.is_enabled(target_db, "notify_alert")
                 with receipt_flow.use_db(target_db):
-                    res = patrol.check_once(_cap_frame, now=moment, send=send_feishu, speak=False)
+                    res = patrol.check_once(_cap_frame, now=moment, send=False, speak=False)
                 st = res.get("status", "unknown")
                 detail = res.get("detail", "")
-                fs_tag = " · 已推飞书" if res.get("feishu") == "sent" else (" · 飞书失败待补发" if res.get("feishu") == "failed" else "")
-                state.patrol_last_msg = f"巡检结果：{st} · {detail}{fs_tag}"
-                state.set_toast(state.patrol_last_msg, C_RED if st == "alert" else C_GREEN, duration=3.5)
+                fs_tag = ""
                 if st == "alert":
+                    aid = res.get("alert_id")
+                    ev_path = None
+                    if aid and last_hd["jpeg"]:
+                        try:
+                            ev_path = feishu_notify.save_alert_evidence(
+                                target_db, int(aid), last_hd["jpeg"], kind="intrusion"
+                            )
+                        except Exception:
+                            ev_path = None
                     if fill_light is not None:
                         fill_light.trigger_alert_strobe()
                     spoken = alarm_speaker.speak_alarm("intrusion") if alarm_speaker is not None else "off"
                     if spoken != "playing":
                         audio.play("error")
+                    if send_feishu and aid:
+                        fres = feishu_notify.push_patrol_alert(
+                            target_db, int(aid), detail, image_path=ev_path
+                        )
+                        res["feishu"] = fres.get("status", "failed")
+                        res["image_sent"] = fres.get("image_sent", False)
+                        if fres.get("ok"):
+                            fs_tag = " · 已推飞书(含高清图)" if fres.get("image_sent") else " · 已推飞书"
+                        else:
+                            fs_tag = " · 飞书失败待补发"
                 else:
                     audio.play("confirm")
+                state.patrol_last_msg = f"巡检结果：{st} · {detail}{fs_tag}"
+                state.set_toast(state.patrol_last_msg, C_RED if st == "alert" else C_GREEN, duration=3.5)
                 return res
             except Exception as exc:
                 state.patrol_last_msg = f"巡检异常：{str(exc)[:22]}"
@@ -1254,18 +1302,40 @@ def run_app(
                 fill_light.set_active(False)
             gesture_guard.reset_cooldown(time.monotonic())
 
-        def _trigger_tamper_vlm(detail: str):
+        def _handle_tamper_evidence_and_vlm(alert_id: int, detail: str):
             def _job():
                 if not imu_vlm_lock.acquire(blocking=False):
                     return
                 try:
+                    # 1. 瞬时补光抓拍 1920x1080 高清取证图，随后立即拉起高频频闪警示
+                    ev_path = None
+                    try:
+                        hd_jpg, _ = _capture_alert_hd_jpeg(with_light=True)
+                        if hd_jpg:
+                            ev_path = feishu_notify.save_alert_evidence(
+                                target_db, alert_id, hd_jpg, kind="tamper"
+                            )
+                    except Exception:
+                        ev_path = None
+                    if fill_light is not None:
+                        fill_light.trigger_alert_strobe()
+
+                    # 2. 推送飞书红色防搬动告警卡（配了 App ID 自动随卡附 1080p 高清大图）
+                    if feishu_notify.is_enabled(target_db, "notify_alert"):
+                        fres = feishu_notify.push_tamper_alert(
+                            target_db, alert_id, detail, image_path=ev_path
+                        )
+                        if fres.get("ok") and fres.get("image_sent"):
+                            state.set_toast("防搬动高清照已发至飞书群", C_RED, duration=3.5)
+
+                    # 3. 追加 MiniCPM-V 双帧视觉复核
                     res = _run_patrol_once(sim_night=True)
                     st = res.get("status", "unknown")
-                    state.patrol_last_msg = f"防搬动视觉复核：{st} · {res.get('detail', '')}"
+                    state.patrol_last_msg = f"防搬动复核：{st} · {res.get('detail', '')}"
                     state.refresh_metrics()
                 finally:
                     imu_vlm_lock.release()
-            threading.Thread(target=_job, name="pineakeeper-imu-vlm", daemon=True).start()
+            threading.Thread(target=_job, name="pineakeeper-imu-evidence", daemon=True).start()
 
         state.callbacks["on_enter_patrol"] = _on_enter_patrol
         state.callbacks["on_leave_patrol"] = _on_leave_patrol
@@ -1327,22 +1397,13 @@ def run_app(
                         if evt is not None:
                             rec = imu_guard.record_tamper_event(target_db, evt["detail"])
                             state.imu_patrol_status = f"物理防搬动告警 · {evt['detail']}"
-                            state.patrol_last_msg = f"[六轴告警] {evt['detail']}，正在调用 MiniCPM-V 复核..."
+                            state.patrol_last_msg = f"[六轴告警] {evt['detail']}，正在高清抓拍并推飞书..."
                             state.set_toast(f"防搬动告警：{evt['detail']}", C_RED, duration=4.0)
-                            if fill_light is not None:
-                                fill_light.trigger_alert_strobe()
                             spoken = alarm_speaker.speak_alarm("tamper") if alarm_speaker is not None else "off"
                             if spoken != "playing":
                                 audio.play("error")
-                            if feishu_notify.is_enabled(target_db, "notify_alert"):
-                                threading.Thread(
-                                    target=feishu_notify.push_tamper_alert,
-                                    args=(target_db, rec["alert_id"], evt["detail"]),
-                                    name="pineakeeper-feishu-tamper",
-                                    daemon=True,
-                                ).start()
                             state.refresh_metrics()
-                            _trigger_tamper_vlm(evt["detail"])
+                            _handle_tamper_evidence_and_vlm(int(rec["alert_id"]), evt["detail"])
                         else:
                             state.imu_patrol_status = f"{imu_reader.chip_name} 静置守护中 · 偏移 {tamper_guard.last_tilt_deg:.1f}°"
 

@@ -512,12 +512,18 @@ def query_readonly_logs(db_path: Path, *, biz_date: Optional[str] = None) -> dic
                 ).fetchall()
             ]
         if "patrol_checks" in tables:
-            patrols = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT id, ts, night, status, detail, alert_id, feishu FROM patrol_checks ORDER BY id DESC LIMIT 60"
-                ).fetchall()
-            ]
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(patrol_checks)").fetchall()}
+            sel_img = ", image_file" if "image_file" in cols else ", NULL AS image_file"
+            for r in conn.execute(
+                f"SELECT id, ts, night, status, detail, alert_id, feishu{sel_img} FROM patrol_checks ORDER BY id DESC LIMIT 60"
+            ).fetchall():
+                item = dict(r)
+                img_name = str(item.get("image_file") or "").strip()
+                if img_name and feishu_notify.safe_evidence_path(db_path, img_name) is not None:
+                    item["image_url"] = f"/api/evidence/{img_name}"
+                else:
+                    item["image_url"] = ""
+                patrols.append(item)
         if "alerts" in tables:
             alerts = [
                 dict(r)
@@ -954,7 +960,7 @@ _APP_HTML = r"""<!doctype html>
           <div tabindex="0" role="region" aria-labelledby="pat-cap" class="table-wrapper">
             <table>
               <caption id="pat-cap" class="sr-only">闭店巡检日志</caption>
-              <thead><tr><th>巡检时间</th><th>状态</th><th>视觉判定摘要</th><th>关联告警</th><th>飞书通知</th></tr></thead>
+              <thead><tr><th>巡检时间</th><th>状态</th><th>视觉判定摘要</th><th>关联告警</th><th>高清抓拍</th><th>飞书通知</th></tr></thead>
               <tbody id="pat-tbody"></tbody>
             </table>
           </div>
@@ -990,6 +996,14 @@ _APP_HTML = r"""<!doctype html>
           <div class="field" style="grid-column:1 / -1;">
             <label for="fs-secret">签名校验密钥（可选；若机器人未开启签名校验请留空）</label>
             <input id="fs-secret" type="password" placeholder="留空表示保持原密钥或不使用签名校验" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="fs-app-id">飞书自建应用 App ID（可选 · 用于告警随卡发高清图） <small id="fs-app-masked" style="color:var(--brand);font-weight:500;"></small></label>
+            <input id="fs-app-id" type="text" placeholder="cli_xxxxxxxxxxxxxxxx（开通 im:resource 权限）" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="fs-app-secret">飞书自建应用 App Secret（可选 · 0600 私有保存）</label>
+            <input id="fs-app-secret" type="password" placeholder="留空表示保持原密钥" autocomplete="off">
           </div>
         </div>
         <div class="head-tools" style="margin:12px 0;gap:14px;">
@@ -1050,6 +1064,19 @@ _APP_HTML = r"""<!doctype html>
     <button value="cancel" autofocus>取消保留</button>
     <button value="confirm" id="reset-do-btn" class="btn-danger" disabled>确认清空</button>
   </form>
+</dialog>
+
+<!-- Native Modal Dialog 3: 告警高清取证原图预览 -->
+<dialog id="evidence-dlg" closedby="any" aria-labelledby="ev-dlg-title" style="width:min(860px,calc(100% - 28px));">
+  <h1 id="ev-dlg-title">告警高清现场抓拍</h1>
+  <p id="ev-dlg-sub" style="font-size:13px;color:var(--sub);margin-bottom:10px;"></p>
+  <div style="border-radius:14px;overflow:hidden;border:1px solid var(--border);background:#1C1917;">
+    <img id="ev-dlg-img" alt="告警高清现场抓拍" style="display:block;width:100%;max-height:66vh;object-fit:contain;">
+  </div>
+  <div class="dlg-actions">
+    <a id="ev-dlg-dl" class="btn-link btn-sm" download="alert_hd.jpg">下载原图</a>
+    <button type="button" class="btn-primary btn-sm" id="ev-dlg-close">关闭</button>
+  </div>
 </dialog>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -1339,14 +1366,25 @@ async function loadLogs(){
   const fsMap = {sent:['pill-green','已推飞书'],failed:['pill-rose','推送失败'],running:['pill-amber','发送中'],off:['pill-sky','未开启'],pending:['pill-amber','待发送']};
   pt.innerHTML = res.patrol_checks.length ? res.patrol_checks.map(r => {
     const fm = fsMap[r.feishu] || ['pill-sky', r.feishu || '—'];
+    const thumb = r.image_url
+      ? `<button type="button" class="btn-sm ev-open-btn" data-url="${esc(r.image_url)}" data-title="告警 #${esc(r.alert_id||'')} · ${esc(r.ts||'')}" data-sub="${esc(r.detail||'')}" style="padding:2px;border-radius:8px;overflow:hidden;"><img src="${esc(r.image_url)}" alt="高清抓拍" style="width:68px;height:38px;object-fit:cover;display:block;border-radius:6px;"></button>`
+      : '<span style="color:var(--sub)">—</span>';
     return `<tr>
     <th scope="row">${esc(r.ts||'')}</th>
     <td data-label="状态"><span class="pill ${r.status==='alert'?'pill-rose':(r.status==='clear'?'pill-green':'pill-amber')}">${esc(r.status)}</span></td>
     <td data-label="判定摘要">${esc(r.detail||'')}</td>
     <td data-label="告警号">${r.alert_id?'#'+r.alert_id:'—'}</td>
+    <td data-label="高清抓拍">${thumb}</td>
     <td data-label="飞书通知"><span class="pill ${fm[0]}">${esc(fm[1])}</span></td>
   </tr>`;
-  }).join('') : '<tr><td colspan="5" class="empty">暂无闭店巡检记录</td></tr>';
+  }).join('') : '<tr><td colspan="6" class="empty">暂无闭店巡检记录</td></tr>';
+  pt.querySelectorAll('.ev-open-btn').forEach(btn => btn.addEventListener('click', () => {
+    document.getElementById('ev-dlg-title').textContent = btn.dataset.title || '告警高清现场抓拍';
+    document.getElementById('ev-dlg-sub').textContent = btn.dataset.sub || '';
+    document.getElementById('ev-dlg-img').src = btn.dataset.url;
+    document.getElementById('ev-dlg-dl').href = btn.dataset.url;
+    document.getElementById('evidence-dlg').showModal();
+  }));
 }
 
 async function loadFeishuStatus(){
@@ -1355,7 +1393,8 @@ async function loadFeishuStatus(){
     const st = res.feishu || {};
     const pill = document.getElementById('fs-status-pill');
     if (st.active){
-      pill.textContent = st.has_secret ? '已启用（含签名校验）' : '已配置并启用';
+      const imgTag = st.has_image_upload ? ' · 高清大图已启' : ' · 仅文字卡';
+      pill.textContent = (st.has_secret ? '已启用(签名)' : '已启用') + imgTag;
       pill.className = 'pill pill-green';
     } else if (st.configured){
       pill.textContent = '已配置（已暂停）';
@@ -1365,6 +1404,7 @@ async function loadFeishuStatus(){
       pill.className = 'pill pill-amber';
     }
     document.getElementById('fs-masked').textContent = st.masked_url ? `当前：${st.masked_url}` : '';
+    document.getElementById('fs-app-masked').textContent = st.masked_app_id ? `已配：${st.masked_app_id}` : '';
     document.getElementById('fs-enabled').checked = st.enabled !== false;
     document.getElementById('fs-alert').checked = st.notify_alert !== false;
     document.getElementById('fs-shortage').checked = st.notify_shortage !== false;
@@ -1415,16 +1455,23 @@ document.getElementById('feishu-form').addEventListener('submit', async (e) => {
   };
   const urlVal = document.getElementById('fs-webhook').value.trim();
   const secVal = document.getElementById('fs-secret').value.trim();
+  const appIdVal = document.getElementById('fs-app-id').value.trim();
+  const appSecVal = document.getElementById('fs-app-secret').value.trim();
   if (urlVal) body.webhook_url = urlVal;
   if (secVal) body.secret = secVal;
+  if (appIdVal) body.app_id = appIdVal;
+  if (appSecVal) body.app_secret = appSecVal;
   try{
     await api('/api/feishu/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
     document.getElementById('fs-webhook').value = '';
     document.getElementById('fs-secret').value = '';
+    document.getElementById('fs-app-id').value = '';
+    document.getElementById('fs-app-secret').value = '';
     toast('飞书推送配置已安全保存');
     loadFeishuStatus();
   }catch(err){ toast(err.message); }
 });
+document.getElementById('ev-dlg-close').addEventListener('click', () => document.getElementById('evidence-dlg').close());
 document.getElementById('fs-test-btn').addEventListener('click', async () => {
   try{
     const r = await api('/api/feishu/test', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
@@ -1443,6 +1490,8 @@ document.getElementById('fs-clear-btn').addEventListener('click', async () => {
     await api('/api/feishu/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({clear:true})});
     document.getElementById('fs-webhook').value = '';
     document.getElementById('fs-secret').value = '';
+    document.getElementById('fs-app-id').value = '';
+    document.getElementById('fs-app-secret').value = '';
     toast('飞书配置已清除');
     loadFeishuStatus();
   }catch(err){ toast(err.message); }
@@ -1762,6 +1811,15 @@ def make_web_console_server(
                 self._send_json(200, {"ok": True, "feishu": feishu_notify.public_config_status(db_path)})
                 return
 
+            if path.startswith("/api/evidence/"):
+                fname = path[len("/api/evidence/"):]
+                ev = feishu_notify.safe_evidence_path(db_path, fname)
+                if ev is None:
+                    self._send_json(404, {"ok": False, "error": "取证抓拍不存在"})
+                    return
+                self._send_bytes(200, ev.read_bytes(), "image/jpeg")
+                return
+
             if path == "/mirror":
                 self._send_bytes(200, _MIRROR_CLEAN_HTML.encode("utf-8"), "text/html; charset=utf-8")
                 return
@@ -1921,6 +1979,8 @@ def make_web_console_server(
                         db_path,
                         webhook_url=body.get("webhook_url"),
                         secret=body.get("secret"),
+                        app_id=body.get("app_id"),
+                        app_secret=body.get("app_secret"),
                         enabled=body.get("enabled"),
                         notify_alert=body.get("notify_alert"),
                         notify_shortage=body.get("notify_shortage"),
