@@ -58,7 +58,7 @@ def angle_between_deg(u1: tuple[float, float, float], u2: tuple[float, float, fl
 
 
 class PatrolTamperGuard:
-    """闭店值守六轴物理防搬动/防撬检测器（带瞬时抖动滤波与冷却去重）。"""
+    """闭店值守六轴物理防搬动/防撬检测器（带放稳标定、瞬时抖动滤波与触发后静置自复位，防死循环轰炸）。"""
 
     def __init__(
         self,
@@ -68,12 +68,18 @@ class PatrolTamperGuard:
         shake_threshold_dps: float = 45.0,
         shake_hold_sec: float = 0.45,
         cooldown_sec: float = 15.0,
+        arm_settle_sec: float = 1.5,
+        rebaseline_rest_sec: float = 2.0,
+        rest_gyro_dps: float = 12.0,
     ):
         self.tilt_threshold_deg = float(tilt_threshold_deg)
         self.tilt_hold_sec = float(tilt_hold_sec)
         self.shake_threshold_dps = float(shake_threshold_dps)
         self.shake_hold_sec = float(shake_hold_sec)
         self.cooldown_sec = float(cooldown_sec)
+        self.arm_settle_sec = float(arm_settle_sec)
+        self.rebaseline_rest_sec = float(rebaseline_rest_sec)
+        self.rest_gyro_dps = float(rest_gyro_dps)
 
         self.armed: bool = False
         self.baseline: Optional[tuple[float, float, float]] = None
@@ -81,43 +87,83 @@ class PatrolTamperGuard:
         self.last_gyro_dps: float = 0.0
         self._tilt_since: Optional[float] = None
         self._shake_since: Optional[float] = None
+        self._settle_since: Optional[float] = None
+        self._rest_since: Optional[float] = None
+        self._displaced: bool = False
         self._last_trigger_at: float = -1e9
         self.trigger_count: int = 0
 
     def arm(self, sample: Optional[ImuSample] = None) -> None:
         self.armed = True
-        self.baseline = sample.unit_acc() if sample is not None else None
+        self.baseline = sample.unit_acc() if (sample is not None and sample.gyro_dps <= self.rest_gyro_dps) else None
         self.last_tilt_deg = 0.0
         self.last_gyro_dps = 0.0
         self._tilt_since = None
         self._shake_since = None
+        self._settle_since = None
+        self._rest_since = None
+        self._displaced = False
 
     def disarm(self) -> None:
         self.armed = False
         self.baseline = None
         self._tilt_since = None
         self._shake_since = None
+        self._settle_since = None
+        self._rest_since = None
+        self._displaced = False
 
     def update(self, sample: ImuSample) -> Optional[dict]:
-        """喂入一帧六轴读数；仅在确认持续搬动/倾倒且未在冷却期时返回触发详情字典。"""
+        """喂入一帧六轴读数；仅在确认持续搬动/倾倒且未在冷却期时返回触发详情字典。
+
+        防重复轰炸机制：
+        - 进入值守未给静态基准时，须连续静置 >= arm_settle_sec 才锁基准（避免手拿点屏时锁歪）；
+        - 触发一次倾角偏移告警后进入 displaced 锁存态：若设备静置在新角度不再移动，
+          绝不每隔 cooldown_sec 无限连环报警；静置满 rebaseline_rest_sec 后自动以新姿态重新布防，
+          仅当再次被搬动/倾斜或持续剧烈晃动时才发新告警。
+        """
         if not self.armed:
             return None
         u = sample.unit_acc()
         if u is None:
             return None
+        gyro = sample.gyro_dps
+        self.last_gyro_dps = round(gyro, 1)
+
         if self.baseline is None:
-            # 仅在相对静止时锁定静置基准
-            if sample.gyro_dps <= 15.0:
-                self.baseline = u
+            # 须连续静置 arm_settle_sec 才锁定静置基准，避免手拿点屏瞬间锁歪
+            if gyro <= self.rest_gyro_dps:
+                if self._settle_since is None:
+                    self._settle_since = sample.ts
+                elif (sample.ts - self._settle_since) >= self.arm_settle_sec:
+                    self.baseline = u
+                    self._settle_since = None
+                    self.last_tilt_deg = 0.0
+            else:
+                self._settle_since = None
             return None
 
         tilt = angle_between_deg(u, self.baseline)
-        gyro = sample.gyro_dps
         self.last_tilt_deg = round(tilt, 1)
-        self.last_gyro_dps = round(gyro, 1)
 
-        # 持续倾角偏移检测（过滤瞬时碰桌）
-        if tilt >= self.tilt_threshold_deg:
+        # 触发偏移告警后：静止在新角度时不重复报倾角告警，待静置满 rebaseline_rest_sec 自动重锁新基准
+        if self._displaced:
+            if gyro <= self.rest_gyro_dps:
+                if self._rest_since is None:
+                    self._rest_since = sample.ts
+                elif (sample.ts - self._rest_since) >= self.rebaseline_rest_sec:
+                    self.baseline = u
+                    self.last_tilt_deg = 0.0
+                    self._displaced = False
+                    self._rest_since = None
+                    self._tilt_since = None
+                    self._shake_since = None
+                    return None
+            else:
+                self._rest_since = None
+
+        # 持续倾角偏移检测（仅在未处于 displaced 锁存态时触发，过滤瞬时碰桌）
+        if not self._displaced and tilt >= self.tilt_threshold_deg:
             if self._tilt_since is None:
                 self._tilt_since = sample.ts
         else:
@@ -139,6 +185,10 @@ class PatrolTamperGuard:
         if reason and (sample.ts - self._last_trigger_at) >= self.cooldown_sec:
             self._last_trigger_at = sample.ts
             self.trigger_count += 1
+            self._displaced = True
+            self._rest_since = None
+            self._tilt_since = None
+            self._shake_since = None
             return {
                 "type": "camera_moved",
                 "tilt_deg": round(tilt, 1),

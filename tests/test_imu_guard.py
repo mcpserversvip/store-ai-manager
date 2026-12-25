@@ -46,6 +46,18 @@ class ImuGuardTests(unittest.TestCase):
         self.assertIsNone(g.update(tilted4))
         self.assertEqual(g.trigger_count, 1)
 
+        # 3.5 持续静置在新倾斜角度超过 60s（远超冷却期）→ 绝不每 15s 连环误报，静置 2s 后自动以新姿态重新布防
+        for t in (14.6, 28.0, 45.0, 70.0):
+            still_new = imu_guard.ImuSample(1.35, 1.75, -1.05, 0.4, 0.2, 0.1, ts=t)
+            self.assertIsNone(g.update(still_new))
+        self.assertEqual(g.trigger_count, 1)
+
+        # 3.6 再次从新静置姿态被掰回原位（相对新基准又偏移 ~35°）→ 正常触发第 2 次告警
+        self.assertIsNone(g.update(imu_guard.ImuSample(-0.17, 2.20, -1.05, 2.0, 1.0, 0.5, ts=72.0)))
+        evt2 = g.update(imu_guard.ImuSample(-0.17, 2.20, -1.05, 1.0, 0.5, 0.2, ts=72.6))
+        self.assertIsNotNone(evt2)
+        self.assertEqual(g.trigger_count, 2)
+
         # 4. 落库后网页端只读巡检日志立即可见
         rec = imu_guard.record_tamper_event(self.db, evt["detail"])
         self.assertTrue(rec["ok"])

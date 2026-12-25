@@ -1282,8 +1282,9 @@ def run_app(
         def _on_enter_patrol():
             voice.stop()
             if imu_reader.available:
-                tamper_guard.arm(imu_reader.read())
-                state.imu_patrol_status = f"{imu_reader.chip_name} 静置守护中 · 偏移 0.0°"
+                # 不立刻抓手拿点屏时的歪角度，待放稳静置 1.5s 后自动锁定静置基准
+                tamper_guard.arm(None)
+                state.imu_patrol_status = f"{imu_reader.chip_name} 正在校准静置基准，请放稳设备..."
 
         def _on_leave_patrol():
             patrol_stop.set()
@@ -1405,7 +1406,10 @@ def run_app(
                             state.refresh_metrics()
                             _handle_tamper_evidence_and_vlm(int(rec["alert_id"]), evt["detail"])
                         else:
-                            state.imu_patrol_status = f"{imu_reader.chip_name} 静置守护中 · 偏移 {tamper_guard.last_tilt_deg:.1f}°"
+                            if tamper_guard.baseline is None:
+                                state.imu_patrol_status = f"{imu_reader.chip_name} 正在校准静置基准，请放稳设备..."
+                            else:
+                                state.imu_patrol_status = f"{imu_reader.chip_name} 静置守护中 · 偏移 {tamper_guard.last_tilt_deg:.1f}°"
 
             # 3. 实时取景（打卡页 640x480 26.8FPS；拍单页 1920x1080 所见即所得，点按瞬间零延迟锁存当前高清帧）
             cam_frame = None
