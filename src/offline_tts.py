@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import array
 import os
 import re
 import subprocess
@@ -41,6 +42,36 @@ def sanitize_for_melotts(text: str) -> str:
     return cleaned
 
 
+def resample_mono_to_stereo_48k(pcm_mono: bytes, src_rate: int, dst_rate: int = 48000) -> bytes:
+    """将 MeloTTS 输出的 16-bit 单声道 PCM 线性重采样并转为 48kHz 立体声（匹配 Axera Audio plughw:0,1）。"""
+    samples = array.array("h")
+    samples.frombytes(pcm_mono[: len(pcm_mono) - (len(pcm_mono) % 2)])
+    n_in = len(samples)
+    if n_in == 0:
+        return b""
+    if src_rate == dst_rate:
+        out = array.array("h", [0] * (n_in * 2))
+        for i, v in enumerate(samples):
+            out[2 * i] = v
+            out[2 * i + 1] = v
+        return out.tobytes()
+
+    n_out = max(1, int(round(n_in * (dst_rate / float(src_rate)))))
+    ratio = (n_in - 1) / float(max(1, n_out - 1))
+    out = array.array("h", [0] * (n_out * 2))
+    for i in range(n_out):
+        pos = i * ratio
+        idx = int(pos)
+        frac = pos - idx
+        s0 = samples[idx]
+        s1 = samples[idx + 1] if idx + 1 < n_in else s0
+        v = int(round(s0 + (s1 - s0) * frac))
+        v = -32767 if v < -32767 else (32767 if v > 32767 else v)
+        out[2 * i] = v
+        out[2 * i + 1] = v
+    return out.tobytes()
+
+
 def synthesize_wav_with_melotts(
     text: str,
     out_wav: Path,
@@ -49,7 +80,7 @@ def synthesize_wav_with_melotts(
     speed: float = 0.92,
     tts_instance=None,
 ) -> Path:
-    """使用板端 MeloTTS-ZH 合成 44.1kHz 16-bit 单声道 WAV（output_pcm=True + wave 原子写盘）。"""
+    """使用板端 MeloTTS-ZH 合成并转为 48kHz 16-bit 立体声 WAV（原生兼容 Axera plughw:0,1）。"""
     clean = sanitize_for_melotts(text)
     if not clean:
         raise ValueError("待合成语音文本为空")
@@ -65,15 +96,16 @@ def synthesize_wav_with_melotts(
     if len(pcm) < 2048:
         raise RuntimeError(f"MeloTTS 合成结果过短（{len(pcm)} bytes）")
     sr = int(tts.samplerate()) if hasattr(tts, "samplerate") else 44100
+    stereo_48k = resample_mono_to_stereo_48k(pcm, src_rate=sr, dst_rate=48000)
 
     out = Path(out_wav)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
     with wave.open(str(tmp), "wb") as wf:
-        wf.setnchannels(1)
+        wf.setnchannels(2)
         wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(pcm)
+        wf.setframerate(48000)
+        wf.writeframes(stereo_48k)
     os.replace(tmp, out)
     return out
 

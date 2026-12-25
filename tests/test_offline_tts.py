@@ -45,9 +45,9 @@ class OfflineTtsTests(unittest.TestCase):
             self.assertEqual(out, wav_p)
             self.assertTrue(wav_p.is_file())
             with wave.open(str(wav_p), "rb") as wf:
-                self.assertEqual(wf.getnchannels(), 1)
+                self.assertEqual(wf.getnchannels(), 2)
                 self.assertEqual(wf.getsampwidth(), 2)
-                self.assertEqual(wf.getframerate(), 44100)
+                self.assertEqual(wf.getframerate(), 48000)
                 self.assertGreater(wf.getnframes(), 10000)
 
     def test_speaker_throttle_and_voice_mutex(self):
