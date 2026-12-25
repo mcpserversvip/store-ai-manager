@@ -1,0 +1,1018 @@
+#!/usr/bin/env python3
+"""松果掌柜（PineaKeeper）现代温暖极简 UI 渲染引擎（Pillow 抗锯齿圆角卡片 + 矢量图标 + 丝滑触控水波纹）。
+
+设计语言：「栗金暖白 · 现代消费级智能硬件风（Warm Artisan Modern）」
+- 柔和暖米白画布 (#F5F2EC) + 纯白圆角悬浮卡片 (radius=18) + 柔和底部微投影；
+- 精致几何矢量图标（彻底告别缺字/emoji 方框）+ 多档预缓存抗锯齿中文字体；
+- 真实色彩口袋胶囊标签（红/蓝/绿/黄/橙/紫/白/黑袋）与大/中/小标规格胶囊；
+- 小屏友好声光触控反馈：按压瞬间色晕高亮＋微下沉＋两层半透明水波纹＋顶部灵动胶囊提示。
+"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Optional
+
+from PIL import Image, ImageDraw, ImageFont
+
+from board.pineakeeper_ui import Button, PineaKeeperState, SCREEN_H, SCREEN_W
+from src import chestnut_ops
+
+# ── 现代温暖极简色板 ───────────────────────────────────────────
+BG = (245, 242, 236)            # #F5F2EC 暖米白画布
+SURFACE = (255, 255, 255)       # #FFFFFF 纯净白卡片
+SURFACE_ALT = (250, 248, 244)   # #FAF8F4 暖浅次表面
+BORDER = (231, 226, 216)        # #E7E2D8 温润细边框
+INK = (28, 25, 23)              # #1C1917 炭黑主文字
+INK_MID = (68, 64, 60)          # #44403C 次主文字
+INK_SUB = (120, 113, 108)       # #78716C 暖灰辅助文字
+INK_FAINT = (168, 162, 158)     # #A8A29E 淡提示文字
+
+CHESTNUT = (194, 109, 45)       # #C26D2D 松果栗金品牌色
+CHESTNUT_SOFT = (254, 243, 232) # #FEF3E8
+EMERALD = (22, 163, 74)         # #16A34A 翡翠确认/语音在线
+EMERALD_DARK = (16, 128, 58)
+EMERALD_SOFT = (236, 253, 245)  # #ECFDF5
+SKY = (37, 99, 235)             # #2563EB 晴空蓝
+SKY_DARK = (29, 78, 216)
+SKY_SOFT = (239, 246, 255)      # #EFF6FF
+AMBER = (217, 119, 6)           # #D97706 暖琥珀
+AMBER_SOFT = (255, 251, 235)    # #FFFBEB
+VIOLET = (109, 40, 217)         # #6D28D9 柔暮紫
+VIOLET_SOFT = (245, 243, 255)   # #F5F3FF
+ROSE = (220, 38, 38)            # #DC2626 柔警示红
+ROSE_DARK = (185, 28, 28)
+ROSE_SOFT = (254, 242, 242)     # #FEF2F2
+SLATE = (100, 116, 139)         # #64748B 中性灰蓝
+SLATE_SOFT = (241, 245, 249)    # #F1F5F9
+DARK_GLASS = (28, 25, 23, 235)  # 顶栏灵动胶囊磨砂深炭
+
+# 口袋颜色真实视觉映射：(浅胶囊背景, 圆点/文字强调色)
+BAG_COLOR_STYLES = {
+    "红袋": ((254, 226, 226), (220, 38, 38)),
+    "蓝袋": ((219, 234, 254), (37, 99, 235)),
+    "绿袋": ((220, 252, 231), (22, 163, 74)),
+    "黄袋": ((254, 243, 199), (202, 138, 4)),
+    "橙袋": ((255, 237, 213), (234, 88, 12)),
+    "紫袋": ((243, 232, 255), (147, 51, 234)),
+    "白袋": ((243, 244, 246), (107, 114, 128)),
+    "黑袋": ((229, 231, 235), (31, 41, 55)),
+}
+
+# 按钮主题映射：tile（纯白卡片+柔色图标）或 solid（精致实心胶囊主操作）
+BUTTON_THEMES = {
+    "go_attendance": ("tile", SKY, SKY_SOFT, "attendance"),
+    "go_receipt": ("tile", EMERALD, EMERALD_SOFT, "receipt"),
+    "go_stock": ("tile", CHESTNUT, CHESTNUT_SOFT, "stock"),
+    "go_patrol": ("tile", VIOLET, VIOLET_SOFT, "patrol"),
+    "att_punch_in": ("solid", EMERALD, EMERALD_SOFT, "check"),
+    "att_punch_out": ("solid", SKY, SKY_SOFT, "check"),
+    "att_next_staff": ("card", CHESTNUT, CHESTNUT_SOFT, "attendance"),
+    "att_toggle_sim": ("card", AMBER, AMBER_SOFT, "clock"),
+    "rcp_capture": ("solid", SKY, SKY_SOFT, "camera"),
+    "rcp_confirm": ("solid", EMERALD, EMERALD_SOFT, "check"),
+    "rcp_cancel": ("soft", ROSE, ROSE_SOFT, "close"),
+    "rcp_next": ("card", CHESTNUT, CHESTNUT_SOFT, "swap"),
+    "pat_once": ("solid", SKY, SKY_SOFT, "camera"),
+    "pat_toggle_auto": ("solid", VIOLET, VIOLET_SOFT, "patrol"),
+    "pat_toggle_sim": ("card", AMBER, AMBER_SOFT, "clock"),
+    "go_catalog": ("card", VIOLET, VIOLET_SOFT, "catalog"),
+    "stk_count": ("solid", SKY, SKY_SOFT, "camera"),
+    "stk_next": ("card", SLATE, SLATE_SOFT, "swap"),
+    "stk_refresh": ("solid", CHESTNUT, CHESTNUT_SOFT, "refresh"),
+    "cat_next": ("solid", SKY, SKY_SOFT, "swap"),
+    "go_stock": ("tile", CHESTNUT, CHESTNUT_SOFT, "stock"),
+    "web_toggle": ("solid", EMERALD, EMERALD_SOFT, "globe"),
+    "web_rotate": ("card", AMBER, AMBER_SOFT, "refresh"),
+    "web_refresh": ("card", SKY, SKY_SOFT, "swap"),
+}
+
+_FONT_CANDIDATES = (
+    "/maixapp/share/font/SourceHanSansCN-Regular.otf",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+)
+
+
+class FontKit:
+    """启动时一次性加载并缓存全部字号，避免每帧重复解析 OTF/TTC。"""
+
+    def __init__(self, font_path: Optional[str] = None):
+        chosen = None
+        if font_path and Path(font_path).is_file():
+            chosen = font_path
+        else:
+            for cand in _FONT_CANDIDATES:
+                if Path(cand).is_file():
+                    chosen = cand
+                    break
+        self.path = chosen
+        self._cache: dict[int, ImageFont.FreeTypeFont] = {}
+        for sz in (12, 13, 14, 15, 16, 18, 20, 22, 26, 28):
+            self._cache[sz] = self._load(sz)
+
+    def _load(self, size: int):
+        if self.path:
+            try:
+                return ImageFont.truetype(self.path, size)
+            except OSError:
+                pass
+        return ImageFont.load_default()
+
+    def get(self, size: int):
+        if size not in self._cache:
+            self._cache[size] = self._load(size)
+        return self._cache[size]
+
+
+def _truncate(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
+    if not text:
+        return ""
+    if draw.textlength(text, font=font) <= max_w:
+        return text
+    ell = "…"
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid] + ell, font=font) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + ell
+
+
+def _draw_shadow_card(
+    draw: ImageDraw.ImageDraw,
+    box: tuple[int, int, int, int],
+    *,
+    radius: int = 18,
+    fill=SURFACE,
+    outline=BORDER,
+    outline_w: int = 1,
+    shadow: bool = True,
+) -> None:
+    x1, y1, x2, y2 = box
+    if shadow:
+        draw.rounded_rectangle((x1, y1 + 4, x2, y2 + 5), radius=radius, fill=(28, 25, 23, 14))
+        draw.rounded_rectangle((x1 + 1, y1 + 2, x2 - 1, y2 + 2), radius=radius, fill=(28, 25, 23, 10))
+    draw.rounded_rectangle((x1, y1, x2, y2), radius=radius, fill=fill, outline=outline, width=outline_w)
+
+
+def _draw_pill(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    text: str,
+    font,
+    *,
+    bg,
+    fg,
+    dot_color=None,
+    pad_x: int = 9,
+    h: int = 24,
+) -> int:
+    tw = int(draw.textlength(text, font=font))
+    extra = 12 if dot_color is not None else 0
+    w = tw + pad_x * 2 + extra
+    draw.rounded_rectangle((x, y, x + w, y + h), radius=h // 2, fill=bg)
+    tx = x + pad_x
+    if dot_color is not None:
+        cy = y + h // 2
+        draw.ellipse((tx, cy - 4, tx + 8, cy + 4), fill=dot_color)
+        tx += 12
+    draw.text((tx, y + (h - font.size) // 2 - 1), text, font=font, fill=fg)
+    return w
+
+
+# ── 极简几何矢量图标（100% 抗锯齿，无任何乱码方框）───────────────
+def _draw_icon(draw: ImageDraw.ImageDraw, kind: str, cx: int, cy: int, color, size: int = 22) -> None:
+    s = size // 2
+    lw = 2
+    if kind == "pinecone":
+        # 温润松果/栗子几何徽章
+        draw.rounded_rectangle((cx - s, cy - s, cx + s, cy + s), radius=9, fill=CHESTNUT)
+        draw.polygon(
+            [(cx, cy - 8), (cx + 7, cy - 1), (cx + 5, cy + 7), (cx, cy + 9), (cx - 5, cy + 7), (cx - 7, cy - 1)],
+            fill=(255, 248, 238),
+        )
+        draw.line((cx - 4, cy + 1, cx + 4, cy + 1), fill=CHESTNUT, width=2)
+        draw.line((cx, cy - 5, cx, cy + 6), fill=CHESTNUT, width=2)
+    elif kind == "attendance":
+        # 人形剪影 + 对焦四角
+        draw.ellipse((cx - 4, cy - 9, cx + 4, cy - 1), outline=color, width=lw)
+        draw.arc((cx - 8, cy + 1, cx + 8, cy + 13), start=180, end=360, fill=color, width=lw)
+        # 扫描角标
+        draw.line((cx - s, cy - s + 4, cx - s, cy - s, cx - s + 4, cy - s), fill=color, width=lw)
+        draw.line((cx + s - 4, cy - s, cx + s, cy - s, cx + s, cy - s + 4), fill=color, width=lw)
+    elif kind == "receipt":
+        # 圆角单据 + 账目横线
+        draw.rounded_rectangle((cx - 8, cy - 10, cx + 8, cy + 10), radius=3, outline=color, width=lw)
+        draw.line((cx - 4, cy - 4, cx + 4, cy - 4), fill=color, width=lw)
+        draw.line((cx - 4, cy, cx + 4, cy), fill=color, width=lw)
+        draw.line((cx - 4, cy + 4, cx + 1, cy + 4), fill=color, width=lw)
+    elif kind == "stock":
+        # 栗袋/货箱
+        draw.rounded_rectangle((cx - 9, cy - 5, cx + 9, cy + 9), radius=4, outline=color, width=lw)
+        draw.line((cx - 9, cy, cx + 9, cy), fill=color, width=lw)
+        draw.line((cx - 5, cy - 9, cx + 5, cy - 9), fill=color, width=lw)
+        draw.line((cx - 5, cy - 9, cx - 3, cy - 5), fill=color, width=lw)
+        draw.line((cx + 5, cy - 9, cx + 3, cy - 5), fill=color, width=lw)
+    elif kind == "patrol":
+        # 柔和新月 + 星点
+        draw.arc((cx - 8, cy - 8, cx + 8, cy + 8), start=35, end=275, fill=color, width=2)
+        draw.arc((cx - 4, cy - 8, cx + 10, cy + 6), start=65, end=245, fill=color, width=2)
+        draw.ellipse((cx + 4, cy - 8, cx + 8, cy - 4), fill=color)
+    elif kind == "camera":
+        draw.rounded_rectangle((cx - 10, cy - 6, cx + 10, cy + 8), radius=4, outline=color, width=lw)
+        draw.ellipse((cx - 4, cy - 3, cx + 4, cy + 5), outline=color, width=lw)
+        draw.line((cx - 4, cy - 9, cx + 4, cy - 9), fill=color, width=lw)
+    elif kind == "check":
+        draw.line((cx - 7, cy + 1, cx - 2, cy + 6, cx + 8, cy - 5), fill=color, width=3)
+    elif kind == "close":
+        draw.line((cx - 6, cy - 6, cx + 6, cy + 6), fill=color, width=2)
+        draw.line((cx + 6, cy - 6, cx - 6, cy + 6), fill=color, width=2)
+    elif kind == "catalog":
+        for dy in (-5, 0, 5):
+            draw.ellipse((cx - 8, cy + dy - 2, cx - 4, cy + dy + 2), fill=color)
+            draw.line((cx - 1, cy + dy, cx + 8, cy + dy), fill=color, width=2)
+    elif kind == "clock":
+        draw.ellipse((cx - 8, cy - 8, cx + 8, cy + 8), outline=color, width=lw)
+        draw.line((cx, cy - 4, cx, cy, cx + 4, cy + 2), fill=color, width=lw)
+    elif kind == "swap":
+        draw.line((cx - 7, cy - 3, cx + 6, cy - 3), fill=color, width=2)
+        draw.line((cx + 3, cy - 6, cx + 6, cy - 3, cx + 3, cy), fill=color, width=2)
+        draw.line((cx + 7, cy + 4, cx - 6, cy + 4), fill=color, width=2)
+        draw.line((cx - 3, cy + 1, cx - 6, cy + 4, cx - 3, cy + 7), fill=color, width=2)
+    elif kind == "refresh":
+        draw.arc((cx - 8, cy - 8, cx + 8, cy + 8), start=30, end=310, fill=color, width=2)
+        draw.polygon([(cx + 5, cy - 8), (cx + 10, cy - 3), (cx + 3, cy - 2)], fill=color)
+    elif kind == "chevron_right":
+        draw.line((cx - 3, cy - 6, cx + 3, cy, cx - 3, cy + 6), fill=color, width=2)
+    elif kind == "chevron_left":
+        draw.line((cx + 3, cy - 6, cx - 3, cy, cx + 3, cy + 6), fill=color, width=2)
+    elif kind == "globe":
+        draw.ellipse((cx - 8, cy - 8, cx + 8, cy + 8), outline=color, width=2)
+        draw.line((cx - 8, cy, cx + 8, cy), fill=color, width=1)
+        draw.ellipse((cx - 4, cy - 8, cx + 4, cy + 8), outline=color, width=1)
+    elif kind == "light":
+        # 现代暖光太阳/补光灯几何图标
+        draw.ellipse((cx - 4, cy - 4, cx + 4, cy + 4), outline=color, width=2)
+        for ang in range(0, 360, 45):
+            rad = math.radians(ang)
+            x1 = cx + int(round(6.5 * math.cos(rad)))
+            y1 = cy + int(round(6.5 * math.sin(rad)))
+            x2 = cx + int(round(9.0 * math.cos(rad)))
+            y2 = cy + int(round(9.0 * math.sin(rad)))
+            draw.line((x1, y1, x2, y2), fill=color, width=2)
+
+
+def _draw_battery_pill(draw: ImageDraw.ImageDraw, x: int, y: int, battery: dict, font) -> int:
+    """在顶栏绘制紧凑实时电池电量胶囊（含低电红标与充电状态）。"""
+    if not battery or not battery.get("available") or battery.get("percent") is None:
+        return 0
+    pct = max(0, min(100, int(battery["percent"])))
+    charging = bool(battery.get("charging"))
+    low = bool(battery.get("low"))
+    bg = ROSE_SOFT if low else (EMERALD_SOFT if charging else SURFACE_ALT)
+    fg = ROSE if low else (EMERALD_DARK if charging else INK_MID)
+    bar_col = ROSE if low else (EMERALD if (charging or pct > 35) else AMBER)
+
+    txt = f"{pct}%"
+    tw = int(draw.textlength(txt, font=font))
+    h = 24
+    icon_w = 17
+    pad_x = 6
+    w = pad_x + icon_w + 4 + tw + pad_x
+    draw.rounded_rectangle((x, y, x + w, y + h), radius=h // 2, fill=bg)
+
+    # 电池壳体 (14x10) + 右侧极头 (2x4)
+    bx, by = x + pad_x, y + (h - 10) // 2
+    draw.rounded_rectangle((bx, by, bx + 14, by + 10), radius=2, outline=fg, width=1)
+    draw.rectangle((bx + 15, by + 3, bx + 16, by + 7), fill=fg)
+    fill_w = max(1, int(round(10 * pct / 100.0)))
+    if pct > 0:
+        draw.rectangle((bx + 2, by + 2, bx + 2 + fill_w, by + 8), fill=bar_col)
+    if charging:
+        draw.line((bx + 8, by + 1, bx + 5, by + 5, bx + 9, by + 5, bx + 6, by + 9), fill=SURFACE, width=1)
+
+    draw.text((bx + icon_w + 3, y + (h - font.size) // 2 - 1), txt, font=font, fill=fg)
+    return w
+
+
+def _draw_voice_waves(draw: ImageDraw.ImageDraw, x: int, y: int, *, active: bool, t: float, color) -> None:
+    """绘制语音胶囊左侧动态声波条。"""
+    heights = (
+        [int(5 + 5 * abs(math.sin(t * 5.0 + i * 1.1))) for i in range(3)]
+        if active
+        else [4, 7, 4]
+    )
+    for i, h in enumerate(heights):
+        bx = x + i * 5
+        draw.rounded_rectangle((bx, y - h, bx + 3, y + h), radius=1, fill=color)
+
+
+class ModernRenderer:
+    """松果掌柜现代温暖极简渲染器（产出 640x480 RGB Pillow 图像，可直接喂给 MaixPy Display）。"""
+
+    def __init__(self, font_path: Optional[str] = None):
+        self.fonts = FontKit(font_path)
+        self._catalog_cache: Optional[dict] = None
+        self._qr_cache_url: str = ""
+        self._qr_cache_mat: Optional[list[list[bool]]] = None
+
+    def invalidate_catalog(self) -> None:
+        self._catalog_cache = None
+
+    def _catalog(self) -> dict:
+        if self._catalog_cache is None:
+            self._catalog_cache = chestnut_ops.load_catalog()
+        return self._catalog_cache
+
+    def _qr_matrix(self, url: str) -> Optional[list[list[bool]]]:
+        if not url:
+            return None
+        if url != self._qr_cache_url or self._qr_cache_mat is None:
+            from board.pineakeeper_web import encode_qr_matrix
+            self._qr_cache_mat = encode_qr_matrix(url)
+            self._qr_cache_url = url
+        return self._qr_cache_mat
+
+    def _draw_button(self, draw: ImageDraw.ImageDraw, btn: Button, *, pressed: bool, state: PineaKeeperState, now: float) -> None:
+        r = btn.rect
+        dy = 2 if pressed else 0
+        box = (r.x, r.y + dy, r.x + r.w, r.y + r.h + dy)
+
+        # 顶部特殊胶囊按钮：网页开关、补光灯开关、语音开关 & 退出/返回
+        if btn.id == "rcp_light":
+            mode = state.fill_light_mode
+            is_on = mode != "off"
+            bg = (254, 243, 199) if mode == "bright" else (AMBER_SOFT if mode == "soft" else SURFACE)
+            fg = CHESTNUT if mode == "bright" else (AMBER if mode == "soft" else INK_SUB)
+            out_col = AMBER if (pressed or is_on) else BORDER
+            if pressed:
+                bg = (253, 230, 138) if is_on else SLATE_SOFT
+            draw.rounded_rectangle(box, radius=21, fill=bg, outline=out_col, width=2 if pressed else 1)
+            _draw_icon(draw, "light", r.x + 20, r.y + dy + r.h // 2, fg, size=18)
+            f = self.fonts.get(14)
+            lbl = {"off": "补光:关", "soft": "补光:柔", "bright": "补光:亮"}.get(mode, "补光:关")
+            draw.text((r.x + 34, r.y + dy + 12), lbl, font=f, fill=fg)
+            return
+
+        if btn.id == "go_web":
+            is_on = bool(state.web_status.get("running"))
+            bg = SKY_SOFT if is_on else SURFACE
+            fg = SKY_DARK if is_on else INK_SUB
+            out_col = SKY if (pressed or is_on) else BORDER
+            if pressed:
+                bg = (219, 234, 254) if is_on else SLATE_SOFT
+            draw.rounded_rectangle(box, radius=21, fill=bg, outline=out_col, width=2 if pressed else 1)
+            _draw_icon(draw, "globe", r.x + 20, r.y + dy + r.h // 2, fg, size=18)
+            f = self.fonts.get(14)
+            lbl = "网页已开" if is_on else "网页端"
+            draw.text((r.x + 34, r.y + dy + 12), lbl, font=f, fill=fg)
+            return
+
+        if btn.id == "toggle_voice":
+            is_on = state.voice_state == "online"
+            is_starting = state.voice_state == "starting"
+            bg = (220, 252, 231) if is_on else (AMBER_SOFT if is_starting else SURFACE)
+            fg = EMERALD_DARK if is_on else (AMBER if is_starting else INK_SUB)
+            out_col = EMERALD if (pressed or is_on) else BORDER
+            if pressed:
+                bg = (187, 247, 208) if is_on else SLATE_SOFT
+            draw.rounded_rectangle(box, radius=21, fill=bg, outline=out_col, width=2 if pressed else 1)
+            _draw_voice_waves(draw, r.x + 18, r.y + dy + r.h // 2, active=is_on, t=now, color=fg)
+            f = self.fonts.get(15)
+            lbl = "语音在线" if is_on else ("连接中…" if is_starting else "语音已关")
+            draw.text((r.x + 40, r.y + dy + 11), lbl, font=f, fill=fg)
+            return
+
+        if btn.id in ("exit_app", "go_home"):
+            is_exit = btn.id == "exit_app"
+            bg = ROSE_SOFT if (is_exit and pressed) else (SLATE_SOFT if pressed else SURFACE)
+            fg = ROSE if is_exit else INK_MID
+            out_col = ROSE if (is_exit and pressed) else (SKY if pressed else BORDER)
+            draw.rounded_rectangle(box, radius=21, fill=bg, outline=out_col, width=2 if pressed else 1)
+            f = self.fonts.get(15)
+            if is_exit:
+                lbl = "退出"
+                tw = draw.textlength(lbl, font=f)
+                draw.text((r.x + (r.w - tw) / 2, r.y + dy + 11), lbl, font=f, fill=fg)
+            else:
+                _draw_icon(draw, "chevron_left", r.x + 28, r.y + dy + r.h // 2, fg)
+                draw.text((r.x + 42, r.y + dy + 11), "返回", font=f, fill=fg)
+            return
+
+        # 其余功能按钮按主题渲染
+        style, accent, soft_bg, icon = BUTTON_THEMES.get(btn.id, ("card", CHESTNUT, CHESTNUT_SOFT, "check"))
+        # 特例：库存页返回主页/品种页返回库存
+        if btn.id == "go_stock" and state.page == "catalog":
+            style = "card"
+        if btn.id == "pat_toggle_auto" and state.patrol_auto_running:
+            accent, soft_bg = ROSE, ROSE_SOFT
+        if btn.id == "web_toggle" and state.web_status.get("running"):
+            accent, soft_bg = ROSE, ROSE_SOFT
+
+        if not btn.enabled:
+            _draw_shadow_card(draw, box, radius=16, fill=(238, 235, 229), outline=BORDER, shadow=False)
+            f_m = self.fonts.get(18)
+            tw = draw.textlength(btn.label, font=f_m)
+            draw.text((r.x + (r.w - tw) / 2, r.y + (r.h - 20) // 2), btn.label, font=f_m, fill=INK_FAINT)
+            return
+
+        if style == "tile":
+            # 主页 Bento 现代纯白大圆角卡片 + 左侧柔和圆形图标徽章 + 右侧微箭头
+            fill_col = soft_bg if pressed else SURFACE
+            out_col = accent if pressed else BORDER
+            _draw_shadow_card(draw, box, radius=18, fill=fill_col, outline=out_col, outline_w=2 if pressed else 1, shadow=not pressed)
+            ic_cx, ic_cy = r.x + 42, r.y + dy + r.h // 2
+            draw.ellipse((ic_cx - 24, ic_cy - 24, ic_cx + 24, ic_cy + 24), fill=accent if pressed else soft_bg)
+            _draw_icon(draw, icon, ic_cx, ic_cy, SURFACE if pressed else accent, size=22)
+
+            f_title = self.fonts.get(20)
+            f_sub = self.fonts.get(13)
+            draw.text((r.x + 80, r.y + dy + 22), btn.label, font=f_title, fill=INK)
+            if btn.sublabel:
+                sub = _truncate(draw, btn.sublabel.replace("\n", " "), f_sub, r.w - 110)
+                draw.text((r.x + 80, r.y + dy + 54), sub, font=f_sub, fill=INK_SUB)
+            # 右侧轻巧矢量指示箭头
+            _draw_icon(draw, "chevron_right", r.x + r.w - 22, r.y + dy + r.h // 2, accent if pressed else INK_FAINT)
+
+        elif style == "solid":
+            # 主操作高级实心圆角按钮
+            fill_col = tuple(max(0, c - 24) for c in accent) if pressed else accent
+            _draw_shadow_card(draw, box, radius=16, fill=fill_col, outline=SURFACE if pressed else fill_col, outline_w=2 if pressed else 1, shadow=not pressed)
+            f_title = self.fonts.get(19 if r.w >= 170 else 16)
+            f_sub = self.fonts.get(12)
+            tw = draw.textlength(btn.label, font=f_title)
+            if btn.sublabel and r.h >= 78:
+                draw.text((r.x + (r.w - tw) / 2, r.y + dy + r.h // 2 - 22), btn.label, font=f_title, fill=SURFACE)
+                sub = _truncate(draw, btn.sublabel, f_sub, r.w - 16)
+                sw = draw.textlength(sub, font=f_sub)
+                draw.text((r.x + (r.w - sw) / 2, r.y + dy + r.h // 2 + 8), sub, font=f_sub, fill=(255, 255, 255, 215))
+            else:
+                draw.text((r.x + (r.w - tw) / 2, r.y + dy + (r.h - f_title.size) // 2 - 1), btn.label, font=f_title, fill=SURFACE)
+
+        elif style == "soft":
+            # 柔和警示/取消按钮（浅红底深红字，不刺眼）
+            fill_col = accent if pressed else soft_bg
+            fg_col = SURFACE if pressed else accent
+            _draw_shadow_card(draw, box, radius=16, fill=fill_col, outline=accent, outline_w=2 if pressed else 1, shadow=False)
+            f_title = self.fonts.get(18)
+            f_sub = self.fonts.get(12)
+            tw = draw.textlength(btn.label, font=f_title)
+            if btn.sublabel and r.h >= 72:
+                draw.text((r.x + (r.w - tw) / 2, r.y + dy + r.h // 2 - 20), btn.label, font=f_title, fill=fg_col)
+                sub = _truncate(draw, btn.sublabel, f_sub, r.w - 16)
+                sw = draw.textlength(sub, font=f_sub)
+                draw.text((r.x + (r.w - sw) / 2, r.y + dy + r.h // 2 + 7), sub, font=f_sub, fill=fg_col)
+            else:
+                draw.text((r.x + (r.w - tw) / 2, r.y + dy + (r.h - f_title.size) // 2 - 1), btn.label, font=f_title, fill=fg_col)
+
+        else:
+            # 轻量纯白卡片次级操作按钮
+            fill_col = soft_bg if pressed else SURFACE
+            out_col = accent if pressed else BORDER
+            _draw_shadow_card(draw, box, radius=16, fill=fill_col, outline=out_col, outline_w=2 if pressed else 1, shadow=not pressed)
+            f_title = self.fonts.get(17 if r.w >= 170 else 15)
+            f_sub = self.fonts.get(12)
+            lbl = _truncate(draw, btn.label, f_title, r.w - 18)
+            tw = draw.textlength(lbl, font=f_title)
+            if btn.sublabel and r.h >= 64:
+                draw.text((r.x + (r.w - tw) / 2, r.y + dy + r.h // 2 - 19), lbl, font=f_title, fill=INK)
+                sub = _truncate(draw, btn.sublabel, f_sub, r.w - 16)
+                sw = draw.textlength(sub, font=f_sub)
+                draw.text((r.x + (r.w - sw) / 2, r.y + dy + r.h // 2 + 7), sub, font=f_sub, fill=INK_SUB)
+            else:
+                draw.text((r.x + (r.w - tw) / 2, r.y + dy + (r.h - f_title.size) // 2 - 1), lbl, font=f_title, fill=INK)
+
+    def render(
+        self,
+        state: PineaKeeperState,
+        *,
+        camera_rgb: Optional[bytes] = None,
+        camera_size: Optional[tuple[int, int]] = None,
+        yolo_boxes: Optional[list[tuple[int, int, int, int]]] = None,
+    ) -> Image.Image:
+        now = state._clock()
+        im = Image.new("RGB", (SCREEN_W, SCREEN_H), BG)
+        draw = ImageDraw.Draw(im, "RGBA")
+
+        # ── 1. 现代通透顶栏 (0..58) ────────────────────────────
+        draw.rectangle((0, 0, SCREEN_W, 58), fill=SURFACE)
+        draw.line((0, 58, SCREEN_W, 58), fill=BORDER, width=1)
+        _draw_icon(draw, "pinecone", 28, 29, CHESTNUT, size=26)
+        draw.text((48, 16), "松果掌柜", font=self.fonts.get(20), fill=INK)
+        page_tags = {
+            "home": state.now_dt().strftime("%H:%M"),
+            "attendance": "实时打卡",
+            "receipt": "拍单核账",
+            "stock": "门店库存",
+            "catalog": "品种预设",
+            "patrol": "闭店值守",
+            "web": "网页工作台",
+        }
+        tag = page_tags.get(state.page, "")
+        tag_w = _draw_pill(draw, 134, 17, tag, self.fonts.get(12), bg=SURFACE_ALT, fg=INK_SUB, pad_x=7, h=24)
+        if state.battery and state.battery.get("available"):
+            _draw_battery_pill(draw, 134 + tag_w + 5, 17, state.battery, self.fonts.get(11))
+
+        # ── 2. 各页面现代主体内容 ──────────────────────────────
+        if state.page == "home":
+            self._render_home(draw, state, now)
+        elif state.page == "attendance":
+            self._render_attendance(im, draw, state, camera_rgb, camera_size, yolo_boxes)
+        elif state.page == "receipt":
+            self._render_receipt(im, draw, state, camera_rgb, camera_size)
+        elif state.page == "stock":
+            self._render_stock(draw, state)
+        elif state.page == "catalog":
+            self._render_catalog(draw, state)
+        elif state.page == "patrol":
+            self._render_patrol(draw, state)
+        elif state.page == "web":
+            self._render_web(draw, state)
+
+        # ── 3. 绘制所有现代圆角按钮（含按压即刻高亮） ──────────
+        for btn in state.current_buttons():
+            is_pressed = state.pressed_btn_id == btn.id and now < state.pressed_until
+            self._draw_button(draw, btn, pressed=is_pressed, state=state, now=now)
+
+        # ── 4. 顶部悬浮灵动通知胶囊（磨砂深炭，优雅不刺眼） ────
+        if state.toast_text and now < state.toast_until:
+            f_t = self.fonts.get(14)
+            msg = _truncate(draw, state.toast_text, f_t, 520)
+            tw = int(draw.textlength(msg, font=f_t))
+            pw = min(580, tw + 52)
+            px = (SCREEN_W - pw) // 2
+            draw.rounded_rectangle((px, 64, px + pw, 100), radius=18, fill=DARK_GLASS)
+            # 胶囊左侧彩色状态圆点
+            dot_c = EMERALD if state.toast_color[1] > 140 else (ROSE if state.toast_color[0] > 180 and state.toast_color[1] < 90 else AMBER)
+            draw.ellipse((px + 16, 77, px + 26, 87), fill=dot_c)
+            draw.text((px + 34, 73), msg, font=f_t, fill=SURFACE)
+
+        # ── 5. 丝滑半透明抗锯齿触点水波纹 ──────────────────────
+        for rip in list(state.ripples):
+            prog = rip.progress(now)
+            if prog is None:
+                continue
+            alpha_outer = int(170 * (1.0 - prog))
+            alpha_fill = int(55 * (1.0 - prog))
+            rad = int(10 + prog * 28)
+            base_c = CHESTNUT if rip.hit else INK_FAINT
+            if rip.color[0] > 200 and rip.color[1] < 110:
+                base_c = ROSE
+            elif rip.color[1] > 180:
+                base_c = EMERALD
+            draw.ellipse(
+                (rip.x - rad, rip.y - rad, rip.x + rad, rip.y + rad),
+                fill=(base_c[0], base_c[1], base_c[2], alpha_fill),
+                outline=(base_c[0], base_c[1], base_c[2], alpha_outer),
+                width=2,
+            )
+
+        return im
+
+    def _render_home(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState, now: float) -> None:
+        m = state.metrics
+        stock_items = m.get("stock_items") or []
+        if m.get("shortage_count", 0) > 0:
+            stk_val = f"欠库 {m['shortage_count']} 项"
+            stk_sub = "请补录库房取货"
+            stk_col = ROSE
+            stk_soft = ROSE_SOFT
+        elif stock_items:
+            top = stock_items[0]
+            g = f"·{top['grade']}" if top.get("grade") else ""
+            stk_val = f"{top['balance']:g}{top['base_unit']}"
+            stk_sub = f"{top['variety_name']}{g}"
+            stk_col = CHESTNUT
+            stk_soft = CHESTNUT_SOFT
+        else:
+            stk_val = "0 斤"
+            stk_sub = "可语音录库房取货"
+            stk_col = INK_SUB
+            stk_soft = SURFACE_ALT
+
+        cards = [
+            ("今日已确认销售", f"¥{m['confirmed_sales_yuan']:,.2f}", f"已入账 {m['confirmed_count']} 笔", EMERALD, EMERALD_SOFT),
+            ("门店板栗现货", stk_val, stk_sub, stk_col, stk_soft),
+            ("待核与在岗", f"{m['pending_receipts']} 笔待核", f"在岗 {m['clocked_in']} 人 · {str(m['last_patrol'])[:6]}", SKY, SKY_SOFT),
+        ]
+        cw = 196
+        for idx, (title, val, sub, accent, soft) in enumerate(cards):
+            cx = 16 + idx * (cw + 10)
+            _draw_shadow_card(draw, (cx, 70, cx + cw, 178), radius=18, fill=SURFACE, outline=BORDER)
+            # 顶部精致色点 + 标题
+            draw.ellipse((cx + 14, 86, cx + 22, 94), fill=accent)
+            draw.text((cx + 28, 82), title, font=self.fonts.get(13), fill=INK_SUB)
+            # 醒目主数据
+            val_txt = _truncate(draw, val, self.fonts.get(25), cw - 24)
+            draw.text((cx + 14, 108), val_txt, font=self.fonts.get(25), fill=ROSE if accent == ROSE else INK)
+            # 底部柔和胶囊副标签
+            sub_txt = _truncate(draw, sub, self.fonts.get(12), cw - 36)
+            _draw_pill(draw, cx + 14, 146, sub_txt, self.fonts.get(12), bg=soft, fg=accent, pad_x=8, h=22)
+
+        # 实时语音互动条 (16, 190, 624, 238)
+        hi = now < state.voice_highlight_until
+        bar_bg = EMERALD_SOFT if hi else SURFACE
+        bar_out = EMERALD if hi else BORDER
+        _draw_shadow_card(draw, (16, 190, 624, 238), radius=16, fill=bar_bg, outline=bar_out, outline_w=2 if hi else 1, shadow=False)
+        _draw_voice_waves(draw, 32, 214, active=(state.voice_state == "online"), t=now, color=EMERALD if hi else CHESTNUT)
+        clean_ticker = state.voice_ticker.lstrip("🎙 ").strip()
+        txt = _truncate(draw, clean_ticker, self.fonts.get(15), 552)
+        draw.text((54, 204), txt, font=self.fonts.get(15), fill=EMERALD_DARK if hi else INK_MID)
+
+    def _paste_camera_preview(
+        self,
+        im: Image.Image,
+        draw: ImageDraw.ImageDraw,
+        box: tuple[int, int, int, int],
+        camera_rgb: Optional[bytes],
+        camera_size: Optional[tuple[int, int]],
+        *,
+        border_color=BORDER,
+    ) -> None:
+        x1, y1, x2, y2 = box
+        vw, vh = x2 - x1, y2 - y1
+        if camera_rgb and camera_size:
+            cam_im = Image.frombytes("RGB", camera_size, camera_rgb)
+            cw, ch = cam_im.size
+            if (cw, ch) != (vw, vh):
+                # 保持原始宽高比（如 16:9 1080p 等比居中显示，绝不拉伸或裁掉单据边缘）
+                scale = min(vw / float(cw), vh / float(ch))
+                nw, nh = max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))
+                cam_resized = cam_im.resize((nw, nh), Image.BILINEAR)
+                canvas = Image.new("RGB", (vw, vh), INK)
+                canvas.paste(cam_resized, ((vw - nw) // 2, (vh - nh) // 2))
+                cam_im = canvas
+            # 圆角蒙版裁切相机画面，瞬间提升高级感
+            mask = Image.new("L", (vw, vh), 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, vw, vh), radius=16, fill=255)
+            im.paste(cam_im, (x1, y1), mask)
+            draw.rounded_rectangle(box, radius=16, outline=border_color, width=3)
+        else:
+            _draw_shadow_card(draw, box, radius=16, fill=SURFACE_ALT, outline=border_color, outline_w=2)
+            msg = "相机取景准备中…"
+            f = self.fonts.get(16)
+            tw = draw.textlength(msg, font=f)
+            draw.text((x1 + (vw - tw) / 2, y1 + vh // 2 - 10), msg, font=f, fill=INK_SUB)
+
+    def _render_attendance(
+        self,
+        im: Image.Image,
+        draw: ImageDraw.ImageDraw,
+        state: PineaKeeperState,
+        camera_rgb: Optional[bytes],
+        camera_size: Optional[tuple[int, int]],
+        yolo_boxes: Optional[list[tuple[int, int, int, int]]],
+    ) -> None:
+        vx, vy, vw, vh = 16, 70, 400, 300
+        p_cnt = state.attendance_person_count
+        border_c = EMERALD if p_cnt == 1 else (ROSE if p_cnt > 1 else CHESTNUT)
+        self._paste_camera_preview(im, draw, (vx, vy, vx + vw, vy + vh), camera_rgb, camera_size, border_color=border_c)
+
+        # 绘制圆角现代 YOLO 人形框
+        if yolo_boxes and camera_size:
+            sx, sy = vw / float(camera_size[0]), vh / float(camera_size[1])
+            for bx, by, bw, bh in yolo_boxes:
+                rx1, ry1 = vx + int(bx * sx), vy + int(by * sy)
+                rx2, ry2 = rx1 + max(12, int(bw * sx)), ry1 + max(12, int(bh * sy))
+                draw.rounded_rectangle((rx1, ry1, rx2, ry2), radius=10, outline=EMERALD, width=3)
+
+        # 顶部磨砂人数胶囊
+        pill_txt = f"检测到 {p_cnt} 人 · 可点右侧确认" if p_cnt == 1 else f"检测到 {p_cnt} 人 · 请单人正对镜头"
+        draw.rounded_rectangle((vx + 10, vy + 10, vx + 286, vy + 40), radius=15, fill=DARK_GLASS)
+        draw.ellipse((vx + 22, vy + 20, vx + 32, vy + 30), fill=EMERALD if p_cnt == 1 else AMBER)
+        draw.text((vx + 40, vy + 17), pill_txt, font=self.fonts.get(13), fill=SURFACE)
+
+        # 左下方状态白卡
+        _draw_shadow_card(draw, (16, 382, 416, 458), radius=16, fill=SURFACE, outline=BORDER)
+        eff_dt, is_sim = state.attendance_effective_time()
+        mode_lbl = f"模拟演示时段 {eff_dt.strftime('%H:%M')}" if is_sim else f"当前时刻 {eff_dt.strftime('%H:%M')}"
+        _draw_pill(draw, 28, 392, mode_lbl, self.fonts.get(12), bg=AMBER_SOFT if is_sim else SKY_SOFT, fg=AMBER if is_sim else SKY, pad_x=8, h=22)
+        msg = _truncate(draw, state.attendance_last_msg, self.fonts.get(15), 374)
+        draw.text((28, 424), msg, font=self.fonts.get(15), fill=INK)
+
+    def _render_receipt(
+        self,
+        im: Image.Image,
+        draw: ImageDraw.ImageDraw,
+        state: PineaKeeperState,
+        camera_rgb: Optional[bytes],
+        camera_size: Optional[tuple[int, int]],
+    ) -> None:
+        vx, vy, vw, vh = 16, 70, 400, 300
+        draft = state.current_stall_draft()
+        row = state.current_pending_receipt()
+
+        if draft is not None and not state.receipt_busy and not state.receipt_preview_mode:
+            # 现代纯白大字整单核对卡
+            has_warn = bool(draft.get("warnings"))
+            accent = AMBER if has_warn else (EMERALD if draft["kind"] == "sale" else SKY)
+            soft = AMBER_SOFT if has_warn else (EMERALD_SOFT if draft["kind"] == "sale" else SKY_SOFT)
+            _draw_shadow_card(draw, (vx, vy, vx + vw, vy + vh), radius=18, fill=SURFACE, outline=accent, outline_w=2)
+
+            src_map = {"voice": "语音录入", "camera_handwritten": "手写单", "camera_printed": "打印单", "touch": "触屏"}
+            kind_lbl = "销售草稿" if draft["kind"] == "sale" else "库房取货"
+            hdr_txt = f"{src_map.get(draft.get('source'), '草稿')} · {kind_lbl} #{draft['draft_id']}"
+            w_pill = _draw_pill(draw, vx + 14, vy + 14, hdr_txt, self.fonts.get(13), bg=soft, fg=accent, dot_color=accent, h=26)
+            jev_score = draft.get("ocr_score")
+            jev_w = 0
+            if jev_score is not None:
+                try:
+                    jv = float(jev_score)
+                    j_txt = f"Jev {jv:.2f}"
+                    j_font = self.fonts.get(12)
+                    jev_w = int(draw.textlength(j_txt, font=j_font)) + 16
+                    j_ok = jv >= 0.60
+                    _draw_pill(
+                        draw,
+                        vx + vw - 14 - jev_w,
+                        vy + 15,
+                        j_txt,
+                        j_font,
+                        bg=EMERALD_SOFT if j_ok else AMBER_SOFT,
+                        fg=EMERALD_DARK if j_ok else AMBER,
+                        pad_x=8,
+                        h=24,
+                    )
+                    jev_w += 8
+                except (TypeError, ValueError):
+                    jev_w = 0
+            cust = f"客户：{draft['customer']}" if draft.get("customer") else ("入门店现货" if draft["kind"] == "pickup" else "散客")
+            avail_cust_w = max(36, vw - w_pill - 34 - jev_w)
+            draw.text((vx + 22 + w_pill, vy + 19), _truncate(draw, cust, self.fonts.get(13), avail_cust_w), font=self.fonts.get(13), fill=INK_SUB)
+            draw.line((vx + 14, vy + 50, vx + vw - 14, vy + 50), fill=BORDER, width=1)
+
+            ly = vy + 60
+            for ln in draft["lines"][:3]:
+                # 每行明细：品种 + 规格/袋色胶囊 + 换算数量 + 金额
+                name_txt = ln["variety_name"]
+                draw.text((vx + 16, ly), name_txt, font=self.fonts.get(17), fill=ROSE if ln.get("problem") else INK)
+                px = vx + 16 + int(draw.textlength(name_txt, font=self.fonts.get(17))) + 8
+                if ln.get("grade"):
+                    px += _draw_pill(draw, px, ly + 1, ln["grade"], self.fonts.get(11), bg=CHESTNUT_SOFT, fg=CHESTNUT, pad_x=6, h=20) + 5
+                if ln.get("bag_color"):
+                    bc_bg, bc_fg = BAG_COLOR_STYLES.get(ln["bag_color"], (SLATE_SOFT, SLATE))
+                    _draw_pill(draw, px, ly + 1, ln["bag_color"], self.fonts.get(11), bg=bc_bg, fg=bc_fg, dot_color=bc_fg, pad_x=6, h=20)
+
+                qty_s = (
+                    f"{ln['pack_qty']:g}袋 × {ln['bag_weight_jin']:g}斤 = {ln['base_qty']:g}斤"
+                    if ln.get("pack_unit") == "袋" and ln.get("bag_weight_jin")
+                    else f"{ln['base_qty']:g} {ln['base_unit']}"
+                )
+                draw.text((vx + 16, ly + 26), qty_s, font=self.fonts.get(14), fill=INK_SUB)
+                if draft["kind"] == "sale":
+                    amt_s = f"¥{ln['amount_cents']/100:,.2f}"
+                    aw = draw.textlength(amt_s, font=self.fonts.get(17))
+                    draw.text((vx + vw - 16 - aw, ly + 22), amt_s, font=self.fonts.get(17), fill=EMERALD_DARK)
+                ly += 54
+
+            # 底部汇总栏
+            draw.rounded_rectangle((vx + 12, vy + vh - 68, vx + vw - 12, vy + vh - 12), radius=12, fill=ROSE_SOFT if has_warn else SURFACE_ALT)
+            if has_warn:
+                draw.text((vx + 22, vy + vh - 58), _truncate(draw, f"拦截：{draft['warnings'][0]}", self.fonts.get(13), vw - 44), font=self.fonts.get(13), fill=ROSE)
+                draw.text((vx + 22, vy + vh - 34), "请核对或取消，算术不符禁止入账", font=self.fonts.get(12), fill=INK_SUB)
+            else:
+                tot = f"合计 {draft['total_base_qty']:g} 斤  ·  ¥{draft['total_amount_yuan']:,.2f}" if draft["kind"] == "sale" else f"合计入库 {draft['total_base_qty']:g} 斤（不计销售额）"
+                draw.text((vx + 22, vy + vh - 58), tot, font=self.fonts.get(15), fill=INK)
+                draw.text((vx + 22, vy + vh - 34), "可直接说「确认入账」或点右侧【整单确认】", font=self.fonts.get(12), fill=CHESTNUT)
+
+        elif row is not None and not state.receipt_busy and not state.receipt_preview_mode:
+            has_prob = bool(row.get("problem"))
+            accent = AMBER if has_prob else EMERALD
+            _draw_shadow_card(draw, (vx, vy, vx + vw, vy + vh), radius=18, fill=SURFACE, outline=accent, outline_w=2)
+            doc_no = row.get("doc_no") or f"#{row.get('id')}"
+            _draw_pill(draw, vx + 14, vy + 14, f"待核单据 {doc_no}", self.fonts.get(14), bg=AMBER_SOFT if has_prob else EMERALD_SOFT, fg=accent, dot_color=accent, h=28)
+            fields = [
+                ("品名", str(row.get("item") or "缺失")),
+                ("数量", f"{row.get('qty')} {row.get('unit') or '缺失'}"),
+                ("单价", f"¥{row.get('price')}"),
+                ("金额", f"¥{row.get('amount')}"),
+            ]
+            ly = vy + 58
+            for k, v in fields:
+                draw.text((vx + 18, ly), k, font=self.fonts.get(15), fill=INK_SUB)
+                draw.text((vx + 86, ly), v, font=self.fonts.get(17), fill=INK)
+                ly += 38
+            if has_prob:
+                draw.text((vx + 18, vy + 240), _truncate(draw, f"提示：{row['problem']}", self.fonts.get(13), vw - 36), font=self.fonts.get(13), fill=ROSE)
+        else:
+            # 识别期间定格刚拍下的高清原图并展示实时分步进度，彻底消除“相机取景准备中”假卡顿
+            show_rgb = camera_rgb if camera_rgb is not None else (state.receipt_frozen_rgb if state.receipt_busy else None)
+            show_size = camera_size if camera_size is not None else (state.receipt_frozen_size if state.receipt_busy else None)
+            self._paste_camera_preview(im, draw, (vx, vy, vx + vw, vy + vh), show_rgb, show_size, border_color=CHESTNUT if state.receipt_busy else BORDER)
+            gx1, gy1, gx2, gy2 = vx + 26, vy + 46, vx + vw - 26, vy + vh - 22
+            c_guide = AMBER if state.receipt_busy else EMERALD
+            arm = 24
+            for cx, cy, dx, dy in ((gx1, gy1, 1, 1), (gx2, gy1, -1, 1), (gx1, gy2, 1, -1), (gx2, gy2, -1, -1)):
+                draw.line((cx, cy, cx + dx * arm, cy), fill=c_guide, width=3)
+                draw.line((cx, cy, cx, cy + dy * arm), fill=c_guide, width=3)
+            hint = (
+                state.receipt_stage_text or "正在识别 1600×900 单据，请稍候…"
+                if state.receipt_busy
+                else ("对准整张单 · 按侧边实体键或点右侧拍照" if state.key_available else "所见即所得 · 整张单对准框内即拍")
+            )
+            draw.rounded_rectangle((vx + 10, vy + 10, vx + vw - 10, vy + 38), radius=14, fill=DARK_GLASS)
+            draw.text((vx + 22, vy + 16), _truncate(draw, hint, self.fonts.get(13), vw - 44), font=self.fonts.get(13), fill=SURFACE)
+            if state.receipt_busy and show_rgb is not None:
+                # 画面中央磨砂识别进度胶囊（可一眼确认定格照片是否清晰，同时提示已可移开单据）
+                draw.rounded_rectangle((vx + 28, vy + vh // 2 - 22, vx + vw - 28, vy + vh // 2 + 24), radius=16, fill=DARK_GLASS)
+                draw.ellipse((vx + 42, vy + vh // 2 - 5, vx + 52, vy + vh // 2 + 5), fill=AMBER)
+                st_line = _truncate(draw, state.receipt_stage_text or "已拍下原图 · 识别中…", self.fonts.get(14), vw - 98)
+                draw.text((vx + 60, vy + vh // 2 - 9), st_line, font=self.fonts.get(14), fill=SURFACE)
+            # 左下角 1600×900 高清分辨率徽章
+            _draw_pill(draw, vx + 12, vy + vh - 34, "1600×900 HD+", self.fonts.get(11), bg=DARK_GLASS, fg=SURFACE, pad_x=8, h=24)
+            # 六轴陀螺仪防抖稳拍徽章（右下角）
+            if state.imu_available and not state.receipt_busy:
+                st_txt = "已端稳 · 可拍" if state.imu_steady else "晃动 · 请端稳"
+                st_bg = EMERALD_SOFT if state.imu_steady else AMBER_SOFT
+                st_fg = EMERALD_DARK if state.imu_steady else AMBER
+                st_dot = EMERALD if state.imu_steady else AMBER
+                _draw_pill(draw, vx + vw - 122, vy + vh - 34, st_txt, self.fonts.get(12), bg=st_bg, fg=st_fg, dot_color=st_dot, pad_x=8, h=24)
+
+        # 左下方实时销售摘要白卡
+        _draw_shadow_card(draw, (16, 382, 416, 458), radius=16, fill=SURFACE, outline=BORDER)
+        draw.text((28, 392), f"今日已确认销售  ¥{state.metrics['confirmed_sales_yuan']:,.2f}  ·  待核 {state.metrics['pending_receipts']} 笔", font=self.fonts.get(14), fill=EMERALD_DARK)
+        draw.text((28, 422), _truncate(draw, state.receipt_last_msg, self.fonts.get(14), 374), font=self.fonts.get(14), fill=INK_SUB)
+
+    def _render_stock(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState) -> None:
+        _draw_shadow_card(draw, (16, 70, 624, 344), radius=18, fill=SURFACE, outline=BORDER)
+        draw.text((34, 84), "门店板栗实时现货", font=self.fonts.get(19), fill=INK)
+        _draw_pill(draw, 210, 85, "1B取货入库 · 2A欠库提醒", self.fonts.get(12), bg=CHESTNUT_SOFT, fg=CHESTNUT, pad_x=10, h=22)
+        draw.line((30, 118, 610, 118), fill=BORDER, width=1)
+
+        items = state.metrics.get("stock_items") or []
+        if not items:
+            draw.text((34, 152), "当前暂无库房取货或销售流水", font=self.fonts.get(18), fill=INK_MID)
+            draw.text((34, 194), "试试直接对设备说：", font=self.fonts.get(14), fill=INK_SUB)
+            _draw_pill(draw, 34, 224, "“从冻库取了 8 袋 100 斤装迁西板栗大标”", self.fonts.get(14), bg=SURFACE_ALT, fg=CHESTNUT, pad_x=12, h=30)
+            _draw_pill(draw, 34, 264, "“今天老王要了 6 袋 50 斤装迁西大标，900 块”", self.fonts.get(14), bg=SURFACE_ALT, fg=EMERALD_DARK, pad_x=12, h=30)
+            return
+
+        off = state.stock_page_offset % len(items)
+        page_items = items[off : off + 4]
+        ly = 128
+        for it in page_items:
+            bal = float(it["balance"])
+            is_short = bal < 0
+            row_bg = ROSE_SOFT if is_short else SURFACE_ALT
+            draw.rounded_rectangle((30, ly, 610, ly + 46), radius=12, fill=row_bg)
+
+            # 品种名 + 大/中/小标 + 彩色口袋胶囊
+            name = it["variety_name"]
+            draw.text((44, ly + 12), name, font=self.fonts.get(17), fill=INK)
+            px = 44 + int(draw.textlength(name, font=self.fonts.get(17))) + 10
+            if it.get("grade"):
+                px += _draw_pill(draw, px, ly + 12, it["grade"], self.fonts.get(12), bg=CHESTNUT_SOFT, fg=CHESTNUT, pad_x=8, h=22) + 6
+            if it.get("bag_color"):
+                bc_bg, bc_fg = BAG_COLOR_STYLES.get(it["bag_color"], (SLATE_SOFT, SLATE))
+                _draw_pill(draw, px, ly + 12, it["bag_color"], self.fonts.get(12), bg=bc_bg, fg=bc_fg, dot_color=bc_fg, pad_x=8, h=22)
+
+            # 右侧结存数字或欠库告警
+            if is_short:
+                val = f"欠库 {abs(bal):g}{it['base_unit']} · 待补取货"
+                vw = draw.textlength(val, font=self.fonts.get(15))
+                draw.text((596 - vw, ly + 13), val, font=self.fonts.get(15), fill=ROSE)
+            else:
+                val = f"现货 {bal:g} {it['base_unit']}"
+                vw = draw.textlength(val, font=self.fonts.get(17))
+                draw.text((596 - vw, ly + 12), val, font=self.fonts.get(17), fill=EMERALD_DARK)
+            ly += 52
+
+    def _render_catalog(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState) -> None:
+        cat = self._catalog()
+        varieties = cat.get("varieties", [])
+        _draw_shadow_card(draw, (16, 70, 624, 354), radius=18, fill=SURFACE, outline=BORDER)
+        draw.text((34, 84), "板栗品种与口袋预设词典", font=self.fonts.get(19), fill=INK)
+        weights = "/".join(str(w) for w in cat.get("common_bag_weights_jin", [30, 50, 100]))
+        grades = "/".join(cat.get("grades", ["大标", "中标", "小标"]))
+        _draw_pill(draw, 286, 85, f"{grades}  |  {weights}斤/袋", self.fonts.get(12), bg=VIOLET_SOFT, fg=VIOLET, pad_x=10, h=22)
+        draw.line((30, 118, 610, 118), fill=BORDER, width=1)
+
+        off = state.catalog_page_offset % max(1, len(varieties))
+        ly = 124
+        for v in varieties[off : off + 4]:
+            draw.rounded_rectangle((30, ly, 610, ly + 44), radius=12, fill=SURFACE_ALT)
+            draw.text((44, ly + 11), v["name"], font=self.fonts.get(17), fill=INK)
+            col_name = v.get("default_bag_color") or "白袋"
+            bc_bg, bc_fg = BAG_COLOR_STYLES.get(col_name, (SLATE_SOFT, SLATE))
+            _draw_pill(draw, 166, ly + 11, col_name, self.fonts.get(12), bg=bc_bg, fg=bc_fg, dot_color=bc_fg, pad_x=8, h=22)
+            al = "别名：" + " / ".join(v.get("aliases", [])[:4])
+            draw.text((254, ly + 13), _truncate(draw, al, self.fonts.get(13), 344), font=self.fonts.get(13), fill=INK_SUB)
+            ly += 49
+
+        draw.text((34, 326), f"共预设 {len(varieties)} 个品种（第 {off//4 + 1} 页），已自动同步至 O5 语音与 OCR 引擎", font=self.fonts.get(12), fill=INK_SUB)
+
+    def _render_patrol(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState) -> None:
+        _draw_shadow_card(draw, (16, 70, 624, 322), radius=18, fill=SURFACE, outline=BORDER)
+        ic_cx, ic_cy = 52, 108
+        draw.ellipse((ic_cx - 20, ic_cy - 20, ic_cx + 20, ic_cy + 20), fill=VIOLET_SOFT)
+        _draw_icon(draw, "patrol", ic_cx, ic_cy, VIOLET, size=20)
+        draw.text((86, 94), "闭店自主值守", font=self.fonts.get(20), fill=INK)
+        status_txt = "运行中 · 每1分钟抽样" if state.patrol_auto_running else "待命 · 语音已暂停释放"
+        _draw_pill(
+            draw, 224, 96, status_txt, self.fonts.get(12),
+            bg=EMERALD_SOFT if state.patrol_auto_running else SLATE_SOFT,
+            fg=EMERALD_DARK if state.patrol_auto_running else SLATE,
+            dot_color=EMERALD if state.patrol_auto_running else SLATE,
+            h=24,
+        )
+        draw.line((30, 140, 610, 140), fill=BORDER, width=1)
+
+        # 四项柔和信息行（含六轴物理防搬动 + 前置补光频闪警示状态）
+        imu_txt = state.imu_patrol_status if state.imu_available else "当前环境未检测到板载六轴 IMU"
+        if state.fill_light_available and "告警" not in imu_txt:
+            imu_txt = f"{imu_txt} · 补光频闪待命"
+        rows = [
+            ("最近巡检结果", f"{state.metrics['last_patrol']}   |   今日告警 {state.metrics['patrol_alerts']} 次"),
+            ("时段检测策略", "模拟闭店模式（不修改系统时钟）" if state.patrol_sim_night else "真实闭店窗（17:30 - 次日 04:45）"),
+            ("六轴防搬动", imu_txt),
+            ("当前状态说明", state.patrol_last_msg),
+        ]
+        ly = 148
+        for k, v in rows:
+            is_imu_alert = k == "六轴防搬动" and "告警" in v
+            draw.rounded_rectangle((30, ly, 610, ly + 36), radius=10, fill=ROSE_SOFT if is_imu_alert else SURFACE_ALT)
+            draw.text((44, ly + 9), k, font=self.fonts.get(13), fill=ROSE if is_imu_alert else INK_SUB)
+            draw.text((156, ly + 9), _truncate(draw, v, self.fonts.get(14), 442), font=self.fonts.get(14), fill=ROSE if is_imu_alert else INK)
+            ly += 42
+
+    def _render_web(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState) -> None:
+        ws = state.web_status or {}
+        running = bool(ws.get("running"))
+        _draw_shadow_card(draw, (16, 70, 412, 458), radius=18, fill=SURFACE, outline=BORDER)
+
+        if not running:
+            ic_cx, ic_cy = 54, 114
+            draw.ellipse((ic_cx - 22, ic_cy - 22, ic_cx + 22, ic_cy + 22), fill=SLATE_SOFT)
+            _draw_icon(draw, "globe", ic_cx, ic_cy, SLATE, size=22)
+            draw.text((88, 96), "局域网网页工作台", font=self.fonts.get(20), fill=INK)
+            _draw_pill(draw, 88, 124, "已关闭 · 外部端口未开放", self.fonts.get(12), bg=SLATE_SOFT, fg=SLATE, dot_color=SLATE, h=22)
+            draw.line((32, 162, 396, 162), fill=BORDER, width=1)
+            tips = [
+                "• 手机/电脑大屏查流水、导出 Excel 对账",
+                "• 精细编辑草稿错字、手工补录取货与销售",
+                "• 在线增删板栗品种、大中小标与口袋词典",
+                "• 支持手机扫码免输口令＋6 位动态口令",
+                "• 默认关闭，点右侧【开启网页服务】启用",
+            ]
+            ty = 182
+            for t in tips:
+                draw.text((34, ty), t, font=self.fonts.get(14), fill=INK_MID)
+                ty += 40
+            return
+
+        # 开启状态：上方紧凑状态栏 + 左侧清晰可扫二维码 + 右侧 6 位口令与网址
+        draw.text((32, 82), "网页工作台已开启", font=self.fonts.get(18), fill=INK)
+        _draw_pill(
+            draw, 196, 83,
+            f"在线 {int(ws.get('active_sessions', 0))} 台",
+            self.fonts.get(12), bg=EMERALD_SOFT, fg=EMERALD_DARK, dot_color=EMERALD, h=22,
+        )
+        draw.line((30, 114, 398, 114), fill=BORDER, width=1)
+
+        # 绘制纯白静区 + 高对比度 QR 码（方便手机直接扫码免输口令）
+        qr_url = str(ws.get("qr_url") or ws.get("url") or "")
+        mat = self._qr_matrix(qr_url)
+        qr_box_x, qr_box_y, qr_box_sz = 32, 128, 196
+        draw.rounded_rectangle(
+            (qr_box_x, qr_box_y, qr_box_x + qr_box_sz, qr_box_y + qr_box_sz),
+            radius=12, fill=SURFACE, outline=BORDER, width=1,
+        )
+        if mat:
+            n = len(mat)
+            quiet = 3
+            cell = max(2, (qr_box_sz - 12) // (n + quiet * 2))
+            total_px = cell * n
+            ox = qr_box_x + (qr_box_sz - total_px) // 2
+            oy = qr_box_y + (qr_box_sz - total_px) // 2
+            for r_i, row in enumerate(mat):
+                for c_i, on in enumerate(row):
+                    if on:
+                        x0 = ox + c_i * cell
+                        y0 = oy + r_i * cell
+                        draw.rectangle((x0, y0, x0 + cell - 1, y0 + cell - 1), fill=INK)
+
+        # 二维码右侧：6 位口令大字展示
+        pin = str(ws.get("pin") or "------")
+        pin_fmt = f"{pin[:3]} {pin[3:]}" if len(pin) == 6 else pin
+        draw.text((242, 134), "电脑登录 6 位口令", font=self.fonts.get(13), fill=INK_SUB)
+        draw.rounded_rectangle((240, 158, 398, 214), radius=12, fill=CHESTNUT_SOFT, outline=CHESTNUT, width=1)
+        pw = draw.textlength(pin_fmt, font=self.fonts.get(28))
+        draw.text((240 + (158 - pw) / 2, 170), pin_fmt, font=self.fonts.get(28), fill=CHESTNUT)
+
+        draw.text((242, 232), "手机扫码自动登录", font=self.fonts.get(14), fill=EMERALD_DARK)
+        draw.text((242, 256), "免输 IP 与口令", font=self.fonts.get(13), fill=INK_SUB)
+        draw.text((242, 286), "换新口令将立刻", font=self.fonts.get(12), fill=INK_SUB)
+        draw.text((242, 304), "注销全部已连设备", font=self.fonts.get(12), fill=INK_SUB)
+
+        # 底部清晰展示局域网网址
+        url_txt = str(ws.get("url") or "")
+        draw.rounded_rectangle((32, 342, 398, 396), radius=12, fill=SURFACE_ALT, outline=BORDER, width=1)
+        draw.text((44, 349), "局域网访问地址（同 Wi-Fi）", font=self.fonts.get(12), fill=INK_SUB)
+        draw.text((44, 369), _truncate(draw, url_txt, self.fonts.get(16), 342), font=self.fonts.get(16), fill=SKY_DARK)
+        draw.text((34, 412), "支持导出对账 CSV · 品种词典编辑 · 一键重置演示库", font=self.fonts.get(13), fill=INK_SUB)

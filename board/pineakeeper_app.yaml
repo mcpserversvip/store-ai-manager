@@ -1,0 +1,8 @@
+id: pineakeeper
+name: PineaKeeper
+name[zh]: 松果掌柜
+version: 0.2.0
+author: PineaKeeper Team
+desc: Unified voice and touch stall assistant
+desc[zh]: 实时语音与触屏档口助手
+icon: icon.png

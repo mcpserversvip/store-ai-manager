@@ -1,0 +1,60 @@
+# 松果掌柜（PineaKeeper）板栗批发档口品种、规格与袋装预设词典
+# 可随时增删品种、修改别名/谐音、调整常用袋装规格（斤/袋）与默认口袋颜色；
+# 启动「松果掌柜」时会自动注入 O5 语音提示词与 OCR 文本归一引擎。
+
+catalog:
+  base_unit: "斤"
+  pack_unit: "袋"
+  common_bag_weights_jin: [30, 50, 100]
+  grades: ["大标", "中标", "小标"]
+  bag_colors: ["红袋", "蓝袋", "绿袋", "黄袋", "白袋", "橙袋", "紫袋", "黑袋"]
+
+  varieties:
+    - id: "QX"
+      name: "迁西板栗"
+      aliases: ["迁西", "千西", "前西", "迁西栗", "迁西板栗"]
+      default_bag_color: "红袋"
+      default_bag_weight_jin: null
+      notes: "河北迁西主销品种"
+
+    - id: "YN"
+      name: "云南板栗"
+      aliases: ["云南", "云南栗", "云板栗", "云南板栗"]
+      default_bag_color: "绿袋"
+      default_bag_weight_jin: null
+      notes: "云南早熟/甜口板栗"
+
+    - id: "V3113"
+      name: "3113板栗"
+      aliases: ["3113", "三一一三", "3113栗", "3113板栗"]
+      default_bag_color: "蓝袋"
+      default_bag_weight_jin: null
+      notes: "3113 优良大果品种"
+
+    - id: "G7"
+      name: "勾七板栗"
+      aliases: ["勾七", "勾7", "沟七", "沟7", "构七", "G7", "g7", "勾七板栗"]
+      default_bag_color: "黄袋"
+      default_bag_weight_jin: null
+      notes: "勾七规格品种"
+
+    - id: "G8"
+      name: "勾八板栗"
+      aliases: ["勾八", "勾8", "沟八", "沟8", "构八", "G8", "g8", "勾八板栗"]
+      default_bag_color: "橙袋"
+      default_bag_weight_jin: null
+      notes: "勾八规格品种"
+
+    - id: "LS"
+      name: "老树板栗"
+      aliases: ["老树", "老树栗", "老树板栗"]
+      default_bag_color: "紫袋"
+      default_bag_weight_jin: null
+      notes: "老树板栗"
+
+    - id: "ICE"
+      name: "冰板栗"
+      aliases: ["冰板栗", "冰栗", "冻板栗", "冷冻板栗", "冰冻板栗"]
+      default_bag_color: "白袋"
+      default_bag_weight_jin: null
+      notes: "冰鲜/冷链板栗"

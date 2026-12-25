@@ -1,0 +1,244 @@
+"""松果掌柜（PineaKeeper）设备受控网页工作台与纯 Python QR 码引擎回归测试。"""
+from __future__ import annotations
+
+import http.cookiejar
+import json
+import shutil
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from board import pineakeeper, pineakeeper_render, pineakeeper_ui, pineakeeper_web
+from src import chestnut_ops
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class PineaKeeperWebTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.root = Path(self.td.name)
+        self.db_path = pineakeeper.ensure_persistent_db(self.root / "stall.db")
+        self.cat_path = self.root / "catalog.yaml"
+        shutil.copy2(chestnut_ops.CATALOG_PATH, self.cat_path)
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_pure_python_qr_matrix_dimensions_and_finder(self):
+        for sample in (
+            "http://192.168.31.13:8088",
+            "http://192.168.31.13:8088/?token=0123456789abcdef",
+            "http://192.168.100.200:8088/?token=" + "a" * 32,
+        ):
+            mat = pineakeeper_web.encode_qr_matrix(sample)
+            n = len(mat)
+            self.assertIn(n, (25, 29, 33, 37, 41))
+            self.assertTrue(all(len(row) == n for row in mat))
+            # 左上角 7x7 定位块外框为黑
+            for i in range(7):
+                self.assertTrue(mat[0][i])
+                self.assertTrue(mat[6][i])
+                self.assertTrue(mat[i][0])
+                self.assertTrue(mat[i][6])
+
+    def test_auth_manager_pin_lockout_qr_token_and_rotate(self):
+        now = [100.0]
+        auth = pineakeeper_web.WebAuthManager(clock=lambda: now[0])
+        pin1, tok1 = auth.pin, auth.qr_token
+        self.assertEqual(len(pin1), 6)
+        self.assertTrue(pin1.isdigit())
+
+        # 连续 5 次输错触发 60 秒锁定
+        for _ in range(4):
+            ok, msg = auth.login_with_pin("000000" if pin1 != "000000" else "999999")
+            self.assertFalse(ok)
+        ok5, msg5 = auth.login_with_pin("000000" if pin1 != "000000" else "999999")
+        self.assertFalse(ok5)
+        self.assertIn("锁定", msg5)
+
+        # 锁定期间即使输入正确口令也被拦截
+        ok_locked, _ = auth.login_with_pin(pin1)
+        self.assertFalse(ok_locked)
+
+        # 61 秒后解锁并成功登录
+        now[0] += 61.0
+        ok_good, sid = auth.login_with_pin(pin1)
+        self.assertTrue(ok_good)
+        self.assertTrue(auth.is_valid_session(sid))
+
+        # 扫码令牌登录有效
+        sid2 = auth.login_with_token(tok1)
+        self.assertIsNotNone(sid2)
+        self.assertEqual(auth.active_sessions(), 2)
+
+        # 换新口令立即注销全部旧会话
+        pin2, tok2 = auth.rotate()
+        self.assertFalse(auth.is_valid_session(sid))
+        self.assertFalse(auth.is_valid_session(sid2))
+        self.assertEqual(auth.active_sessions(), 0)
+        self.assertNotEqual(tok1, tok2)
+        self.assertEqual(len(pin2), 6)
+
+    def test_web_console_e2e_qr_login_crud_export_catalog_and_reset(self):
+        changes: list[str] = []
+        buf = pineakeeper.ScreenMirrorBuffer()
+        st_ui = pineakeeper_ui.PineaKeeperState(self.db_path)
+        buf.update(pineakeeper_render.ModernRenderer().render(st_ui))
+
+        ctrl = pineakeeper_web.WebConsoleController(
+            self.db_path,
+            port=0,
+            mirror_buf=buf,
+            catalog_path=self.cat_path,
+            get_voice_state=lambda: "online",
+            on_data_change=changes.append,
+        )
+        # 默认关闭
+        self.assertFalse(ctrl.is_running())
+
+        info = ctrl.start()
+        self.assertTrue(info["running"])
+        port = info["port"]
+        base = f"http://127.0.0.1:{port}"
+        try:
+            # 1. 未登录访问受保护 API 返回 401
+            with self.assertRaises(urllib.error.HTTPError) as ctx401:
+                urllib.request.urlopen(f"{base}/api/overview", timeout=3)
+            self.assertEqual(ctx401.exception.code, 401)
+
+            # 2. 手机扫码免输口令自动登录（GET /?token=... -> 302 + Set-Cookie）
+            jar = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), _NoRedirect())
+            token = info["qr_url"].split("token=", 1)[1]
+            try:
+                opener.open(f"{base}/?token={token}", timeout=3)
+                self.fail("expected 302 redirect")
+            except urllib.error.HTTPError as redir:
+                self.assertEqual(redir.code, 302)
+                self.assertEqual(redir.headers.get("Location"), "/")
+            self.assertTrue(any(c.name == "pk_session" for c in jar))
+
+            # 3. 已登录访问主页与总览
+            authed = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+            with authed.open(f"{base}/", timeout=3) as resp:
+                html = resp.read().decode("utf-8")
+            self.assertIn("松果掌柜 · Web 工作台", html)
+
+            def post_json(path: str, payload: dict) -> dict:
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with authed.open(req, timeout=3) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            # 4. 登记 1B 库房取货并直接确认（8 袋 × 100 斤迁西大标）
+            p_res = post_json("/api/drafts", {
+                "kind": "pickup",
+                "lines": [{"variety": "迁西板栗", "grade": "大标", "qty": 8, "unit": "袋", "bag_weight_jin": 100}],
+                "auto_confirm": True,
+            })
+            self.assertTrue(p_res["ok"])
+
+            # 5. 先建一笔销售草稿 → 编辑改错 → 确认入账
+            d_res = post_json("/api/drafts", {
+                "kind": "sale",
+                "customer": "老王",
+                "lines": [{"variety": "迁西板栗", "grade": "大标", "qty": 6, "unit": "袋", "bag_weight_jin": 50, "amount": 850}],
+                "auto_confirm": False,
+            })
+            did = d_res["draft"]["draft_id"]
+            u_res = post_json(f"/api/drafts/{did}/update", {
+                "customer": "老王",
+                "lines": [{"variety": "迁西板栗", "grade": "大标", "qty": 6, "unit": "袋", "bag_weight_jin": 50, "amount": 900}],
+            })
+            self.assertAlmostEqual(u_res["draft"]["total_amount_yuan"], 900.0)
+            c_res = post_json(f"/api/drafts/{did}/confirm", {"version": u_res["draft"]["version"]})
+            self.assertTrue(c_res["ok"])
+
+            # 6. 校验总览、流水与 CSV 导出（UTF-8 BOM）
+            with authed.open(f"{base}/api/overview", timeout=3) as r:
+                ov = json.loads(r.read().decode("utf-8"))
+            self.assertAlmostEqual(ov["confirmed_sales_yuan"], 900.0)
+            self.assertAlmostEqual(ov["stock_items"][0]["balance"], 500.0)
+
+            with authed.open(f"{base}/api/export.csv", timeout=3) as r:
+                csv_bytes = r.read()
+            self.assertTrue(csv_bytes.startswith(b"\xef\xbb\xbf"))
+            csv_txt = csv_bytes.decode("utf-8-sig")
+            self.assertIn("迁西板栗", csv_txt)
+            self.assertIn("900.00", csv_txt)
+
+            # 7. 品种词典新增品种并保存
+            with authed.open(f"{base}/api/catalog", timeout=3) as r:
+                cat = json.loads(r.read().decode("utf-8"))["catalog"]
+            cat["varieties"].append({"id": "YL", "name": "油栗", "aliases": ["油板栗"], "default_bag_color": "黑袋", "notes": "测试新品"})
+            s_cat = post_json("/api/catalog", {"catalog": cat})
+            self.assertEqual(len(s_cat["catalog"]["varieties"]), 8)
+            self.assertIn("catalog_updated", changes)
+
+            # 8. 只读日志与实时镜像帧
+            with authed.open(f"{base}/api/logs", timeout=3) as r:
+                logs = json.loads(r.read().decode("utf-8"))
+            self.assertIn("attendance", logs)
+            self.assertIn("patrol_checks", logs)
+            with authed.open(f"{base}/mirror/frame.jpg", timeout=3) as r:
+                self.assertTrue(r.read().startswith(b"\xff\xd8"))
+
+            # 9. 清空演示数据防误删校验
+            with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                post_json("/api/demo/reset", {"confirm_text": "随便写"})
+            self.assertEqual(ctx_bad.exception.code, 400)
+            rst = post_json("/api/demo/reset", {"confirm_text": "清空演示数据"})
+            self.assertTrue(rst["ok"])
+            with authed.open(f"{base}/api/overview", timeout=3) as r:
+                ov2 = json.loads(r.read().decode("utf-8"))
+            self.assertAlmostEqual(ov2["confirmed_sales_yuan"], 0.0)
+            self.assertEqual(ov2["stock_items"], [])
+
+            # 10. 设备端换新口令后，旧会话立刻失效（401）
+            ctrl.rotate_credentials()
+            with self.assertRaises(urllib.error.HTTPError) as ctx_kicked:
+                authed.open(f"{base}/api/overview", timeout=3)
+            self.assertEqual(ctx_kicked.exception.code, 401)
+        finally:
+            ctrl.stop()
+            self.assertFalse(ctrl.is_running())
+
+    def test_device_ui_web_page_and_qr_render(self):
+        state = pineakeeper_ui.PineaKeeperState(self.db_path)
+        ctrl = pineakeeper_web.WebConsoleController(self.db_path, port=0, catalog_path=self.cat_path)
+        state.callbacks["web_toggle"] = ctrl.toggle
+        state.callbacks["web_rotate"] = ctrl.rotate_credentials
+        state.callbacks["web_status"] = ctrl.status
+        renderer = pineakeeper_render.ModernRenderer()
+
+        try:
+            # 主页点顶栏【网页端】进入控制页
+            btn_web = next(b for b in state.current_buttons() if b.id == "go_web")
+            r = state.tap(btn_web.rect.x + 10, btn_web.rect.y + 10)
+            self.assertEqual(r["page"], "web")
+            im_off = renderer.render(state)
+            self.assertEqual(im_off.size, (640, 480))
+
+            # 点【开启网页服务】→ 渲染含 QR 码与 6 位口令的页面
+            btn_tog = next(b for b in state.current_buttons() if b.id == "web_toggle")
+            r2 = state.tap(btn_tog.rect.x + 10, btn_tog.rect.y + 10)
+            self.assertTrue(r2["running"])
+            self.assertEqual(len(state.web_status["pin"]), 6)
+            im_on = renderer.render(state)
+            self.assertEqual(im_on.size, (640, 480))
+        finally:
+            ctrl.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

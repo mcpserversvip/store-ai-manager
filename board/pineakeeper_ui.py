@@ -1,0 +1,1176 @@
+#!/usr/bin/env python3
+"""松果掌柜（PineaKeeper）核心状态机、布局几何与声光触控反馈层。
+
+完全脱离 MaixPy 硬件依赖，可在开发机与板端无屏环境下完整回归测试。
+核心契约（见 docs/执行计划/接口与真值.md §7）：
+- 640x480 小屏触控优化：大按钮热区、按下即刻高亮、180ms 触点涟漪圆环、顶部状态回执；
+- 本地短促触控音效（tap/confirm/shutter/error）：语音空闲时异步播放 plughw:0,1，
+  O5 语音在线占用单子设备声卡时自动跳过播放、绝不强抢声卡或阻塞界面；
+- 严格复用已验业务模块（attendance / receipt_flow / patrol / store_tools / reservations），
+  语音工具永不越权直写正式记录，一切正式写库必须由本机屏上显式点按触发；
+- 预留 --enable-stock 开关，未开启时隐藏货位/留货未验入口，后续备齐箱子/袋装一键点亮。
+"""
+from __future__ import annotations
+
+import math
+import queue
+import sqlite3
+import struct
+import subprocess
+import threading
+import time
+import wave
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable, Optional
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+SHANGHAI = timezone(timedelta(hours=8))
+
+SCREEN_W = 640
+SCREEN_H = 480
+
+# 颜色主题（深海蓝商业控制台 + 高对比状态色，适配 2.8 寸小屏强光可读）
+C_BG = (14, 20, 30)
+C_HEADER = (22, 34, 52)
+C_CARD = (26, 39, 58)
+C_CARD_BORDER = (58, 82, 114)
+C_WHITE = (248, 251, 255)
+C_MUTED = (165, 184, 208)
+C_BLUE = (36, 116, 214)
+C_BLUE_HI = (78, 158, 255)
+C_GREEN = (26, 152, 92)
+C_GREEN_HI = (68, 208, 138)
+C_AMBER = (206, 134, 24)
+C_AMBER_HI = (248, 178, 56)
+C_RED = (194, 56, 62)
+C_RED_HI = (242, 98, 102)
+C_PURPLE = (112, 74, 188)
+C_PURPLE_HI = (154, 112, 232)
+C_SLATE = (64, 78, 98)
+C_SLATE_HI = (104, 122, 148)
+C_CYAN = (46, 198, 236)
+
+
+@dataclass(frozen=True)
+class Rect:
+    x: int
+    y: int
+    w: int
+    h: int
+
+    def contains(self, px: int, py: int) -> bool:
+        if type(px) is bool or type(py) is bool:
+            return False
+        return self.x <= px < self.x + self.w and self.y <= py < self.y + self.h
+
+
+@dataclass
+class Button:
+    id: str
+    label: str
+    rect: Rect
+    color: tuple[int, int, int]
+    hi_color: tuple[int, int, int]
+    sublabel: str = ""
+    enabled: bool = True
+    tone: str = "tap"
+
+
+@dataclass
+class VisualRipple:
+    x: int
+    y: int
+    created_at: float
+    color: tuple[int, int, int]
+    duration: float = 0.22
+    hit: bool = True
+
+    def progress(self, now: float) -> Optional[float]:
+        dt = now - self.created_at
+        if dt < 0 or dt >= self.duration:
+            return None
+        return dt / self.duration
+
+
+def _write_tone_wav(path: Path, segments: list[tuple[float, float, float]], sr: int = 48000) -> None:
+    """用纯标准库合成短促触控提示音（48kHz 16-bit 立体声，匹配 Axera Audio plughw:0,1）。"""
+    frames = bytearray()
+    for freq, dur, amp in segments:
+        count = max(1, int(sr * dur))
+        for i in range(count):
+            # 平滑包络消除爆音（淡入淡出）
+            env = math.sin(math.pi * i / count)
+            if freq <= 0:
+                sample = 0
+            elif freq < 0:
+                # 轻快门质感（伪随机衰减脉冲）
+                noise = math.sin(i * 12.9898) * 43758.5453
+                noise = (noise - math.floor(noise)) * 2.0 - 1.0
+                sample = int(amp * 32767 * (1.0 - i / count) ** 2 * noise)
+            else:
+                sample = int(amp * 32767 * env * math.sin(2.0 * math.pi * freq * i / sr))
+            sample = max(-32767, min(32767, sample))
+            frames += struct.pack("<hh", sample, sample)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(frames)
+
+
+class TactileAudio:
+    """非阻塞本地触控音效播放器。
+
+    - 支持四种提示音：tap（清脆点选）、confirm（双音上扬成功）、shutter（轻快门）、error（低沉双顿拦截）。
+    - 当 is_voice_active() 为 True（O5 语音占用单子设备 plughw:0,1）时立即跳过，绝不争抢声卡。
+    - 播放异常或 Device busy 时静默降级，绝不中断 UI 主循环。
+    """
+
+    TONE_SPECS = {
+        "tap": [(1180.0, 0.032, 0.28)],
+        "confirm": [(880.0, 0.042, 0.30), (0.0, 0.012, 0.0), (1320.0, 0.062, 0.32)],
+        "shutter": [(-1.0, 0.038, 0.34), (620.0, 0.022, 0.22)],
+        "error": [(340.0, 0.055, 0.34), (0.0, 0.018, 0.0), (240.0, 0.075, 0.36)],
+    }
+
+    def __init__(
+        self,
+        cache_dir: Path,
+        *,
+        is_voice_active: Optional[Callable[[], bool]] = None,
+        device: str = "plughw:0,1",
+        player: Optional[Callable[[Path], int]] = None,
+        enabled: bool = True,
+    ):
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._is_voice_active = is_voice_active or (lambda: False)
+        self.device = device
+        self._player = player
+        self.enabled = enabled
+        self.files: dict[str, Path] = {}
+        self.history: list[dict] = []
+        self._queue: queue.Queue[Optional[str]] = queue.Queue(maxsize=4)
+        self._stopped = False
+
+        for name, spec in self.TONE_SPECS.items():
+            wav = self.cache_dir / f"tone_{name}.wav"
+            if not wav.is_file():
+                _write_tone_wav(wav, spec)
+            self.files[name] = wav
+
+        self._worker = threading.Thread(target=self._run, name="pineakeeper-audio", daemon=True)
+        self._worker.start()
+
+    def _default_play(self, wav_path: Path) -> int:
+        try:
+            res = subprocess.run(
+                ["aplay", "-q", "-D", self.device, str(wav_path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+                check=False,
+            )
+            return int(res.returncode)
+        except (OSError, subprocess.SubprocessError):
+            return -1
+
+    def _run(self) -> None:
+        while not self._stopped:
+            try:
+                tone = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if tone is None:
+                break
+            wav = self.files.get(tone)
+            if wav is None:
+                continue
+            if self._is_voice_active():
+                self.history.append({"tone": tone, "status": "skipped_voice_active"})
+                continue
+            fn = self._player or self._default_play
+            rc = fn(wav)
+            self.history.append({"tone": tone, "status": "played" if rc == 0 else f"busy_or_err:{rc}"})
+
+    def play(self, tone: str = "tap") -> str:
+        """请求播放一次触控音效，永不阻塞 UI 线程。"""
+        if not self.enabled:
+            self.history.append({"tone": tone, "status": "muted"})
+            return "muted"
+        if tone not in self.files:
+            tone = "tap"
+        if self._is_voice_active():
+            self.history.append({"tone": tone, "status": "skipped_voice_active"})
+            return "skipped_voice_active"
+        # 队列满时丢弃最旧未播音，确保始终响应最新一次点击
+        while self._queue.full():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self._queue.put_nowait(tone)
+            return "queued"
+        except queue.Full:
+            return "dropped"
+
+    def close(self) -> None:
+        self._stopped = True
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        self._worker.join(timeout=1.0)
+
+
+def load_staff_roster(store_yaml: Optional[Path] = None) -> list[dict]:
+    path = store_yaml or (ROOT / "config" / "store.yaml")
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return list(cfg.get("staff", []))
+
+
+def read_dashboard_metrics(db_path: Path, biz_date: Optional[str] = None) -> dict:
+    """只读读取主页实时看板指标（已确认销售额、待核笔数、在岗人数、最近巡检与待核草稿）。"""
+    day = biz_date or datetime.now(SHANGHAI).date().isoformat()
+    out = {
+        "date": day,
+        "confirmed_sales_yuan": 0.0,
+        "confirmed_count": 0,
+        "pending_receipts": 0,
+        "clocked_in": 0,
+        "clocked_out": 0,
+        "last_patrol": "暂无记录",
+        "patrol_alerts": 0,
+        "pending_orders": 0,
+        "stock_available": None,
+    }
+    p = Path(db_path)
+    if not p.is_file():
+        return out
+    try:
+        uri = p.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as c:
+            c.row_factory = sqlite3.Row
+            tables = {
+                r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "ledger" in tables:
+                has_meta = "ledger_meta" in tables
+                out["pending_receipts"] = int(
+                    c.execute(
+                        "SELECT COUNT(*) FROM ledger WHERE date=? AND needs_review=1", (day,)
+                    ).fetchone()[0]
+                )
+                if has_meta:
+                    row = c.execute(
+                        """SELECT COUNT(*) AS n,
+                                  COALESCE(SUM(CASE WHEN m.direction='sale'
+                                       THEN CAST(ROUND(l.amount*100) AS INTEGER) ELSE 0 END), 0) AS cents
+                           FROM ledger l LEFT JOIN ledger_meta m ON m.ledger_id=l.id
+                           WHERE l.date=? AND l.needs_review=0""",
+                        (day,),
+                    ).fetchone()
+                    out["confirmed_count"] = int(row["n"] or 0)
+                    out["confirmed_sales_yuan"] = round(int(row["cents"] or 0) / 100.0, 2)
+            if "attendance" in tables:
+                out["clocked_in"] = int(
+                    c.execute(
+                        "SELECT COUNT(DISTINCT staff_id) FROM attendance "
+                        "WHERE date=? AND direction='in' AND status IN ('normal','late')",
+                        (day,),
+                    ).fetchone()[0]
+                )
+                out["clocked_out"] = int(
+                    c.execute(
+                        "SELECT COUNT(DISTINCT staff_id) FROM attendance "
+                        "WHERE date=? AND direction='out' AND status IN ('normal','early_leave')",
+                        (day,),
+                    ).fetchone()[0]
+                )
+            if "patrol_checks" in tables:
+                row = c.execute(
+                    "SELECT ts, status, detail FROM patrol_checks ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if row:
+                    st_map = {
+                        "clear": "空场正常",
+                        "alert": "入口有人告警",
+                        "ongoing": "持续在场",
+                        "unknown": "无法确认",
+                        "suppressed": "营业静默",
+                    }
+                    ts_short = str(row["ts"])[11:16] if len(str(row["ts"])) >= 16 else str(row["ts"])
+                    out["last_patrol"] = f"{ts_short} {st_map.get(row['status'], row['status'])}"
+            if "alerts" in tables:
+                out["patrol_alerts"] = int(
+                    c.execute("SELECT COUNT(*) FROM alerts WHERE ts LIKE ?", (f"{day}%",)).fetchone()[0]
+                )
+            if "reservations" in tables:
+                out["pending_orders"] = int(
+                    c.execute("SELECT COUNT(*) FROM reservations WHERE state='draft'").fetchone()[0]
+                )
+            if "stall_drafts" in tables:
+                now_iso = datetime.now(SHANGHAI).isoformat(timespec="seconds")
+                st_pending = int(
+                    c.execute(
+                        "SELECT COUNT(*) FROM stall_drafts WHERE state='pending' AND expires_at>=?",
+                        (now_iso,),
+                    ).fetchone()[0]
+                )
+                out["pending_stall_drafts"] = st_pending
+                out["pending_receipts"] = int(out["pending_receipts"]) + st_pending
+            else:
+                out["pending_stall_drafts"] = 0
+            if "stall_stock_ledger" in tables:
+                srows = c.execute(
+                    """SELECT variety_name, grade, base_unit, MAX(bag_color) AS bag_color,
+                              ROUND(SUM(delta_base_qty), 3) AS balance
+                       FROM stall_stock_ledger
+                       GROUP BY variety_name, grade, base_unit
+                       ORDER BY ABS(SUM(delta_base_qty)) DESC"""
+                ).fetchall()
+                stock_list = [dict(r) for r in srows]
+                out["stock_items"] = stock_list
+                out["shortage_count"] = sum(1 for it in stock_list if float(it["balance"] or 0) < 0)
+            else:
+                out["stock_items"] = []
+                out["shortage_count"] = 0
+    except sqlite3.Error:
+        out.setdefault("pending_stall_drafts", 0)
+        out.setdefault("stock_items", [])
+        out.setdefault("shortage_count", 0)
+    return out
+
+
+class PineaKeeperState:
+    """松果掌柜统一触屏状态机（与显示/相机驱动解耦，便于单测和实机一致运行）。"""
+
+    PAGES = ("home", "attendance", "receipt", "patrol", "stock", "catalog", "web")
+
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        enable_stock: bool = False,
+        roster: Optional[list[dict]] = None,
+        audio: Optional[TactileAudio] = None,
+        clock: Optional[Callable[[], float]] = None,
+        now_fn: Optional[Callable[[], datetime]] = None,
+        debounce_sec: float = 0.25,
+    ):
+        self.db_path = Path(db_path)
+        self.enable_stock = bool(enable_stock)
+        self.roster = roster if roster is not None else load_staff_roster()
+        self.audio = audio
+        self._clock = clock or time.monotonic
+        self._now_fn = now_fn or (lambda: datetime.now(SHANGHAI))
+        self.debounce_sec = float(debounce_sec)
+
+        self.page: str = "home"
+        self.running: bool = True
+
+        # 语音状态与实时动态回执
+        self.voice_state: str = "starting"  # starting | online | paused | error | off
+        # 局域网网页工作台状态（默认关闭，由本机屏幕显式开关）
+        self.web_status: dict = {
+            "running": False,
+            "host_ip": "",
+            "port": 8088,
+            "url": "",
+            "qr_url": "",
+            "pin": "",
+            "active_sessions": 0,
+        }
+        # 六轴 IMU（ST LSM6DSOW）状态：拍单稳拍提示 + 闭店物理防搬动守护
+        self.imu_available: bool = False
+        self.imu_steady: bool = True
+        self.imu_gyro_dps: float = 0.0
+        self.imu_tilt_deg: float = 0.0
+        self.imu_patrol_status: str = "六轴防搬动待命"
+        # 前置补光灯（B25/PWM6）、实体快门按键（gpio_keys）、CW2015 电池电量状态
+        self.fill_light_available: bool = False
+        self.fill_light_mode: str = "off"  # off | soft | bright
+        self.key_available: bool = False
+        self.battery: dict = {
+            "available": False,
+            "percent": None,
+            "charging": False,
+            "status": "unknown",
+            "voltage_v": None,
+            "low": False,
+        }
+        self.voice_ticker: str = "松果掌柜已就绪，点击下方入口或直接开口问账"
+        self.voice_highlight_until: float = 0.0
+
+        # 视觉触控反馈（按压高亮保持 + 触点涟漪 + 顶部 Toast）
+        self.pressed_btn_id: Optional[str] = None
+        self.pressed_until: float = 0.0
+        self.ripples: list[VisualRipple] = []
+        self.toast_text: str = ""
+        self.toast_color: tuple[int, int, int] = C_BLUE
+        self.toast_until: float = 0.0
+        self._last_tap_at: float = -10.0
+        self._last_tap_id: Optional[str] = None
+        self._was_touch_down: bool = False
+
+        # 实时业务子状态
+        self.metrics: dict = read_dashboard_metrics(self.db_path)
+        self.staff_index: int = 0
+        self.attendance_sim_mode: str = "real"  # real | sim_in | sim_out
+        self.attendance_person_count: int = 0
+        self.attendance_last_msg: str = "请站入镜头框内后点击确认"
+
+        self.receipt_busy: bool = False
+        self.receipt_preview_mode: bool = False
+        self.receipt_frozen_rgb: Optional[bytes] = None
+        self.receipt_frozen_size: Optional[tuple[int, int]] = None
+        self.receipt_stage_text: str = ""
+        self.receipt_pending_list: list[dict] = []
+        self.receipt_idx: int = 0
+        self.stall_drafts_list: list[dict] = []
+        self.stall_draft_idx: int = 0
+        self.receipt_last_msg: str = "支持语音口述，或将手写/打印单放入绿框拍照"
+
+        self.patrol_auto_running: bool = False
+        self.patrol_sim_night: bool = False
+        self.patrol_last_msg: str = "闭店值守待命（进入后已释放语音）"
+
+        self.stock_page_offset: int = 0
+        self.stock_last_msg: str = "门店板栗多品种实时库存（1B取货 / 2A欠库提醒）"
+        self.catalog_page_offset: int = 0
+
+        # 外部动作回调（由 board/pineakeeper.py 挂载实际硬件/业务执行函数）
+        self.callbacks: dict[str, Callable] = {}
+        self._lock = threading.RLock()
+
+    def now_dt(self) -> datetime:
+        return self._now_fn()
+
+    def refresh_metrics(self) -> dict:
+        with self._lock:
+            day = self.now_dt().date().isoformat()
+            self.metrics = read_dashboard_metrics(self.db_path, biz_date=day)
+            return dict(self.metrics)
+
+    def set_toast(self, text: str, color: tuple[int, int, int] = C_BLUE, duration: float = 3.2) -> None:
+        with self._lock:
+            self.toast_text = text
+            self.toast_color = color
+            self.toast_until = self._clock() + duration
+
+    def on_voice_event(self, route: str, summary: str, *, auto_page: Optional[str] = None) -> None:
+        """本地 HTTP 工具被 O5 调用时实时推送到屏幕主看板。"""
+        with self._lock:
+            now = self._clock()
+            self.voice_ticker = f"语音：{summary}"
+            self.voice_highlight_until = now + 4.0
+            self.set_toast(f"语音联动：{summary}", C_GREEN, duration=3.5)
+            self._reload_pending_receipts()
+            self.refresh_metrics()
+            if auto_page in self.PAGES:
+                self.page = auto_page
+
+    def active_staff(self) -> dict:
+        if not self.roster:
+            return {"id": "S001", "name": "员工一"}
+        return self.roster[self.staff_index % len(self.roster)]
+
+    def attendance_effective_time(self) -> tuple[datetime, bool]:
+        """返回考勤生效时刻与是否为模拟时段（绝不静默伪造真实时间）。"""
+        now = self.now_dt()
+        if self.attendance_sim_mode == "sim_in":
+            return now.replace(hour=5, minute=15, second=0, microsecond=0), True
+        if self.attendance_sim_mode == "sim_out":
+            return now.replace(hour=17, minute=0, second=0, microsecond=0), True
+        return now, False
+
+    def current_buttons(self) -> list[Button]:
+        """按当前页面生成 640x480 大热区按钮清单。"""
+        # 顶栏公共按钮（高 54px）
+        voice_lbl = {
+            "online": "语音:开",
+            "starting": "语音:连",
+            "paused": "语音:关",
+            "off": "语音:关",
+            "error": "语音:重连",
+        }.get(self.voice_state, "语音:关")
+        voice_col = C_GREEN if self.voice_state == "online" else (C_AMBER if self.voice_state == "starting" else C_SLATE)
+        voice_hi = C_GREEN_HI if self.voice_state == "online" else (C_AMBER_HI if self.voice_state == "starting" else C_SLATE_HI)
+
+        btns: list[Button] = [
+            Button("toggle_voice", voice_lbl, Rect(374, 8, 134, 42), voice_col, voice_hi, tone="tap"),
+        ]
+        if self.page == "home":
+            web_on = bool(self.web_status.get("running"))
+            btns.append(
+                Button(
+                    "go_web",
+                    "网页:开" if web_on else "网页:关",
+                    Rect(254, 8, 112, 42),
+                    C_BLUE if web_on else C_SLATE,
+                    C_BLUE_HI if web_on else C_SLATE_HI,
+                    tone="tap",
+                )
+            )
+            btns.append(Button("exit_app", "退出", Rect(516, 8, 108, 42), C_RED, C_RED_HI, tone="tap"))
+            # 底部 2x2 大按钮网格（每块 298x98px，2.8寸小屏极易点击）
+            btns.extend([
+                Button("go_attendance", "实时打卡", Rect(16, 250, 298, 98), C_BLUE, C_BLUE_HI, "YOLO实时画框签到", tone="tap"),
+                Button("go_receipt", "拍单/核账", Rect(326, 250, 298, 98), C_GREEN, C_GREEN_HI, "手写打印双拍·语音录单", tone="tap"),
+                Button("go_stock", "门店库存", Rect(16, 360, 298, 98), C_AMBER, C_AMBER_HI, "板栗品种·大中小标·袋色", tone="tap"),
+                Button("go_patrol", "闭店值守", Rect(326, 360, 298, 98), C_PURPLE, C_PURPLE_HI, "双帧巡检防误报", tone="tap"),
+            ])
+            return btns
+
+        # 子页右上角统一返回主页按钮
+        btns.append(Button("go_home", "返回", Rect(516, 8, 108, 42), C_SLATE, C_SLATE_HI, tone="tap"))
+
+        if self.page == "attendance":
+            sim_lbl = {"real": "真实时刻", "sim_in": "模拟05:15", "sim_out": "模拟17:00"}[self.attendance_sim_mode]
+            sim_col = C_SLATE if self.attendance_sim_mode == "real" else C_AMBER
+            sim_hi = C_SLATE_HI if self.attendance_sim_mode == "real" else C_AMBER_HI
+            staff = self.active_staff()
+            btns.extend([
+                Button("att_next_staff", f"{staff['id']} {staff['name']}", Rect(428, 70, 198, 74), C_CARD, C_BLUE_HI, "点此切换工号", tone="tap"),
+                Button("att_toggle_sim", sim_lbl, Rect(428, 156, 198, 66), sim_col, sim_hi, "点击切换时段", tone="tap"),
+                Button("att_punch_in", "确认签到", Rect(428, 236, 198, 104), C_GREEN, C_GREEN_HI, "本人到岗", tone="confirm"),
+                Button("att_punch_out", "确认签退", Rect(428, 352, 198, 104), C_BLUE, C_BLUE_HI, "本人下班", tone="confirm"),
+            ])
+        elif self.page == "receipt":
+            light_lbl = {"off": "补光:关", "soft": "补光:柔", "bright": "补光:亮"}.get(self.fill_light_mode, "补光:关")
+            light_col = C_SLATE if self.fill_light_mode == "off" else C_AMBER
+            light_hi = C_SLATE_HI if self.fill_light_mode == "off" else C_AMBER_HI
+            btns.append(
+                Button("rcp_light", light_lbl, Rect(268, 8, 98, 42), light_col, light_hi, tone="tap")
+            )
+            total_pending = len(self.stall_drafts_list) + len(self.receipt_pending_list)
+            has_pending = total_pending > 0
+            showing_card = has_pending and not self.receipt_preview_mode and not self.receipt_busy
+            cap_lbl = "识别中..." if self.receipt_busy else ("重新拍单" if showing_card else "拍照识别")
+            cap_sub = "识别进行中" if self.receipt_busy else ("回到取景框再拍" if showing_card else "对准单据直接拍")
+            next_lbl = f"看草稿({total_pending})" if (has_pending and self.receipt_preview_mode) else f"换单({total_pending})"
+            btns.extend([
+                Button("rcp_capture", cap_lbl, Rect(428, 70, 198, 86),
+                       C_BLUE if not self.receipt_busy else C_SLATE, C_BLUE_HI, cap_sub,
+                       enabled=not self.receipt_busy, tone="tap" if showing_card else "shutter"),
+                Button("rcp_confirm", "整单确认", Rect(428, 168, 198, 86),
+                       C_GREEN if showing_card else C_SLATE, C_GREEN_HI, "入账并联动库存",
+                       enabled=showing_card, tone="confirm"),
+                Button("rcp_cancel", "取消草稿", Rect(428, 266, 198, 82),
+                       C_RED if showing_card else C_SLATE, C_RED_HI, "拦截/撤销本单",
+                       enabled=showing_card, tone="tap"),
+                Button("rcp_next", next_lbl, Rect(428, 360, 198, 96),
+                       C_AMBER if (total_pending > 1 or (has_pending and self.receipt_preview_mode)) else C_SLATE,
+                       C_AMBER_HI, "回到待核草稿" if (has_pending and self.receipt_preview_mode) else "刷新/切换待核",
+                       enabled=not self.receipt_busy, tone="tap"),
+            ])
+        elif self.page == "patrol":
+            sim_lbl = "模拟闭店:开" if self.patrol_sim_night else "真实时段"
+            auto_lbl = "停止定时值守" if self.patrol_auto_running else "开启定时值守"
+            btns.extend([
+                Button("pat_once", "立即巡检一次", Rect(24, 336, 190, 118), C_BLUE, C_BLUE_HI, "单次双帧复核", tone="shutter"),
+                Button("pat_toggle_auto", auto_lbl, Rect(226, 336, 190, 118),
+                       C_RED if self.patrol_auto_running else C_PURPLE,
+                       C_RED_HI if self.patrol_auto_running else C_PURPLE_HI,
+                       "每1分钟抽样", tone="tap"),
+                Button("pat_toggle_sim", sim_lbl, Rect(428, 336, 190, 118),
+                       C_AMBER if self.patrol_sim_night else C_SLATE,
+                       C_AMBER_HI if self.patrol_sim_night else C_SLATE_HI,
+                       "不改系统时钟", tone="tap"),
+            ])
+        elif self.page == "stock":
+            if self.enable_stock:
+                btns.extend([
+                    Button("stk_count", "实拍盘点", Rect(20, 356, 142, 102), C_BLUE, C_BLUE_HI, "视觉核箱数", tone="shutter"),
+                    Button("go_catalog", "品种预设", Rect(174, 356, 142, 102), C_PURPLE, C_PURPLE_HI, "词典与袋规", tone="tap"),
+                    Button("stk_next", "翻页", Rect(328, 356, 142, 102), C_SLATE, C_SLATE_HI, "查看更多品种", tone="tap"),
+                    Button("stk_refresh", "刷新库存", Rect(482, 356, 142, 102), C_AMBER, C_AMBER_HI, "重读最新结存", tone="tap"),
+                ])
+            else:
+                btns.extend([
+                    Button("go_catalog", "品种预设", Rect(24, 356, 190, 102), C_PURPLE, C_PURPLE_HI, "品种/大中小标/袋色", tone="tap"),
+                    Button("stk_next", "翻页查看", Rect(226, 356, 190, 102), C_SLATE, C_SLATE_HI, "切换库存列表", tone="tap"),
+                    Button("stk_refresh", "刷新库存", Rect(428, 356, 190, 102), C_AMBER, C_AMBER_HI, "重读最新结存", tone="tap"),
+                ])
+        elif self.page == "catalog":
+            btns.extend([
+                Button("go_stock", "返回库存", Rect(24, 366, 290, 92), C_AMBER, C_AMBER_HI, "回实时库存看板", tone="tap"),
+                Button("cat_next", "下一页品种", Rect(328, 366, 290, 92), C_BLUE, C_BLUE_HI, "浏览全部预置品种", tone="tap"),
+            ])
+        elif self.page == "web":
+            web_on = bool(self.web_status.get("running"))
+            btns.extend([
+                Button(
+                    "web_toggle",
+                    "关闭网页服务" if web_on else "开启网页服务",
+                    Rect(428, 82, 198, 118),
+                    C_RED if web_on else C_GREEN,
+                    C_RED_HI if web_on else C_GREEN_HI,
+                    "立即停止端口" if web_on else "生成二维码与口令",
+                    tone="confirm",
+                ),
+                Button(
+                    "web_rotate",
+                    "换新口令",
+                    Rect(428, 214, 198, 110),
+                    C_AMBER if web_on else C_SLATE,
+                    C_AMBER_HI if web_on else C_SLATE_HI,
+                    "刷新码并踢旧设备",
+                    enabled=web_on,
+                    tone="tap",
+                ),
+                Button(
+                    "web_refresh",
+                    "刷新状态",
+                    Rect(428, 338, 198, 110),
+                    C_BLUE,
+                    C_BLUE_HI,
+                    f"已连 {int(self.web_status.get('active_sessions', 0))} 台设备",
+                    tone="tap",
+                ),
+            ])
+        return btns
+
+    def hit_test(self, x: int, y: int) -> Optional[Button]:
+        for btn in self.current_buttons():
+            if btn.rect.contains(x, y):
+                return btn
+        return None
+
+    def _emit_feedback(self, x: int, y: int, *, btn: Optional[Button], ok: bool, tone: Optional[str] = None) -> None:
+        now = self._clock()
+        if btn is not None:
+            self.pressed_btn_id = btn.id
+            self.pressed_until = now + 0.18
+            ripple_color = (C_GREEN_HI if tone == "confirm" else C_CYAN) if ok else C_RED_HI
+            self.ripples.append(VisualRipple(x, y, now, ripple_color, hit=True))
+            chosen_tone = tone or (btn.tone if ok else "error")
+        else:
+            # 点到空白区域也给灰色涟漪，让用户确认屏幕已感应到触摸
+            self.ripples.append(VisualRipple(x, y, now, C_MUTED, duration=0.16, hit=False))
+            chosen_tone = None
+        # 清理过期涟漪
+        self.ripples = [r for r in self.ripples if r.progress(now) is not None][-6:]
+        if self.audio is not None and chosen_tone is not None:
+            self.audio.play(chosen_tone)
+
+    def handle_touch_event(self, x: int, y: int, pressed: bool) -> dict:
+        """边沿检测触屏事件：只在按下上升沿触发动作，抬起时清标志，自带防抖与声光反馈。"""
+        with self._lock:
+            now = self._clock()
+            if not pressed:
+                self._was_touch_down = False
+                return {"event": "idle"}
+            if self._was_touch_down:
+                # 手指持续按住：维持按钮高亮不重复触发动作
+                hit = self.hit_test(x, y)
+                if hit is not None:
+                    self.pressed_btn_id = hit.id
+                    self.pressed_until = max(self.pressed_until, now + 0.12)
+                return {"event": "hold"}
+            self._was_touch_down = True
+            return self.tap(x, y)
+
+    def tap(self, x: int, y: int) -> dict:
+        """处理一次完整触控点击（可直接供单测调用）。"""
+        with self._lock:
+            now = self._clock()
+            if not (0 <= x < SCREEN_W and 0 <= y < SCREEN_H):
+                return {"event": "out_of_bounds", "x": x, "y": y}
+
+            btn = self.hit_test(x, y)
+            if btn is None:
+                self._emit_feedback(x, y, btn=None, ok=False)
+                return {"event": "miss", "x": x, "y": y}
+
+            if not btn.enabled:
+                self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+                self.set_toast(f"「{btn.label}」当前不可用", C_AMBER, duration=1.8)
+                return {"event": "disabled", "button": btn.id}
+
+            if btn.id == self._last_tap_id and (now - self._last_tap_at) < self.debounce_sec:
+                return {"event": "debounced", "button": btn.id}
+            self._last_tap_at = now
+            self._last_tap_id = btn.id
+
+            return self._dispatch_button(btn, x, y)
+
+    def handle_physical_key(self, kind: str = "short") -> dict:
+        """处理机身物理按键事件：拍单页作物理快门，主页一键进拍单，打卡/值守页快捷触发。"""
+        with self._lock:
+            now = self._clock()
+            if (now - self._last_tap_at) < self.debounce_sec:
+                return {"event": "key_debounced", "kind": kind}
+            self._last_tap_at = now
+            self._last_tap_id = f"phys_key_{kind}"
+
+            if kind == "long":
+                # 长按实体键：快速切换前置补光灯档位
+                cb = self.callbacks.get("cycle_fill_light")
+                if cb:
+                    self.fill_light_mode = str(cb())
+                else:
+                    order = ("off", "soft", "bright")
+                    cur = self.fill_light_mode if self.fill_light_mode in order else "off"
+                    self.fill_light_mode = order[(order.index(cur) + 1) % len(order)]
+                if self.audio is not None:
+                    self.audio.play("tap")
+                lbl = {"off": "已关闭", "soft": "柔光档", "bright": "强光档"}.get(self.fill_light_mode, self.fill_light_mode)
+                self.set_toast(f"实体键长按：前置补光灯{lbl}", C_AMBER if self.fill_light_mode != "off" else C_SLATE, duration=2.2)
+                return {"event": "key_fill_light", "mode": self.fill_light_mode}
+
+            # 短按：依当前页面执行最顺手的物理快捷动作
+            if self.page == "receipt":
+                if self.receipt_busy:
+                    self.set_toast("单据正在识别中，请稍候...", C_AMBER, duration=1.8)
+                    return {"event": "key_busy"}
+                for b in self.current_buttons():
+                    if b.id == "rcp_capture":
+                        cx, cy = b.rect.x + b.rect.w // 2, b.rect.y + b.rect.h // 2
+                        res = self._dispatch_button(b, cx, cy)
+                        res["via"] = "physical_key"
+                        return res
+                return {"event": "key_noop"}
+
+            if self.page == "home":
+                self.page = "receipt"
+                self.receipt_preview_mode = True
+                self._reload_pending_receipts()
+                if self.audio is not None:
+                    self.audio.play("tap")
+                self.set_toast("实体键：已打开拍单取景，再按一次直接拍照", C_BLUE, duration=2.4)
+                return {"event": "key_open_receipt", "page": "receipt"}
+
+            if self.page == "attendance":
+                for b in self.current_buttons():
+                    if b.id == "att_punch_in":
+                        cx, cy = b.rect.x + b.rect.w // 2, b.rect.y + b.rect.h // 2
+                        res = self._dispatch_button(b, cx, cy)
+                        res["via"] = "physical_key"
+                        return res
+
+            if self.page == "patrol":
+                for b in self.current_buttons():
+                    if b.id == "pat_once":
+                        cx, cy = b.rect.x + b.rect.w // 2, b.rect.y + b.rect.h // 2
+                        res = self._dispatch_button(b, cx, cy)
+                        res["via"] = "physical_key"
+                        return res
+
+            # 其余页面短按返回主页
+            for b in self.current_buttons():
+                if b.id == "go_home":
+                    cx, cy = b.rect.x + b.rect.w // 2, b.rect.y + b.rect.h // 2
+                    res = self._dispatch_button(b, cx, cy)
+                    res["via"] = "physical_key"
+                    return res
+            return {"event": "key_noop"}
+
+    def _dispatch_button(self, btn: Button, x: int, y: int) -> dict:
+        bid = btn.id
+        # 1. 页面导航与公共开关
+        if bid == "exit_app":
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            self.running = False
+            self.set_toast("正在安全退出并返回桌面...", C_AMBER, duration=2.0)
+            return {"event": "exit"}
+
+        if bid == "go_home":
+            prev = self.page
+            self.page = "home"
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            self.refresh_metrics()
+            if prev == "patrol":
+                self.patrol_auto_running = False
+                cb = self.callbacks.get("on_leave_patrol")
+                if cb:
+                    cb()
+            elif prev == "receipt":
+                cb = self.callbacks.get("on_leave_receipt")
+                if cb:
+                    cb()
+            self.set_toast("已返回松果掌柜主页", C_BLUE, duration=1.5)
+            return {"event": "nav", "page": "home"}
+
+        if bid in ("go_attendance", "go_receipt", "go_patrol", "go_stock", "go_catalog", "go_web"):
+            target = bid.removeprefix("go_")
+            self.page = target
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            if target == "receipt":
+                self._reload_pending_receipts()
+                self.receipt_preview_mode = False
+            elif target == "stock":
+                self.refresh_metrics()
+            elif target == "web":
+                cb = self.callbacks.get("web_status")
+                if cb:
+                    self.web_status = dict(cb())
+            elif target == "patrol":
+                cb = self.callbacks.get("on_enter_patrol")
+                if cb:
+                    cb()
+                self.set_toast("已切入闭店值守（语音已暂停释放）", C_PURPLE, duration=2.5)
+            return {"event": "nav", "page": target}
+
+        if bid == "web_toggle":
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="confirm")
+            cb = self.callbacks.get("web_toggle")
+            if cb:
+                try:
+                    self.web_status = dict(cb())
+                except Exception as exc:
+                    self.set_toast(f"网页服务切换失败：{str(exc)[:20]}", C_RED, duration=3.0)
+                    return {"event": "web_error", "error": str(exc)}
+            else:
+                was = bool(self.web_status.get("running"))
+                self.web_status["running"] = not was
+            running = bool(self.web_status.get("running"))
+            msg = f"网页服务已开启 · 口令 {self.web_status.get('pin', '')}" if running else "网页服务已关闭（端口已释放）"
+            self.set_toast(msg, C_GREEN if running else C_SLATE, duration=3.0)
+            return {"event": "web_toggle", "running": running}
+
+        if bid == "web_rotate":
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            cb = self.callbacks.get("web_rotate")
+            if cb:
+                self.web_status = dict(cb())
+            self.set_toast(f"口令已更新：{self.web_status.get('pin', '')}（旧会话已注销）", C_AMBER, duration=3.0)
+            return {"event": "web_rotate", "pin": self.web_status.get("pin", "")}
+
+        if bid == "web_refresh":
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            cb = self.callbacks.get("web_status")
+            if cb:
+                self.web_status = dict(cb())
+            self.set_toast("已刷新网页服务连接状态", C_BLUE, duration=1.6)
+            return {"event": "web_refresh", "status": dict(self.web_status)}
+
+        if bid == "toggle_voice":
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            cb = self.callbacks.get("toggle_voice")
+            if cb:
+                new_state = cb()
+                self.voice_state = str(new_state)
+            else:
+                self.voice_state = "paused" if self.voice_state == "online" else "online"
+            tip = "O5 语音已开启（可随时说话）" if self.voice_state in ("online", "starting") else "O5 语音已暂停（本地触控音已启用）"
+            self.set_toast(tip, C_GREEN if self.voice_state == "online" else C_SLATE, duration=2.5)
+            return {"event": "toggle_voice", "voice_state": self.voice_state}
+
+        # 2. 实时考勤动作
+        if bid == "att_next_staff":
+            if self.roster:
+                self.staff_index = (self.staff_index + 1) % len(self.roster)
+            staff = self.active_staff()
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            self.set_toast(f"已选工号：{staff['id']} {staff['name']}", C_BLUE, duration=1.8)
+            return {"event": "staff_selected", "staff_id": staff["id"]}
+
+        if bid == "att_toggle_sim":
+            order = ("real", "sim_in", "sim_out")
+            self.attendance_sim_mode = order[(order.index(self.attendance_sim_mode) + 1) % len(order)]
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            lbl = {"real": "已切回真实时刻", "sim_in": "已切至模拟签到窗 05:15", "sim_out": "已切至模拟签退窗 17:00"}[self.attendance_sim_mode]
+            self.set_toast(lbl, C_AMBER if self.attendance_sim_mode != "real" else C_BLUE, duration=2.0)
+            return {"event": "att_sim_mode", "mode": self.attendance_sim_mode}
+
+        if bid in ("att_punch_in", "att_punch_out"):
+            direction = "in" if bid == "att_punch_in" else "out"
+            return self._do_attendance_punch(btn, x, y, direction)
+
+        # 3. 拍单与核账动作
+        if bid == "rcp_light":
+            cb = self.callbacks.get("cycle_fill_light")
+            if cb:
+                self.fill_light_mode = str(cb())
+            else:
+                order = ("off", "soft", "bright")
+                cur = self.fill_light_mode if self.fill_light_mode in order else "off"
+                self.fill_light_mode = order[(order.index(cur) + 1) % len(order)]
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            tip = {
+                "off": "前置补光灯已关闭",
+                "soft": "前置补光灯：柔光档（防纸面反光）",
+                "bright": "前置补光灯：强光档（暗光早市模式）",
+            }.get(self.fill_light_mode, "已切换补光灯")
+            self.set_toast(tip, C_AMBER if self.fill_light_mode != "off" else C_SLATE, duration=2.2)
+            return {"event": "fill_light", "mode": self.fill_light_mode}
+
+        if bid == "rcp_capture":
+            has_pending = bool(self.stall_drafts_list or self.receipt_pending_list)
+            # 若当前正停留在核对卡片上，点“拍照识别/重新拍单”必须先切回摄像头实时取景，绝不盲拍！
+            if has_pending and not self.receipt_preview_mode:
+                self.receipt_preview_mode = True
+                self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+                self.receipt_last_msg = "已重新打开取景框，对准单据后再点【拍照识别】"
+                self.set_toast("已重新打开取景框，请对准单据后点击拍照", C_BLUE, duration=2.4)
+                return {"event": "receipt_enter_preview"}
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="shutter")
+            cb = self.callbacks.get("capture_receipt")
+            if cb:
+                cb()
+                return {"event": "receipt_capture_started"}
+            self.set_toast("当前无相机采集器", C_AMBER, duration=2.0)
+            return {"event": "receipt_capture_noop"}
+
+        if bid == "rcp_confirm":
+            self.receipt_preview_mode = False
+            return self._do_receipt_confirm(btn, x, y)
+
+        if bid == "rcp_cancel":
+            self.receipt_preview_mode = False
+            return self._do_receipt_cancel(btn, x, y)
+
+        if bid == "rcp_next":
+            self._reload_pending_receipts()
+            if self.receipt_preview_mode and (self.stall_drafts_list or self.receipt_pending_list):
+                self.receipt_preview_mode = False
+                self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+                self.set_toast("已返回待核草稿卡片", C_BLUE, duration=1.6)
+                return {"event": "receipt_show_draft", "count": len(self.stall_drafts_list) + len(self.receipt_pending_list)}
+            if len(self.stall_drafts_list) > 1:
+                self.stall_draft_idx = (self.stall_draft_idx + 1) % len(self.stall_drafts_list)
+            elif len(self.receipt_pending_list) > 1:
+                self.receipt_idx = (self.receipt_idx + 1) % len(self.receipt_pending_list)
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            return {"event": "receipt_next", "count": len(self.stall_drafts_list) + len(self.receipt_pending_list)}
+
+        # 4. 闭店值守动作
+        if bid == "pat_toggle_sim":
+            self.patrol_sim_night = not self.patrol_sim_night
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            self.set_toast("模拟闭店已开启（不改系统时钟）" if self.patrol_sim_night else "已恢复真实闭店时段", C_AMBER, duration=2.0)
+            return {"event": "patrol_sim", "sim_night": self.patrol_sim_night}
+
+        if bid == "pat_once":
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="shutter")
+            cb = self.callbacks.get("patrol_once")
+            if cb:
+                res = cb(sim_night=self.patrol_sim_night)
+                self.refresh_metrics()
+                return {"event": "patrol_once", "result": res}
+            self.set_toast("单次巡检回调未挂载", C_AMBER, duration=2.0)
+            return {"event": "patrol_once_noop"}
+
+        if bid == "pat_toggle_auto":
+            self.patrol_auto_running = not self.patrol_auto_running
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            cb = self.callbacks.get("patrol_toggle_auto")
+            if cb:
+                cb(self.patrol_auto_running, sim_night=self.patrol_sim_night)
+            self.set_toast("定时闭店值守已开启" if self.patrol_auto_running else "定时闭店值守已停止", C_PURPLE, duration=2.0)
+            return {"event": "patrol_auto", "running": self.patrol_auto_running}
+
+        # 5. 门店库存与品种预设页动作
+        if bid == "stk_next":
+            items = self.metrics.get("stock_items", [])
+            if len(items) > 4:
+                self.stock_page_offset = (self.stock_page_offset + 4) % len(items)
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            return {"event": "stk_next", "offset": self.stock_page_offset}
+
+        if bid == "cat_next":
+            from src import chestnut_ops
+            total = len(chestnut_ops.load_catalog().get("varieties", []))
+            if total > 4:
+                self.catalog_page_offset = (self.catalog_page_offset + 4) % total
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            return {"event": "cat_next", "offset": self.catalog_page_offset}
+
+        if bid in ("stk_count", "stk_confirm_order", "stk_refresh"):
+            self._emit_feedback(x, y, btn=btn, ok=True, tone=btn.tone)
+            cb = self.callbacks.get(bid)
+            if cb:
+                res = cb()
+                self.refresh_metrics()
+                return {"event": bid, "result": res}
+            self.refresh_metrics()
+            self.set_toast("门店板栗库存已刷新", C_AMBER, duration=1.8)
+            return {"event": bid}
+
+        return {"event": "unknown", "button": bid}
+
+    def _do_attendance_punch(self, btn: Button, x: int, y: int, direction: str) -> dict:
+        from src import receipt_flow
+        from src.modules import attendance
+
+        staff = self.active_staff()
+        moment, is_sim = self.attendance_effective_time()
+        present = self.attendance_person_count == 1
+        cb = self.callbacks.get("attendance_punch")
+        if cb:
+            res = cb(staff["id"], direction=direction, present=present, moment=moment, is_sim=is_sim)
+        else:
+            with receipt_flow.use_db(self.db_path):
+                res = attendance.punch(
+                    staff["id"],
+                    present=present,
+                    confirmed=True,
+                    direction=direction,
+                    now=moment,
+                    roster=self.roster,
+                )
+        action_zh = "签到" if direction == "in" else "签退"
+        sim_tag = "[模拟]" if is_sim else ""
+        if res.get("recorded"):
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="confirm")
+            msg = f"{sim_tag}{staff['name']}{action_zh}成功（{res['status']} {res['clock_time'][:5]}）"
+            self.attendance_last_msg = msg
+            self.set_toast(msg, C_GREEN, duration=3.5)
+        elif res.get("duplicate"):
+            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+            msg = f"{staff['name']}今日已{action_zh}，不重复写入"
+            self.attendance_last_msg = msg
+            self.set_toast(msg, C_AMBER, duration=3.0)
+        else:
+            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+            reason_zh = {
+                "outside_window": "非打卡时段",
+                "absent": "未检测到单人在场",
+                "unknown_staff": "未知工号",
+                "unconfirmed": "缺少本人确认",
+            }.get(res.get("reason"), str(res.get("reason")))
+            msg = f"{action_zh}拦截：{reason_zh}"
+            self.attendance_last_msg = msg
+            self.set_toast(msg, C_RED, duration=3.2)
+        self.refresh_metrics()
+        return {"event": "attendance_punch", "result": res}
+
+    def _reload_pending_receipts(self) -> list[dict]:
+        from src import chestnut_ops, receipt_flow
+
+        try:
+            self.stall_drafts_list = chestnut_ops.list_pending_drafts(self.db_path, now_fn=self._now_fn)
+        except Exception:
+            self.stall_drafts_list = []
+        if self.stall_draft_idx >= len(self.stall_drafts_list):
+            self.stall_draft_idx = 0
+
+        try:
+            rows = receipt_flow.pending(self.now_dt().date().isoformat(), db_path=self.db_path)
+        except Exception:
+            rows = []
+        self.receipt_pending_list = list(rows)
+        if self.receipt_idx >= len(self.receipt_pending_list):
+            self.receipt_idx = 0
+        return self.receipt_pending_list
+
+    def current_stall_draft(self) -> Optional[dict]:
+        if not self.stall_drafts_list:
+            return None
+        return self.stall_drafts_list[self.stall_draft_idx % len(self.stall_drafts_list)]
+
+    def current_pending_receipt(self) -> Optional[dict]:
+        if not self.receipt_pending_list:
+            return None
+        return self.receipt_pending_list[self.receipt_idx % len(self.receipt_pending_list)]
+
+    def _do_receipt_confirm(self, btn: Button, x: int, y: int) -> dict:
+        from src import chestnut_ops, receipt_flow
+
+        # 优先处理统一的板栗两阶段草稿（语音/手写单/打印单整单确认）
+        draft = self.current_stall_draft()
+        if draft is not None:
+            try:
+                res = chestnut_ops.confirm_draft(
+                    self.db_path,
+                    draft["draft_id"],
+                    version=draft["version"],
+                    confirmed_by="touch",
+                    now_fn=self._now_fn,
+                )
+            except chestnut_ops.StallOpError as exc:
+                self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+                msg = f"整单确认被拒：{exc}"
+                self.receipt_last_msg = msg
+                self.set_toast(msg, C_RED, duration=3.8)
+                return {"event": "receipt_confirm_rejected", "error": str(exc), "draft_id": draft["draft_id"]}
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="confirm")
+            self._reload_pending_receipts()
+            self.refresh_metrics()
+            shortages = res.get("shortages") or []
+            if shortages:
+                cb_sh = self.callbacks.get("on_sale_shortages")
+                if cb_sh:
+                    try:
+                        cb_sh(shortages, draft.get("summary", ""))
+                    except Exception:
+                        pass
+                s0 = shortages[0]
+                msg = f"已入账！提醒：{s0['variety_name']}账面缺{s0['need_pickup']:g}{s0['base_unit']}待补取货"
+                self.set_toast(msg, C_AMBER, duration=4.2)
+            else:
+                msg = f"整单已入账 #{draft['draft_id']} · 今日销售 ¥{self.metrics['confirmed_sales_yuan']:.2f}"
+                self.set_toast(msg, C_GREEN, duration=3.5)
+            self.receipt_last_msg = msg
+            return {
+                "event": "stall_draft_confirmed",
+                "draft_id": draft["draft_id"],
+                "shortages": shortages,
+                "sales": self.metrics["confirmed_sales_yuan"],
+            }
+
+        row = self.current_pending_receipt()
+        if row is None:
+            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+            self.set_toast("当前无待核草稿", C_AMBER, duration=2.0)
+            return {"event": "receipt_confirm_empty"}
+        try:
+            receipt_flow.confirm(row["id"], db_path=self.db_path)
+        except ValueError as exc:
+            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+            msg = f"确认被拒：{exc}"
+            self.receipt_last_msg = msg
+            self.set_toast(msg, C_RED, duration=3.8)
+            return {"event": "receipt_confirm_rejected", "error": str(exc), "id": row["id"]}
+        self._emit_feedback(x, y, btn=btn, ok=True, tone="confirm")
+        self._reload_pending_receipts()
+        self.refresh_metrics()
+        msg = f"已入账 {row.get('doc_no') or '#'+str(row['id'])} · 今日销售 ¥{self.metrics['confirmed_sales_yuan']:.2f}"
+        self.receipt_last_msg = msg
+        self.set_toast(msg, C_GREEN, duration=3.5)
+        return {"event": "receipt_confirmed", "id": row["id"], "sales": self.metrics["confirmed_sales_yuan"]}
+
+    def _do_receipt_cancel(self, btn: Button, x: int, y: int) -> dict:
+        from src import chestnut_ops, receipt_flow
+
+        draft = self.current_stall_draft()
+        if draft is not None:
+            try:
+                chestnut_ops.cancel_draft(self.db_path, draft["draft_id"])
+            except chestnut_ops.StallOpError as exc:
+                self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+                self.set_toast(f"取消失败：{exc}", C_RED, duration=2.8)
+                return {"event": "receipt_cancel_rejected", "error": str(exc)}
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            self._reload_pending_receipts()
+            self.refresh_metrics()
+            msg = f"已撤销草稿 #{draft['draft_id']}（未影响账本与库存）"
+            self.receipt_last_msg = msg
+            self.set_toast(msg, C_AMBER, duration=3.0)
+            return {"event": "stall_draft_cancelled", "draft_id": draft["draft_id"]}
+
+        row = self.current_pending_receipt()
+        if row is None:
+            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+            return {"event": "receipt_cancel_empty"}
+        try:
+            receipt_flow.cancel(row["id"], db_path=self.db_path)
+        except ValueError as exc:
+            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+            self.set_toast(f"取消失败：{exc}", C_RED, duration=2.8)
+            return {"event": "receipt_cancel_rejected", "error": str(exc)}
+        self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+        self._reload_pending_receipts()
+        self.refresh_metrics()
+        msg = f"已取消草稿 {row.get('doc_no') or '#'+str(row['id'])}（未计入销售）"
+        self.receipt_last_msg = msg
+        self.set_toast(msg, C_AMBER, duration=3.0)
+        return {"event": "receipt_cancelled", "id": row["id"]}

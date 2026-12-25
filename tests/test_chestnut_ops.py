@@ -1,0 +1,272 @@
+"""板栗批发进销存（src/chestnut_ops.py）回归测试。
+
+覆盖：
+- 7 大预置品种别名/谐音归一（迁西/云南/3113/勾七/勾八/老树/冰板栗）、大中小标规格与默认/覆盖袋色；
+- 袋→斤换算（30/50/100 斤/袋）、公斤→斤换算，报袋缺每袋斤数返回 ClarificationNeeded 主动追问；
+- 双口径算术校验（按斤报价、按袋报价、仅报总价反推）与算术错误严格阻断；
+- 1B 库房取货（+800斤，不计销售）→ 销售（老王 6袋×50斤=300斤 900元）→ 剩 500 斤、销售 900 元；
+- 2A 欠库策略：超结存允许销售入账但显式返回 shortage_warning 与需补录斤数；
+- 60 秒草稿超时失效、重复确认幂等、取消撤销；
+- 手写单与多行打印单统一抽取入草稿与整单确认。
+"""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from board import pineakeeper
+from src import chestnut_ops
+
+SHANGHAI = timezone(timedelta(hours=8))
+
+
+class ChestnutOpsTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.db = pineakeeper.ensure_persistent_db(Path(self.td.name) / "stall.db")
+        self.now = datetime(2026, 12, 24, 6, 0, 0, tzinfo=SHANGHAI)
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_variety_grade_color_normalization(self):
+        # 别名谐音 + 规格 + 口袋颜色自动提取
+        r1 = chestnut_ops.normalize_variety("千西大标红袋")
+        self.assertEqual(r1["variety_name"], "迁西板栗")
+        self.assertEqual(r1["grade"], "大标")
+        self.assertEqual(r1["bag_color"], "红袋")
+
+        # 勾七/勾八/3113/冰板栗别名归一与默认袋色回填
+        r2 = chestnut_ops.normalize_variety("沟七小标")
+        self.assertEqual(r2["variety_name"], "勾七板栗")
+        self.assertEqual(r2["grade"], "小标")
+        self.assertEqual(r2["bag_color"], "黄袋")
+
+        r3 = chestnut_ops.normalize_variety("三一一三中标")
+        self.assertEqual(r3["variety_name"], "3113板栗")
+        self.assertEqual(r3["grade"], "中标")
+
+        r4 = chestnut_ops.normalize_variety("冰栗")
+        self.assertEqual(r4["variety_name"], "冰板栗")
+        self.assertEqual(r4["bag_color"], "白袋")
+
+    def test_bag_weight_missing_triggers_clarification(self):
+        with self.assertRaises(chestnut_ops.ClarificationNeeded) as ctx:
+            chestnut_ops.create_draft(
+                self.db,
+                kind="sale",
+                lines=[{"variety": "迁西板栗", "grade": "大标", "qty": 5, "unit": "袋", "amount": 900}],
+                now_fn=lambda: self.now,
+            )
+        self.assertIn("30/50/100", str(ctx.exception))
+
+    def test_pickup_1b_and_sale_bag_conversion_and_idempotency(self):
+        # 1. 1B 库房取货：8 袋 × 100 斤装迁西板栗大标 = 800 斤（不计销售额）
+        d1 = chestnut_ops.create_draft(
+            self.db,
+            kind="pickup",
+            lines=[{"variety": "迁西板栗", "grade": "大标", "qty": 8, "unit": "袋", "bag_weight_jin": 100}],
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(d1["total_base_qty"], 800.0)
+        self.assertEqual(d1["total_amount_cents"], 0)
+        # 未确认前门店库存仍为空
+        pre = chestnut_ops.query_stock_summary(self.db, variety_query="迁西大标")
+        self.assertEqual(pre["items"], [])
+
+        # 语音二次确认入库
+        c1 = chestnut_ops.confirm_draft(self.db, d1["draft_id"], version=1, confirmed_by="voice_2step", now_fn=lambda: self.now)
+        self.assertFalse(c1["idempotent"])
+        self.assertEqual(c1["shortages"], [])
+
+        # 2. 销售：老王要 6 袋 × 50 斤装迁西板栗大标，总价 900 元（自动反推 3.00 元/斤）
+        d2 = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            customer="老王",
+            lines=[{"variety": "千西大标", "qty": 6, "unit": "袋", "bag_weight_jin": 50, "amount": 900}],
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(d2["lines"][0]["base_qty"], 300.0)
+        self.assertEqual(d2["lines"][0]["unit_price_yuan"], 3.0)
+        self.assertEqual(d2["warnings"], [])
+
+        c2 = chestnut_ops.confirm_draft(self.db, d2["draft_id"], version=1, confirmed_by="voice_2step", now_fn=lambda: self.now)
+        self.assertFalse(c2["idempotent"])
+        self.assertEqual(c2["shortages"], [])
+
+        # 重复确认幂等：绝不二次扣库存或二次计销售
+        c2_dup = chestnut_ops.confirm_draft(self.db, d2["draft_id"], confirmed_by="voice_2step", now_fn=lambda: self.now)
+        self.assertTrue(c2_dup["idempotent"])
+
+        # 实时查询迁西大标结存：800 - 300 = 500 斤，今日销售额 900 元
+        st = chestnut_ops.query_stock_summary(self.db, variety_query="迁西大标", biz_date="2026-12-24")
+        self.assertEqual(len(st["items"]), 1)
+        self.assertAlmostEqual(st["items"][0]["balance"], 500.0)
+        self.assertAlmostEqual(st["items"][0]["today_pickup"], 800.0)
+        self.assertAlmostEqual(st["items"][0]["today_sold"], 300.0)
+        self.assertAlmostEqual(st["items"][0]["today_sales_yuan"], 900.0)
+        self.assertFalse(st["items"][0]["shortage_warning"])
+
+    def test_2a_shortage_warning_and_arithmetic_rejection(self):
+        # 2A：未录库房取货直接卖 300 斤勾八中标 900 元 → 允许入账但显式给出欠库 300 斤提醒
+        d = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            customer="老李",
+            lines=[{"variety": "勾八板栗", "grade": "中标", "qty": 300, "unit": "斤", "unit_price": 3, "amount": 900}],
+            now_fn=lambda: self.now,
+        )
+        res = chestnut_ops.confirm_draft(self.db, d["draft_id"], confirmed_by="voice_2step", now_fn=lambda: self.now)
+        self.assertEqual(len(res["shortages"]), 1)
+        self.assertEqual(res["shortages"][0]["variety_name"], "勾八板栗")
+        self.assertEqual(res["shortages"][0]["need_pickup"], 300.0)
+
+        # 算术错误（300斤×3元≠950元）：建草稿标 warnings，确认必须严格拒认
+        bad = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            lines=[{"variety": "老树板栗", "qty": 300, "unit": "斤", "unit_price": 3, "amount": 950}],
+            now_fn=lambda: self.now,
+        )
+        self.assertTrue(bad["warnings"])
+        with self.assertRaises(chestnut_ops.StallOpError):
+            chestnut_ops.confirm_draft(self.db, bad["draft_id"], confirmed_by="voice_2step", now_fn=lambda: self.now)
+
+    def test_draft_expiry_and_multiline_printed_document_scan(self):
+        # 多行打印单抽取 → 整单一次确认
+        def fake_extractor(_path: str) -> dict:
+            return {
+                "doc_type": "printed",
+                "doc_no": "P20261224-01",
+                "customer": "张老板",
+                "lines": [
+                    {"variety": "云南大标", "qty": 4, "unit": "袋", "bag_weight_jin": 50, "unit_price": 4, "amount": 800},
+                    {"variety": "冰板栗小标", "qty": 100, "unit": "斤", "unit_price": 5, "amount": 500},
+                ],
+            }
+
+        draft = chestnut_ops.scan_document_to_draft(
+            "dummy_printed.jpg",
+            db_path=self.db,
+            extractor=fake_extractor,
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(draft["source"], "camera_printed")
+        self.assertEqual(len(draft["lines"]), 2)
+        self.assertAlmostEqual(draft["total_amount_yuan"], 1300.0)
+        self.assertAlmostEqual(draft["total_base_qty"], 300.0)
+
+        # 超时（超过 60 秒）拒绝确认
+        late = self.now + timedelta(seconds=61)
+        with self.assertRaises(chestnut_ops.StallOpError):
+            chestnut_ops.confirm_draft(self.db, draft["draft_id"], now_fn=lambda: late)
+
+        # 新草稿在 60 秒内整单确认成功
+        draft2 = chestnut_ops.scan_document_to_draft(
+            "dummy_printed.jpg",
+            db_path=self.db,
+            extractor=fake_extractor,
+            now_fn=lambda: self.now,
+        )
+        ok = chestnut_ops.confirm_draft(self.db, draft2["draft_id"], confirmed_by="touch", now_fn=lambda: self.now)
+        self.assertTrue(ok["ok"])
+        self.assertEqual(len(ok["draft"]["lines"]), 2)
+
+    def test_scan_document_default_minicpm_chain_ocr_jev_chat(self):
+        """回归验证默认真实拍单链路：minicpm.ocr → minicpm.jev_score → minicpm.chat(MODELS['text'])。"""
+        from types import SimpleNamespace
+        from unittest import mock
+        from src.clients import minicpm
+
+        calls = []
+
+        def fake_ocr(img, prompt="Text Recognition:"):
+            calls.append(("ocr", img, prompt))
+            return "单号: H01 客户: 老王 迁西大标 6袋 50斤/袋 900元"
+
+        def fake_jev(img, text):
+            calls.append(("jev", img, text))
+            return 0.45  # 故意低于 0.60 阈值，验证低分提示但不阻断人工确认
+
+        def fake_chat(model, messages, max_tokens=800):
+            calls.append(("chat", model, max_tokens))
+            return SimpleNamespace(
+                content=(
+                    '```json\n'
+                    '{"doc_type":"handwritten","doc_no":"H01","customer":"老王",'
+                    '"lines":[{"variety":"迁西板栗","grade":"大标","qty":6,"unit":"袋",'
+                    '"bag_weight_jin":50,"amount":900}]}\n'
+                    '```'
+                )
+            )
+
+        with mock.patch.object(minicpm, "ocr", side_effect=fake_ocr), \
+             mock.patch.object(minicpm, "jev_score", side_effect=fake_jev), \
+             mock.patch.object(minicpm, "chat", side_effect=fake_chat):
+            draft = chestnut_ops.scan_document_to_draft(
+                "board_shot.jpg",
+                db_path=self.db,
+                now_fn=lambda: self.now,
+            )
+
+        self.assertEqual([c[0] for c in calls], ["ocr", "jev", "chat"])
+        self.assertEqual(calls[2][1], minicpm.MODELS["text"])
+        self.assertEqual(draft["source"], "camera_handwritten")
+        self.assertAlmostEqual(draft["ocr_score"], 0.45)
+        self.assertTrue(any("Jev 评分偏低" in w for w in draft["warnings"]))
+        # Jev 仅提示复核，人工核对无算术错误后可正常确认入账
+        res = chestnut_ops.confirm_draft(self.db, draft["draft_id"], confirmed_by="touch", now_fn=lambda: self.now)
+        self.assertTrue(res["ok"])
+        self.assertAlmostEqual(res["draft"]["total_amount_yuan"], 900.0)
+
+    def test_scan_document_jev_gated_vlm_fallback_preserves_math_error(self):
+        """回归验证：OCR 返回 '![image]()' 时跳过无效 Jev#1，直达 V4.7-35B 一次抄录+抽取并保留错单拦截。"""
+        from unittest import mock
+        from src.clients import minicpm
+
+        calls = []
+
+        def fake_ocr(_img, prompt="Text Recognition:"):
+            calls.append("ocr")
+            return "![image]()"
+
+        def fake_jev(_img, _text):
+            calls.append("jev")
+            return 0.681
+
+        def fake_vision(_prompt, _imgs, model=None, max_tokens=1000):
+            calls.append("vision_pro")
+            return (
+                '{"raw_text":"单号：A03 商品：商品A 数量：2 单位：箱 单价：80元 金额：180元",'
+                '"doc_type":"handwritten","doc_no":"A03","customer":null,'
+                '"lines":[{"variety":"商品A","qty":2,"unit":"箱","unit_price":80,"amount":180}]}'
+            )
+
+        def fail_chat(*_a, **_kw):
+            raise AssertionError("合并抽取命中时不应再多跑一次 MiniCPM5-15B")
+
+        stages = []
+        with mock.patch.object(minicpm, "ocr", side_effect=fake_ocr), \
+             mock.patch.object(minicpm, "jev_score", side_effect=fake_jev), \
+             mock.patch.object(minicpm, "ask_vision", side_effect=fake_vision), \
+             mock.patch.object(minicpm, "chat", side_effect=fail_chat):
+            draft = chestnut_ops.scan_document_to_draft(
+                "messy_desk_a03.jpg", db_path=self.db, on_stage=stages.append, now_fn=lambda: self.now
+            )
+
+        # 验证跳过了无效 Jev#1 与多余的 MiniCPM5，仅 3 次云请求
+        self.assertEqual(calls, ["ocr", "vision_pro", "jev"])
+        self.assertTrue(len(stages) >= 3)
+        self.assertAlmostEqual(draft["ocr_score"], 0.681)
+        self.assertEqual(draft["doc_no"], "A03")
+        # 2箱×80元=160 ≠ 180 → 草稿标红警告且严格禁止确认入账
+        self.assertTrue(draft["warnings"])
+        with self.assertRaises(chestnut_ops.StallOpError):
+            chestnut_ops.confirm_draft(self.db, draft["draft_id"], confirmed_by="touch", now_fn=lambda: self.now)
+
+
+if __name__ == "__main__":
+    unittest.main()

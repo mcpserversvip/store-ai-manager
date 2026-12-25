@@ -22,7 +22,7 @@ patrol:
       level: medium
       announce: "通道被堵住了，请及时清理"
     - type: camera_moved
-      enabled: false   # 依赖 IMU（板子六轴），D0 后验证再启用
+      enabled: false   # VLM 巡检规则保持仅启用 person_after_close；六轴 IMU 物理防搬动由 pineakeeper/src/imu_guard.py 本地驱动
       prompt: ""
       level: medium
       announce: "设备被移动，请检查"

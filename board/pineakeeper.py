@@ -1,0 +1,1419 @@
+#!/usr/bin/env python3
+"""松果掌柜（PineaKeeper）统一板端应用入口（640x480 触屏工作台 + 后台 O5 无头纯语音 + 实时视觉）。
+
+启动方式：
+  桌面点击「松果掌柜」图标，或 CLI 显式指定持久化目录：
+  python3 board/pineakeeper.py --db /root/pineakeeper-data/store.db --port 8001
+  # 后续备齐箱子/袋装道具时一键开启货位盘点与留货模块：
+  python3 board/pineakeeper.py --db /root/pineakeeper-data/store.db --enable-stock
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Optional
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE if (HERE / "src").is_dir() else HERE.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from board.pineakeeper_render import ModernRenderer
+from board.pineakeeper_ui import (
+    C_AMBER,
+    C_BLUE,
+    C_GREEN,
+    C_RED,
+    SCREEN_H,
+    SCREEN_W,
+    PineaKeeperState,
+    TactileAudio,
+)
+from board.pineakeeper_web import DEFAULT_WEB_PORT, WebConsoleController
+from src import board_hw, chestnut_ops, feishu_notify, imu_guard
+from src import db as legacy_db
+from src import jobs, lab_tools, receipt_flow, work_db
+
+VENDOR_O5_APP = Path("/maixapp/modelbest/current/apps/map_omni_cam2")
+BUSY_FILE = Path(os.environ.get("MODELBEST_BUSY_FILE", "/maixapp/modelbest/run/busy"))
+FONT_PATH = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
+YOLO_MODEL = "/root/models/yolo11n.mud"
+DEFAULT_DB = Path("/root/pineakeeper-data/store.db")
+
+
+def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
+    """动态拼装 O5 实时语音提示词：自动注入 config/catalog.yaml 里的板栗品种、大中小标、袋色与袋规。"""
+    cat_snippet = chestnut_ops.build_catalog_prompt_snippet(catalog)
+    return (
+        "你是松果掌柜（PineaKeeper），板栗批发档口的实时语音助手。"
+        + cat_snippet
+        + "【查账与查库存】回答数字前必须调用本地工具："
+        "问待确认单据调用 query_pending_reviews；"
+        "问今天销售额调用 query_ledger（问今天时务必省略 date 参数，不要编造旧日期）；"
+        "问店里还剩多少板栗或某品种库存调用 query_store_stock。"
+        "【两阶段语音录单与库房取货】"
+        "1. 店长口述卖货或发货（如「今天老王要了300斤迁西板栗大标900块」或「6袋50斤装」），先调用 draft_sale_order 生成待核草稿；"
+        "2. 店长口述从冻库/库房取货（如「去冻库取800斤迁西板栗」或「8袋100斤装」），先调用 draft_warehouse_pickup 生成库房入库草稿；"
+        "3. 如果店长只说几袋没说每袋多少斤（30/50/100斤），或没说品种/金额，必须按工具提示先追问清楚，绝不瞎猜；"
+        "4. 草稿生成后，完整简短复述客户、品种、规格（大/中/小标）、袋色、换算后的总斤数和金额，请店长说「确认入账」或点屏确认；"
+        "5. 只有店长明确说出确认（如「确认」「确认入账」「没问题记上」）后，才调用 confirm_draft 完成正式入账与库存更新；"
+        "如果店长说「取消」「不对」「作废」，调用 cancel_draft。闲聊、询价、旁人插话绝不建草稿也不确认！"
+        "【拍单】店长说拍手写单或打印单时调用 request_capture(kind='receipt')，告知屏幕已切入拍单框。"
+        "【飞书日报】店长说把今天经营日报或账单汇总发到飞书群时，调用 send_feishu_report（问今天时省略 date 参数）。"
+        "回复自然简洁，每次一到两句中文。"
+    )
+
+
+class BusyConflictError(RuntimeError):
+    """已有外部进程持有 /maixapp/modelbest/run/busy，拒绝抢占。"""
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def acquire_app_busy(busy_path: Path = BUSY_FILE, *, pid: Optional[int] = None) -> Path:
+    """松果掌柜自持 OTA busy 锁：发现其他存活进程持有则拒绝抢占，绝不强删他人锁。"""
+    owner_pid = os.getpid() if pid is None else int(pid)
+    busy_path = Path(busy_path)
+    if busy_path.exists():
+        try:
+            raw = busy_path.read_text(encoding="utf-8").strip()
+            existing = int(raw) if raw.isdigit() else -1
+        except OSError:
+            existing = -1
+        if existing != owner_pid:
+            # 无论是否存活，遵循 C03 契约：不擅自清理外部或未知 busy 标记
+            raise BusyConflictError(f"检测到外部占用标记 {busy_path}（内容：{existing}），拒绝抢占")
+    busy_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = busy_path.with_name(f"{busy_path.name}.{owner_pid}")
+    tmp.write_text(str(owner_pid), encoding="utf-8")
+    os.replace(tmp, busy_path)
+    return busy_path
+
+
+def release_app_busy(busy_path: Path = BUSY_FILE, *, pid: Optional[int] = None) -> bool:
+    """仅当 busy 标记仍属于本进程时才释放。"""
+    owner_pid = os.getpid() if pid is None else int(pid)
+    busy_path = Path(busy_path)
+    try:
+        if busy_path.is_file() and busy_path.read_text(encoding="utf-8").strip() == str(owner_pid):
+            busy_path.unlink()
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def ensure_persistent_db(db_path: Path) -> Path:
+    """显式初始化松果掌柜持久化业务库（含 ledger / attendance / patrol / jobs / chestnut_ops 全套表）。"""
+    target = Path(db_path).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        work_db.init(target)
+    else:
+        work_db.migrate(target)
+    conn = work_db.connect(target)
+    try:
+        jobs.ensure_schema(conn)
+        chestnut_ops.ensure_schema(conn)
+    finally:
+        conn.close()
+    with receipt_flow.use_db(target):
+        c = legacy_db.conn()
+        c.close()
+    return target
+
+
+def build_headless_o5_config(
+    *,
+    port: int = 8001,
+    vendor_dir: Path = VENDOR_O5_APP,
+    enable_stock: bool = False,
+) -> dict:
+    """基于原厂 config.example.json 构建松果掌柜纯音频无头配置，注入动态品种词典与两阶段语音工具。"""
+    base = json.loads((vendor_dir / "config.example.json").read_text(encoding="utf-8"))
+    ours = json.loads((ROOT / "config" / "o5_lab.json").read_text(encoding="utf-8"))
+    base["foreground"]["mode"] = "audio"
+    base["foreground"]["autoStartSession"] = True
+    base["foreground"]["apiKey"] = ""
+    base["foreground"]["voice"] = ours["foreground"].get("voice", base["foreground"].get("voice", ""))
+    base["foreground"]["taskPrompt"] = build_pineakeeper_task_prompt()
+    base["foregroundMemory"].update(enabled=False, prewarm=False)
+    base["background"]["enabled"] = False
+    base["video"]["enabled"] = False
+    # 防残余回声触发自打断（方案 B：播报期间硬件级闭麦 + 350ms 尾音保护 + 残余回声防护，彻底杜绝长句吞尾）
+    audio_cfg = base.setdefault("audio", {})
+    audio_cfg["residualEchoGuard"] = True
+    audio_cfg["micGateWhilePlaying"] = True
+    audio_cfg["micDuckWhilePlaying"] = 0.25
+    audio_cfg["gateTailMs"] = 350
+
+    http_tools = []
+    stock_tool_names = {"draft_reservation", "stock_status"}
+    for tool in ours["tools"]["custom"]["http"]:
+        if not enable_stock and tool.get("name") in stock_tool_names:
+            continue
+        cloned = dict(tool)
+        if "url" in cloned:
+            cloned["url"] = cloned["url"].replace(":8001/", f":{int(port)}/")
+        http_tools.append(cloned)
+
+    # 追加松果掌柜板栗进销存 5 个两阶段语音工具
+    base_url = f"http://127.0.0.1:{int(port)}"
+    chestnut_tools = [
+        {
+            "name": "draft_sale_order",
+            "description": "根据店长口述创建待确认销售草稿（不直接入账）。支持客户、品种、规格(大标/中标/小标)、口袋颜色、数量、单位(斤/公斤/袋/箱)、每袋斤数(30/50/100)、单价或金额，也支持多行 lines。",
+            "url": f"{base_url}/tools/draft_sale_order",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "customer": {"type": "string", "description": "客户名称，如老王，可省略"},
+                    "variety": {"type": "string", "description": "品种名，如迁西板栗/云南板栗/3113板栗/勾七板栗/勾八板栗/老树板栗/冰板栗"},
+                    "grade": {"type": "string", "description": "规格：大标、中标或小标，可省略"},
+                    "bag_color": {"type": "string", "description": "口袋颜色，如红袋/蓝袋，可省略"},
+                    "qty": {"type": "number", "description": "数量（斤数、袋数或箱数）"},
+                    "unit": {"type": "string", "description": "单位：斤、公斤、袋或箱"},
+                    "bag_weight_jin": {"type": "number", "description": "按袋销售时每袋斤数（如30、50、100）"},
+                    "unit_price": {"type": "number", "description": "单价（元），可省略"},
+                    "amount": {"type": "number", "description": "总金额（元），可省略"},
+                    "lines": {"type": "array", "description": "多品种明细数组，可省略", "items": {"type": "object"}},
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "draft_warehouse_pickup",
+            "description": "根据店长口述创建库房/冻库取货入库草稿（确认后直接增加门店现货，不计销售额）。支持品种、大/中/小标、袋色、数量、单位(斤/公斤/袋/箱)及每袋斤数。",
+            "url": f"{base_url}/tools/draft_warehouse_pickup",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "variety": {"type": "string", "description": "品种名"},
+                    "grade": {"type": "string", "description": "大标/中标/小标，可省略"},
+                    "bag_color": {"type": "string", "description": "口袋颜色，可省略"},
+                    "qty": {"type": "number", "description": "取货数量"},
+                    "unit": {"type": "string", "description": "斤、公斤、袋或箱"},
+                    "bag_weight_jin": {"type": "number", "description": "按袋取货时每袋斤数（如30/50/100）"},
+                    "lines": {"type": "array", "description": "多品种取货明细，可省略", "items": {"type": "object"}},
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "confirm_draft",
+            "description": "仅在店长听完摘要并明确说出确认（如「确认入账」「没问题记上」）后调用，完成整单正式入账并同步更新门店库存。",
+            "url": f"{base_url}/tools/confirm_draft",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "draft_id": {"type": "integer", "description": "草稿编号，当前仅有一笔待核草稿时可省略"},
+                    "version": {"type": "integer", "description": "草稿版本号，可省略"},
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "cancel_draft",
+            "description": "店长说取消、作废或不要了时撤销当前待核草稿。",
+            "url": f"{base_url}/tools/cancel_draft",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "draft_id": {"type": "integer", "description": "草稿编号，当前仅有一笔待核草稿时可省略"},
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "query_store_stock",
+            "description": "查询门店各板栗品种（及大/中/小标）当前现货剩余斤数、今日取货量、今日销量与待补录提醒。",
+            "url": f"{base_url}/tools/query_store_stock",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "variety": {"type": "string", "description": "品种名或含规格，如迁西板栗大标，省略则查全部"},
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "send_feishu_report",
+            "description": "将今日（或指定日期）的板栗档口经营日报卡片一键推送到店长飞书群（含已确认销售额、取货与销量、各品种结存、欠库提醒、考勤与告警）。",
+            "url": f"{base_url}/tools/send_feishu_report",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": "营业日期 YYYY-MM-DD，发今天日报时务必省略"},
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+    ]
+    http_tools.extend(chestnut_tools)
+    base["tools"]["custom"] = {"http": http_tools}
+    return base
+
+
+class HeadlessVoiceController:
+    """管理后台 o5-harness-rs --mode audio --headless 子进程生命周期（1.2s 拉起 / 0.9s 优雅退出）。"""
+
+    def __init__(
+        self,
+        config_path: Path,
+        log_path: Path,
+        *,
+        vendor_dir: Path = VENDOR_O5_APP,
+        on_state_change=None,
+    ):
+        self.config_path = Path(config_path)
+        self.log_path = Path(log_path)
+        self.vendor_dir = Path(vendor_dir)
+        self.on_state_change = on_state_change
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self.state: str = "off"
+        self._monitor_stop = threading.Event()
+        self._monitor_thread: Optional[threading.Thread] = None
+
+    def _set_state(self, new_state: str) -> None:
+        self.state = new_state
+        if self.on_state_change:
+            self.on_state_change(new_state)
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def start(self) -> str:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self.state
+            binary = self.vendor_dir / "o5-harness-rs"
+            if not binary.is_file():
+                self._set_state("error")
+                return "error"
+            if self.log_path.exists():
+                try:
+                    self.log_path.unlink()
+                except OSError:
+                    pass
+            env = os.environ.copy()
+            env["O5_HARNESS_CONFIG"] = str(self.config_path)
+            self._proc = subprocess.Popen(
+                [
+                    str(binary),
+                    "--config",
+                    str(self.config_path),
+                    "--mode",
+                    "audio",
+                    "--headless",
+                    "--log-file",
+                    str(self.log_path),
+                ],
+                cwd=str(self.vendor_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._set_state("starting")
+            self._monitor_stop.clear()
+            self._monitor_thread = threading.Thread(
+                target=self._watch_proc, args=(self._proc,), name="pineakeeper-o5-watch", daemon=True
+            )
+            self._monitor_thread.start()
+            return "starting"
+
+    def _watch_proc(self, proc: subprocess.Popen) -> None:
+        connected = False
+        while not self._monitor_stop.is_set():
+            if proc.poll() is not None:
+                if self.state not in ("paused", "off"):
+                    self._set_state("error")
+                return
+            if not connected and self.log_path.is_file():
+                try:
+                    txt = self.log_path.read_text(encoding="utf-8", errors="ignore")
+                    if "session.created" in txt:
+                        connected = True
+                        self._set_state("online")
+                except OSError:
+                    pass
+            time.sleep(0.2)
+
+    def stop(self) -> str:
+        with self._lock:
+            self._monitor_stop.set()
+            proc = self._proc
+            self._proc = None
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.send_signal(signal.SIGTERM)
+                    proc.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except OSError:
+                    pass
+            # 兜底确保无孤儿音频助手进程残留
+            self._set_state("paused")
+            return "paused"
+
+    def toggle(self) -> str:
+        if self.is_active():
+            return self.stop()
+        return self.start()
+
+
+CHESTNUT_ROUTES = {
+    "/tools/draft_sale_order",
+    "/tools/draft_warehouse_pickup",
+    "/tools/confirm_draft",
+    "/tools/cancel_draft",
+    "/tools/query_store_stock",
+    "/tools/send_feishu_report",
+}
+
+
+def make_observable_lab_server(
+    db_path: Path,
+    *,
+    port: int = 8001,
+    on_tool_call=None,
+):
+    """在 lab_tools 本地回环服务基础上增加板栗两阶段进销存工具与实时 UI 回调。"""
+    server = lab_tools.make_lab_server(db_path, db_path, port=port)
+
+    class ObservableLabHandler(lab_tools.LabHandler):
+        def _reply(self, status, data):
+            if status == 200 and isinstance(data, dict) and on_tool_call is not None:
+                try:
+                    on_tool_call(self.path, data)
+                except Exception:
+                    pass
+            super()._reply(status, data)
+
+        def do_POST(self):
+            if self.path not in CHESTNUT_ROUTES:
+                return super().do_POST()
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if (
+                    not 0 < size <= 4096
+                    or self.headers.get("Transfer-Encoding")
+                    or self.headers.get_content_type() != "application/json"
+                ):
+                    raise ValueError("invalid request")
+                args = json.loads(self.rfile.read(size).decode("utf-8"))
+                if not isinstance(args, dict):
+                    raise ValueError("参数须为 JSON 对象")
+                result = self._handle_chestnut(self.path, args)
+            except chestnut_ops.ClarificationNeeded as exc:
+                return self._reply(200, {"ok": False, "needs_clarification": True, "answer": str(exc)})
+            except (chestnut_ops.StallOpError, ValueError) as exc:
+                return self._reply(400, {"ok": False, "error": str(exc), "answer": str(exc)})
+            except Exception:
+                return self._reply(503, {"ok": False, "error": "本地台账暂不可用"})
+            self._reply(200, result)
+
+        def _extract_lines(self, args: dict) -> list[dict]:
+            if isinstance(args.get("lines"), list) and args["lines"]:
+                return list(args["lines"])
+            return [{
+                "variety": args.get("variety") or args.get("item"),
+                "grade": args.get("grade"),
+                "bag_color": args.get("bag_color"),
+                "qty": args.get("qty"),
+                "unit": args.get("unit"),
+                "bag_weight_jin": args.get("bag_weight_jin"),
+                "unit_price": args.get("unit_price"),
+                "amount": args.get("amount"),
+            }]
+
+        def _resolve_draft_id(self, args: dict) -> int:
+            if args.get("draft_id") is not None:
+                did = args["draft_id"]
+                if isinstance(did, bool) or not isinstance(did, int) or did < 1:
+                    raise ValueError("draft_id 须为正整数")
+                return did
+            pending = chestnut_ops.list_pending_drafts(self.server.work_path)
+            if len(pending) == 1:
+                return int(pending[0]["draft_id"])
+            if not pending:
+                raise chestnut_ops.StallOpError("当前没有待确认的草稿")
+            ids = "、".join(f"#{d['draft_id']}" for d in pending[:4])
+            raise chestnut_ops.ClarificationNeeded(f"当前有 {len(pending)} 笔待核草稿（{ids}），请说明要操作哪一笔？")
+
+        def _handle_chestnut(self, path: str, args: dict) -> dict:
+            db_target = self.server.work_path
+            if path in ("/tools/draft_sale_order", "/tools/draft_warehouse_pickup"):
+                kind = "sale" if path == "/tools/draft_sale_order" else "pickup"
+                draft = chestnut_ops.create_draft(
+                    db_target,
+                    kind=kind,
+                    lines=self._extract_lines(args),
+                    source="voice",
+                    customer=args.get("customer"),
+                    doc_no=args.get("doc_no"),
+                )
+                warn_part = ("注意：" + "；".join(draft["warnings"]) + "，请核对修改。") if draft["warnings"] else "请说「确认入账」或点屏确认。"
+                return {
+                    "ok": True,
+                    "draft_id": draft["draft_id"],
+                    "version": draft["version"],
+                    "draft": draft,
+                    "answer": f"草稿#{draft['draft_id']}：{draft['summary']}。{warn_part}",
+                }
+            if path == "/tools/confirm_draft":
+                did = self._resolve_draft_id(args)
+                ver = args.get("version")
+                res = chestnut_ops.confirm_draft(db_target, did, version=ver, confirmed_by="voice_2step")
+                d = res["draft"]
+                extra = ""
+                if res.get("shortages"):
+                    if not res.get("idempotent"):
+                        feishu_notify.push_shortage_alert_async(
+                            db_target, res["shortages"], draft_summary=d.get("summary", "")
+                        )
+                    parts = [
+                        f"{s['variety_name']}{('('+s['grade']+')') if s.get('grade') else ''}账面差{s['need_pickup']:g}{s['base_unit']}"
+                        for s in res["shortages"]
+                    ]
+                    extra = "提醒：" + "、".join(parts) + "，请记得补录库房取货。"
+                ans = (
+                    f"草稿#{did}此前已确认过，未重复入账。"
+                    if res.get("idempotent")
+                    else f"已确认入账：{d['summary']}。{extra}"
+                )
+                return {"ok": True, "draft_id": did, "idempotent": res.get("idempotent", False),
+                        "shortages": res.get("shortages", []), "draft": d, "answer": ans}
+            if path == "/tools/cancel_draft":
+                did = self._resolve_draft_id(args)
+                res = chestnut_ops.cancel_draft(db_target, did)
+                return {"ok": True, "draft_id": did, "idempotent": res.get("idempotent", False),
+                        "answer": f"已取消草稿#{did}，未写入正式账本。"}
+            if path == "/tools/send_feishu_report":
+                biz_date = args.get("date")
+                try:
+                    rep = feishu_notify.push_daily_report(db_target, biz_date=biz_date or None)
+                    return {"ok": True, "date": rep["date"], "answer": rep["summary"] + "。"}
+                except RuntimeError as exc:
+                    return {"ok": False, "answer": str(exc)}
+            # /tools/query_store_stock
+            return chestnut_ops.query_stock_summary(db_target, variety_query=args.get("variety"))
+
+    server.RequestHandlerClass = ObservableLabHandler
+    return server
+
+
+DEFAULT_MIRROR_PORT = 8088
+
+_MIRROR_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>松果掌柜（PineaKeeper）· 实时屏幕镜像</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #141210;
+    color: #F5F2EC;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 16px;
+  }
+  body.clean {
+    background: #000;
+    padding: 0;
+    gap: 0;
+  }
+  body.clean .bar { display: none; }
+  body.clean .frame {
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .bar {
+    width: min(640px, 100%);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    color: #C7BEB2;
+  }
+  .bar strong { color: #F5F2EC; font-weight: 600; }
+  .actions { display: flex; gap: 8px; }
+  .btn {
+    background: #2A2520;
+    color: #F5F2EC;
+    border: 1px solid #3D352E;
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 12px;
+    cursor: pointer;
+    text-decoration: none;
+  }
+  .btn:hover { background: #3A322A; }
+  .frame {
+    width: min(640px, 100%);
+    aspect-ratio: 4 / 3;
+    border-radius: 18px;
+    overflow: hidden;
+    border: 1px solid #38312A;
+    box-shadow: 0 16px 48px rgba(0, 0, 0, .55);
+    background: #F5F2EC;
+  }
+  .frame img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <div><strong>松果掌柜（PineaKeeper）</strong> · 只读实时镜像（640×480）</div>
+    <div class="actions">
+      <a class="btn" href="/mirror?clean=1">纯净画中画</a>
+      <a class="btn" href="/mirror/frame.jpg" download="pineakeeper_frame.jpg">保存单帧</a>
+    </div>
+  </div>
+  <div class="frame">
+    <img id="screen" src="/mirror/stream.mjpg" alt="松果掌柜实时画面">
+  </div>
+  <script>
+    if (new URLSearchParams(location.search).get("clean") === "1") {
+      document.body.classList.add("clean");
+    }
+  </script>
+</body>
+</html>
+"""
+
+
+class ScreenMirrorBuffer:
+    """零空闲开销的只读屏幕镜像缓冲：主渲染线程只存引用，仅在客户端拉取时按需编码 JPEG。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._img = None
+        self._seq: int = 0
+        self._jpeg_seq: int = -1
+        self._jpeg_bytes: Optional[bytes] = None
+
+    def update(self, pil_img) -> None:
+        with self._lock:
+            self._img = pil_img
+            self._seq += 1
+
+    def get_jpeg(self, quality: int = 88) -> tuple[int, Optional[bytes]]:
+        with self._lock:
+            if self._img is None:
+                return 0, None
+            if self._jpeg_seq == self._seq and self._jpeg_bytes is not None:
+                return self._seq, self._jpeg_bytes
+            img = self._img
+            seq = self._seq
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
+        data = buf.getvalue()
+        with self._lock:
+            if self._seq == seq:
+                self._jpeg_seq = seq
+                self._jpeg_bytes = data
+        return seq, data
+
+
+def make_mirror_server(
+    mirror_buf: ScreenMirrorBuffer,
+    *,
+    host: str = "0.0.0.0",
+    port: int = DEFAULT_MIRROR_PORT,
+    stop_event: Optional[threading.Event] = None,
+) -> ThreadingHTTPServer:
+    """独立只读屏幕镜像服务（仅 GET，不暴露任何工具或数据库写接口）。"""
+
+    class _MirrorHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    class MirrorHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/mirror"):
+                body = _MIRROR_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/mirror/frame.jpg":
+                _, data = mirror_buf.get_jpeg()
+                if not data:
+                    self.send_error(503, "No frame rendered yet")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            if path == "/mirror/stream.mjpg":
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                last_seq = -1
+                try:
+                    while stop_event is None or not stop_event.is_set():
+                        seq, data = mirror_buf.get_jpeg()
+                        if data and seq != last_seq:
+                            header = (
+                                b"--frame\r\n"
+                                b"Content-Type: image/jpeg\r\n"
+                                + f"Content-Length: {len(data)}\r\n\r\n".encode("ascii")
+                            )
+                            self.wfile.write(header)
+                            self.wfile.write(data)
+                            self.wfile.write(b"\r\n")
+                            self.wfile.flush()
+                            last_seq = seq
+                        time.sleep(0.08)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+
+            self.send_error(404, "Not Found")
+
+        def do_POST(self):
+            self.send_error(405, "Method Not Allowed (Read-Only Mirror)")
+
+    return _MirrorHTTPServer((host, int(port)), MirrorHandler)
+
+
+def _escape_launcher_if_needed() -> bool:
+    """若由 MaixCAM2 桌面 launcher.service 拉起，脱离其 cgroup 防止被连带杀掉，退出时恢复桌面。"""
+    try:
+        cg = Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if "launcher.service" not in cg:
+        return False
+    try:
+        Path("/sys/fs/cgroup/cgroup.procs").write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    subprocess.run(
+        ["pkill", "-9", "-f", "launcher_daemon"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return True
+
+
+def _restore_launcher() -> None:
+    """延后 0.8s 拉起桌面，确保当前 Python 进程完全退出并释放 libmaix VO 显示驱动后再打开 launcher。"""
+    try:
+        subprocess.Popen(
+            ["/bin/sh", "-c", "sleep 0.8; systemctl start launcher.service"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+_RENDERER: Optional[ModernRenderer] = None
+
+
+def render_frame(
+    state: PineaKeeperState,
+    image_mod,
+    *,
+    camera_frame=None,
+    yolo_boxes: Optional[list[tuple[int, int, int, int]]] = None,
+    mirror_buf: Optional[ScreenMirrorBuffer] = None,
+):
+    """通过 ModernRenderer 渲染 640x480 现代温暖极简圆角界面，并转为 MaixPy RGB888 帧。"""
+    global _RENDERER
+    if _RENDERER is None:
+        _RENDERER = ModernRenderer(FONT_PATH)
+    cam_rgb = None
+    cam_size = None
+    if camera_frame is not None:
+        try:
+            cam_rgb = camera_frame.to_bytes()
+            cam_size = (int(camera_frame.width()), int(camera_frame.height()))
+        except Exception:
+            cam_rgb, cam_size = None, None
+    pil_im = _RENDERER.render(state, camera_rgb=cam_rgb, camera_size=cam_size, yolo_boxes=yolo_boxes)
+    if mirror_buf is not None:
+        mirror_buf.update(pil_im)
+    return image_mod.from_bytes(SCREEN_W, SCREEN_H, image_mod.Format.FMT_RGB888, pil_im.tobytes())
+
+
+def run_app(
+    *,
+    db_path: Path = DEFAULT_DB,
+    port: int = 8001,
+    mirror_port: int = DEFAULT_WEB_PORT,
+    web_on: bool = False,
+    enable_stock: bool = False,
+    start_voice: bool = True,
+    grant_seconds: int = 3600,
+    busy_path: Path = BUSY_FILE,
+) -> int:
+    os.umask(0o077)
+    escaped_launcher = _escape_launcher_if_needed()
+    try:
+        acquire_app_busy(busy_path)
+    except BaseException:
+        if escaped_launcher:
+            _restore_launcher()
+        raise
+
+    disp = None
+    cam = None
+    cam_dims: Optional[tuple[int, int]] = None
+    yolo = None
+    audio = None
+    voice = None
+    server = None
+    server_thread = None
+    mirror_buf = ScreenMirrorBuffer()
+    web_ctrl = None
+    fill_light = None
+    key_watcher = None
+    battery_mon = None
+    stop_event = threading.Event()
+    cam_lock = threading.Lock()
+    tmp_dir = Path(tempfile.mkdtemp(prefix="pineakeeper-run-"))
+
+    def _sig_handler(signum, _frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _sig_handler)
+    signal.signal(signal.SIGINT, _sig_handler)
+
+    try:
+        target_db = ensure_persistent_db(db_path)
+        feishu_notify.sync_env_from_db(target_db)
+        o5_cfg = build_headless_o5_config(port=port, enable_stock=enable_stock)
+        o5_cfg_path = tmp_dir / "o5_pineakeeper.json"
+        o5_cfg_path.write_text(json.dumps(o5_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(o5_cfg_path, 0o600)
+        o5_log_path = tmp_dir / "o5_pineakeeper.log"
+
+        # 先初始化状态机、音频触控反馈和 O5 无头语音控制器
+        voice_holder: dict[str, Optional[HeadlessVoiceController]] = {"ctrl": None}
+        audio = TactileAudio(
+            tmp_dir / "tones",
+            is_voice_active=lambda: bool(voice_holder["ctrl"] and voice_holder["ctrl"].is_active()),
+        )
+        state = PineaKeeperState(target_db, enable_stock=enable_stock, audio=audio)
+
+        voice = HeadlessVoiceController(
+            o5_cfg_path,
+            o5_log_path,
+            on_state_change=lambda st: setattr(state, "voice_state", st),
+        )
+        voice_holder["ctrl"] = voice
+
+        # 挂载本地 HTTP 工具服务（实时推送 O5 工具结果到屏幕看板与核对卡）
+        def _on_tool_call(route: str, payload: dict) -> None:
+            ans = str(payload.get("answer") or "")
+            if route in ("/tools/draft_sale_order", "/tools/draft_warehouse_pickup"):
+                if payload.get("ok"):
+                    state.receipt_preview_mode = False
+                    state.on_voice_event(route, ans, auto_page="receipt")
+                else:
+                    state.on_voice_event(route, ans or "请补充每袋斤数或金额")
+            elif route in ("/tools/confirm_draft", "/tools/cancel_draft"):
+                state.on_voice_event(route, ans)
+                if payload.get("shortages"):
+                    state.set_toast(ans[:34], C_AMBER, duration=4.2)
+            elif route == "/tools/query_store_stock":
+                state.on_voice_event(route, ans or "已查询门店板栗库存")
+            elif route == "/tools/send_feishu_report":
+                state.on_voice_event(route, ans or "已推送经营日报到飞书群")
+            elif route == "/tools/pending":
+                state.on_voice_event(route, ans or f"待核 {payload.get('pending_count')} 笔")
+            elif route == "/tools/ledger":
+                state.on_voice_event(route, ans or "已查询今日销售")
+            elif route == "/tools/request_capture":
+                state.receipt_preview_mode = True
+                state.on_voice_event(route, ans or "已登记拍单，请对准绿框拍照", auto_page="receipt")
+            elif route == "/tools/stock_status":
+                state.on_voice_event(route, ans or "已查询货位可售状态")
+            elif route == "/tools/draft_reservation":
+                state.on_voice_event(route, ans or "已生成留货草稿，请在屏上确认")
+
+        server = make_observable_lab_server(target_db, port=port, on_tool_call=_on_tool_call)
+        server.auth.grant(grant_seconds)
+        server_thread = threading.Thread(target=server.serve_forever, name="pineakeeper-http", daemon=True)
+        server_thread.start()
+
+        # 设备受控局域网网页工作台（默认关闭，设备触屏一键启停，或 CLI --web-on 默认开启）
+        def _on_web_data_change(reason: str) -> None:
+            if reason == "catalog_updated" and _RENDERER is not None:
+                _RENDERER.invalidate_catalog()
+            state._reload_pending_receipts()
+            state.refresh_metrics()
+            tip_map = {
+                "web_confirm": "网页端已确认入账，数据已同步",
+                "web_draft": "网页端新建了一笔待核草稿",
+                "web_update": "网页端已更新待核草稿",
+                "web_cancel": "网页端已取消待核草稿",
+                "catalog_updated": "网页端已更新板栗品种词典",
+                "demo_reset": "网页端已清空演示数据",
+            }
+            state.set_toast(tip_map.get(reason, "网页端数据已同步"), C_BLUE, duration=2.6)
+
+        # 初始化板载外设：前置补光灯（B25/PWM6）、CW2015 电量计、侧边物理快门键（gpio_keys）
+        fill_light = board_hw.FillLightController()
+        battery_mon = board_hw.BatteryMonitor()
+        key_watcher = board_hw.PhysicalKeyWatcher()
+        state.fill_light_available = fill_light.available
+        state.fill_light_mode = fill_light.mode
+        state.key_available = key_watcher.available
+        state.battery = battery_mon.read(force=True)
+        state.callbacks["cycle_fill_light"] = fill_light.cycle_mode
+        state.callbacks["on_sale_shortages"] = lambda sh, summary: feishu_notify.push_shortage_alert_async(
+            target_db, sh, draft_summary=summary
+        )
+
+        web_ctrl = WebConsoleController(
+            target_db,
+            port=(int(mirror_port) if int(mirror_port) > 0 else -1),
+            mirror_buf=mirror_buf,
+            get_voice_state=lambda: state.voice_state,
+            get_device_status=lambda: {
+                "battery": dict(state.battery),
+                "fill_light": fill_light.status() if fill_light is not None else {"available": False, "mode": "off"},
+            },
+            on_data_change=_on_web_data_change,
+        )
+        state.callbacks["web_toggle"] = web_ctrl.toggle
+        state.callbacks["web_rotate"] = web_ctrl.rotate_credentials
+        state.callbacks["web_status"] = web_ctrl.status
+        if web_on and int(mirror_port) > 0:
+            try:
+                state.web_status = web_ctrl.start()
+            except OSError:
+                state.web_status = web_ctrl.status()
+        else:
+            state.web_status = web_ctrl.status()
+
+        from maix import camera, display, image, nn, touchscreen
+
+        disp = display.Display(SCREEN_W, SCREEN_H)
+        ts = touchscreen.TouchScreen()
+        if Path(FONT_PATH).is_file():
+            image.load_font("pinea_zh", FONT_PATH, size=24)
+            image.set_default_font("pinea_zh")
+
+        def _close_preview_cam():
+            nonlocal cam, cam_dims
+            if cam is not None:
+                try:
+                    cam.close()
+                except Exception:
+                    pass
+                cam = None
+                cam_dims = None
+
+        def _ensure_preview_cam(w: int = SCREEN_W, h: int = SCREEN_H):
+            nonlocal cam, cam_dims
+            if cam is not None and cam_dims == (w, h):
+                return cam
+            _close_preview_cam()
+            try:
+                cam = camera.Camera(w, h, image.Format.FMT_RGB888)
+                cam_dims = (w, h)
+            except Exception:
+                # 若高分辨率暂不可用，优雅回退至 720p 保证不崩溃
+                if (w, h) != (1280, 720):
+                    cam = camera.Camera(1280, 720, image.Format.FMT_RGB888)
+                    cam_dims = (1280, 720)
+                else:
+                    raise
+            return cam
+
+        def _ensure_yolo():
+            nonlocal yolo
+            if yolo is None and Path(YOLO_MODEL).is_file():
+                yolo = nn.YOLO11(model=YOLO_MODEL)
+            return yolo
+
+        receipt_capture_req = threading.Event()
+        # MaixPy v4.12.6 固件硬限 RGB888 分辨率不得达 1920x1080；实测 1600x900 为最高稳定 16:9 高清档（像素为 720p 的 1.56 倍）
+        RECEIPT_SIZE = (1600, 900)
+
+        def _scan_receipt_jpeg_async(jpeg: bytes, shot_size: tuple[int, int]):
+            """在后台线程执行 1600x900 高清单据识别，实时更新定格图上的分步进度提示。"""
+            def _on_stage(msg: str) -> None:
+                state.receipt_stage_text = msg
+                state.receipt_last_msg = msg
+
+            def _job():
+                try:
+                    shot = tmp_dir / f"receipt_{int(time.time()*1000)}.jpg"
+                    shot.write_bytes(jpeg)
+                    _on_stage(f"① 已拍下 {shot_size[0]}×{shot_size[1]} 原图（可移开纸单）")
+                    state.set_toast("已锁存高清原图，可移开单据，识别中...", C_BLUE, duration=2.4)
+                    draft = chestnut_ops.scan_document_to_draft(
+                        str(shot), db_path=target_db, kind="sale", on_stage=_on_stage
+                    )
+                    state.receipt_preview_mode = False
+                    state._reload_pending_receipts()
+                    state.refresh_metrics()
+                    src_tag = "打印单" if draft.get("source") == "camera_printed" else "手写单"
+                    jev_part = f"·Jev {draft['ocr_score']:.2f}" if draft.get("ocr_score") is not None else ""
+                    state.receipt_last_msg = f"{src_tag}#{draft['draft_id']}{jev_part}已生成，可语音或点屏整单确认"
+                    state.set_toast(state.receipt_last_msg, C_GREEN, duration=3.8)
+                    audio.play("confirm")
+                except Exception as exc:
+                    try:
+                        import traceback
+                        (tmp_dir / "receipt_scan_err.log").write_text(traceback.format_exc(), encoding="utf-8")
+                    except OSError:
+                        pass
+                    raw_msg = str(exc)
+                    if "未能从单据中提取到有效商品明细" in raw_msg:
+                        friendly = "未拍全单据文字，请离远20cm对准整张单重拍"
+                    else:
+                        friendly = f"识别未建草稿：{raw_msg[:22]}"
+                    state.receipt_last_msg = friendly
+                    state.set_toast(friendly, C_RED, duration=4.0)
+                    audio.play("error")
+                finally:
+                    state.receipt_busy = False
+                    state.receipt_frozen_rgb = None
+                    state.receipt_frozen_size = None
+                    state.receipt_stage_text = ""
+
+            threading.Thread(target=_job, name="pineakeeper-scan", daemon=True).start()
+
+        # 0 延迟所见即所得 1600x900 高清拍单（预览即 1600x900，点按瞬间直接锁存当前帧，无需重启相机）
+        def _capture_receipt_async():
+            if state.receipt_busy:
+                return
+            state.receipt_busy = True
+            state.receipt_last_msg = "正在锁存 1600×900 高清画面..."
+            state.set_toast("已触发 1600×900 零延迟抓拍...", C_BLUE, duration=1.8)
+            if cam is not None and cam_dims in (RECEIPT_SIZE, (1280, 720)):
+                receipt_capture_req.set()
+                return
+
+            # 兜底：相机尚未开启预览时独立开 1600x900 抓拍
+            def _fallback_cap():
+                try:
+                    with cam_lock:
+                        _close_preview_cam()
+                        hi_cam = camera.Camera(RECEIPT_SIZE[0], RECEIPT_SIZE[1], image.Format.FMT_RGB888)
+                        try:
+                            hi_cam.skip_frames(10)
+                            frame = hi_cam.read()
+                            if frame is None:
+                                raise ValueError("相机未返回图像")
+                            jpeg = frame.to_jpeg(92).to_bytes()
+                            sz = (int(frame.width()), int(frame.height()))
+                        finally:
+                            hi_cam.close()
+                    _scan_receipt_jpeg_async(jpeg, sz)
+                except Exception as exc:
+                    state.receipt_last_msg = f"抓拍失败：{str(exc)[:22]}"
+                    state.set_toast(state.receipt_last_msg, C_RED, duration=3.5)
+                    audio.play("error")
+                    state.receipt_busy = False
+
+            threading.Thread(target=_fallback_cap, name="pineakeeper-cap", daemon=True).start()
+
+        # 单次真实闭店巡检（双帧复核）
+        def _run_patrol_once(*, sim_night: bool = False):
+            from src.modules import patrol
+
+            def _cap_frame() -> str:
+                with cam_lock:
+                    _close_preview_cam()
+                    p_cam = camera.Camera(1280, 720, image.Format.FMT_RGB888)
+                    try:
+                        p_cam.skip_frames(10)
+                        fr = p_cam.read()
+                        if fr is None:
+                            raise ValueError("巡检取帧为空")
+                        p_path = tmp_dir / f"patrol_{int(time.time()*1000)}.jpg"
+                        p_path.write_bytes(fr.to_jpeg(85).to_bytes())
+                        return str(p_path)
+                    finally:
+                        p_cam.close()
+
+            moment = state.now_dt()
+            if sim_night:
+                moment = moment.replace(hour=23, minute=0, second=0, microsecond=0)
+            try:
+                send_feishu = feishu_notify.is_enabled(target_db, "notify_alert")
+                with receipt_flow.use_db(target_db):
+                    res = patrol.check_once(_cap_frame, now=moment, send=send_feishu, speak=False)
+                st = res.get("status", "unknown")
+                detail = res.get("detail", "")
+                fs_tag = " · 已推飞书" if res.get("feishu") == "sent" else (" · 飞书失败待补发" if res.get("feishu") == "failed" else "")
+                state.patrol_last_msg = f"巡检结果：{st} · {detail}{fs_tag}"
+                state.set_toast(state.patrol_last_msg, C_RED if st == "alert" else C_GREEN, duration=3.5)
+                audio.play("error" if st == "alert" else "confirm")
+                if st == "alert" and fill_light is not None:
+                    fill_light.trigger_alert_strobe()
+                return res
+            except Exception as exc:
+                state.patrol_last_msg = f"巡检异常：{str(exc)[:22]}"
+                state.set_toast(state.patrol_last_msg, C_RED, duration=3.2)
+                audio.play("error")
+                return {"status": "error", "detail": str(exc)}
+
+        patrol_stop = threading.Event()
+        patrol_thread_holder: dict[str, Optional[threading.Thread]] = {"t": None}
+
+        def _toggle_patrol_auto(running: bool, *, sim_night: bool = False):
+            if not running:
+                patrol_stop.set()
+                return
+            patrol_stop.clear()
+
+            def _loop():
+                while not patrol_stop.is_set() and not stop_event.is_set() and state.page == "patrol":
+                    _run_patrol_once(sim_night=state.patrol_sim_night)
+                    state.refresh_metrics()
+                    for _ in range(60):
+                        if patrol_stop.is_set() or stop_event.is_set() or state.page != "patrol":
+                            return
+                        time.sleep(1.0)
+
+            t = threading.Thread(target=_loop, name="pineakeeper-patrol", daemon=True)
+            patrol_thread_holder["t"] = t
+            t.start()
+
+        state.callbacks["toggle_voice"] = voice.toggle
+        state.callbacks["capture_receipt"] = _capture_receipt_async
+        state.callbacks["patrol_once"] = _run_patrol_once
+        state.callbacks["patrol_toggle_auto"] = _toggle_patrol_auto
+
+        # 初始化板载六轴 IMU（ST LSM6DSOW）：营业俯拍切拍单＋稳拍提示，闭店物理防搬动＋VLM 视觉复核
+        imu_reader = imu_guard.BoardImuReader()
+        tamper_guard = imu_guard.PatrolTamperGuard()
+        gesture_guard = imu_guard.CaptureGestureGuard()
+        imu_vlm_lock = threading.Lock()
+        state.imu_available = imu_reader.available
+        if imu_reader.available:
+            state.imu_patrol_status = f"{imu_reader.chip_name} 物理防搬动就绪"
+
+        def _on_enter_patrol():
+            voice.stop()
+            if imu_reader.available:
+                tamper_guard.arm(imu_reader.read())
+                state.imu_patrol_status = f"{imu_reader.chip_name} 静置守护中 · 偏移 0.0°"
+
+        def _on_leave_patrol():
+            patrol_stop.set()
+            tamper_guard.disarm()
+            if fill_light is not None:
+                fill_light.stop_strobe()
+            if imu_reader.available:
+                state.imu_patrol_status = f"{imu_reader.chip_name} 物理防搬动待命"
+            if start_voice:
+                voice.start()
+
+        def _on_leave_receipt():
+            if fill_light is not None:
+                fill_light.set_active(False)
+            gesture_guard.reset_cooldown(time.monotonic())
+
+        def _trigger_tamper_vlm(detail: str):
+            def _job():
+                if not imu_vlm_lock.acquire(blocking=False):
+                    return
+                try:
+                    res = _run_patrol_once(sim_night=True)
+                    st = res.get("status", "unknown")
+                    state.patrol_last_msg = f"防搬动视觉复核：{st} · {res.get('detail', '')}"
+                    state.refresh_metrics()
+                finally:
+                    imu_vlm_lock.release()
+            threading.Thread(target=_job, name="pineakeeper-imu-vlm", daemon=True).start()
+
+        state.callbacks["on_enter_patrol"] = _on_enter_patrol
+        state.callbacks["on_leave_patrol"] = _on_leave_patrol
+        state.callbacks["on_leave_receipt"] = _on_leave_receipt
+
+        # 先画第一帧让用户瞬间看到「松果掌柜」，再异步拉起 O5 纯语音
+        disp.show(render_frame(state, image, mirror_buf=mirror_buf))
+        if start_voice:
+            voice.start()
+        else:
+            state.voice_state = "off"
+
+        last_metrics_at = time.monotonic()
+        last_imu_at = 0.0
+        low_bat_warned = False
+        while state.running and not stop_event.is_set():
+            # 1. 读取触屏与机身实体按键，即时处理声光反馈
+            tx, ty, pressed = ts.read()
+            state.handle_touch_event(int(tx), int(ty), bool(pressed))
+            if key_watcher is not None and key_watcher.available:
+                kev = key_watcher.poll()
+                if kev is not None:
+                    state.handle_physical_key(kev)
+
+            # 2. 按需刷新数据库指标、网页连接状态与板载电量（每秒一次，电量内部 10s 缓存）
+            now = time.monotonic()
+            if now - last_metrics_at >= 1.0:
+                state.refresh_metrics()
+                if web_ctrl is not None:
+                    state.web_status = web_ctrl.status()
+                if battery_mon is not None:
+                    bat = battery_mon.read()
+                    state.battery = bat
+                    if bat.get("low") and not low_bat_warned:
+                        low_bat_warned = True
+                        state.set_toast(f"设备电量偏低（{bat.get('percent')}%），请及时充电", C_RED, duration=4.5)
+                        audio.play("error")
+                    elif not bat.get("low"):
+                        low_bat_warned = False
+                last_metrics_at = now
+
+            # 2.5 六轴 IMU 轮询（~10Hz）：俯拍切拍单 / 稳拍提示 / 闭店防搬动触发 MiniCPM-V
+            if imu_reader.available and (now - last_imu_at) >= 0.10:
+                last_imu_at = now
+                sample = imu_reader.read(ts=now)
+                if sample is not None:
+                    g = gesture_guard.update(sample, page=state.page)
+                    state.imu_steady = g["steady"]
+                    state.imu_gyro_dps = g["gyro_dps"]
+                    state.imu_tilt_deg = g["tilt_deg"]
+                    if g["auto_open_receipt"] and state.page == "home":
+                        state.page = "receipt"
+                        state.receipt_preview_mode = True
+                        state._reload_pending_receipts()
+                        state.set_toast("检测到俯拍手势 · 已自动进入拍单取景", C_BLUE, duration=2.4)
+                        audio.play("tap")
+                    if state.page == "patrol" and tamper_guard.armed:
+                        evt = tamper_guard.update(sample)
+                        if evt is not None:
+                            rec = imu_guard.record_tamper_event(target_db, evt["detail"])
+                            state.imu_patrol_status = f"物理防搬动告警 · {evt['detail']}"
+                            state.patrol_last_msg = f"[六轴告警] {evt['detail']}，正在调用 MiniCPM-V 复核..."
+                            state.set_toast(f"防搬动告警：{evt['detail']}", C_RED, duration=4.0)
+                            audio.play("error")
+                            if fill_light is not None:
+                                fill_light.trigger_alert_strobe()
+                            if feishu_notify.is_enabled(target_db, "notify_alert"):
+                                threading.Thread(
+                                    target=feishu_notify.push_tamper_alert,
+                                    args=(target_db, rec["alert_id"], evt["detail"]),
+                                    name="pineakeeper-feishu-tamper",
+                                    daemon=True,
+                                ).start()
+                            state.refresh_metrics()
+                            _trigger_tamper_vlm(evt["detail"])
+                        else:
+                            state.imu_patrol_status = f"{imu_reader.chip_name} 静置守护中 · 偏移 {tamper_guard.last_tilt_deg:.1f}°"
+
+            # 3. 实时取景（打卡页 640x480 26.8FPS；拍单页 1920x1080 所见即所得，点按瞬间零延迟锁存当前高清帧）
+            cam_frame = None
+            yolo_boxes = []
+            need_preview = (
+                state.page == "attendance"
+                or (
+                    state.page == "receipt"
+                    and (
+                        state.receipt_preview_mode
+                        or (state.current_stall_draft() is None and state.current_pending_receipt() is None)
+                    )
+                    and (not state.receipt_busy or receipt_capture_req.is_set())
+                )
+            )
+            with cam_lock:
+                if fill_light is not None:
+                    fill_light.set_active(bool(need_preview and state.page == "receipt" and not state.receipt_busy))
+                if need_preview:
+                    try:
+                        want_w, want_h = RECEIPT_SIZE if state.page == "receipt" else (SCREEN_W, SCREEN_H)
+                        c = _ensure_preview_cam(want_w, want_h)
+                        raw_frame = c.read()
+                        if raw_frame is not None:
+                            if state.page == "receipt":
+                                # C++ 硬件缩放到 400x225（保持 16:9 原画幅零裁切）供屏幕流畅预览与定格显示
+                                cam_frame = raw_frame.resize(400, 225)
+                                if receipt_capture_req.is_set():
+                                    receipt_capture_req.clear()
+                                    if fill_light is not None:
+                                        fill_light.set_active(False)
+                                    state.receipt_frozen_rgb = cam_frame.to_bytes()
+                                    state.receipt_frozen_size = (400, 225)
+                                    state.receipt_stage_text = "① 已拍下 1600×900 原图（可移开纸单）"
+                                    jpeg = raw_frame.to_jpeg(85).to_bytes()
+                                    sz = (int(raw_frame.width()), int(raw_frame.height()))
+                                    _scan_receipt_jpeg_async(jpeg, sz)
+                            else:
+                                cam_frame = raw_frame
+                                det = _ensure_yolo()
+                                if det is not None:
+                                    det_in = (
+                                        cam_frame
+                                        if (cam_frame.width() == det.input_width() and cam_frame.height() == det.input_height())
+                                        else cam_frame.resize(det.input_width(), det.input_height())
+                                    )
+                                    sx = cam_frame.width() / float(det_in.width())
+                                    sy = cam_frame.height() / float(det_in.height())
+                                    objs = det.detect(det_in, conf_th=0.45, iou_th=0.45)
+                                    for o in objs:
+                                        if o.class_id == 0:
+                                            yolo_boxes.append((int(o.x * sx), int(o.y * sy), int(o.w * sx), int(o.h * sy)))
+                                    state.attendance_person_count = len(yolo_boxes)
+                    except Exception:
+                        if receipt_capture_req.is_set():
+                            receipt_capture_req.clear()
+                            state.receipt_busy = False
+                        _close_preview_cam()
+                else:
+                    _close_preview_cam()
+
+            # 4. 渲染并推屏（同时更新零开销只读镜像缓冲）
+            frame_img = render_frame(
+                state, image, camera_frame=cam_frame, yolo_boxes=yolo_boxes, mirror_buf=mirror_buf
+            )
+            disp.show(frame_img)
+            time.sleep(0.025 if need_preview else 0.04)
+
+        return 0
+    finally:
+        stop_event.set()
+        if voice is not None:
+            voice.stop()
+        if web_ctrl is not None:
+            try:
+                web_ctrl.stop()
+            except Exception:
+                pass
+        if server is not None:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
+        if server_thread is not None:
+            server_thread.join(timeout=2.0)
+        if cam is not None:
+            try:
+                cam.close()
+            except Exception:
+                pass
+        if audio is not None:
+            audio.close()
+        if fill_light is not None:
+            try:
+                fill_light.close()
+            except Exception:
+                pass
+        if key_watcher is not None:
+            try:
+                key_watcher.close()
+            except Exception:
+                pass
+        if disp is not None:
+            try:
+                disp.close()
+            except Exception:
+                pass
+            disp = None
+        import gc
+        gc.collect()
+        release_app_busy(busy_path)
+        try:
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
+        if escaped_launcher:
+            _restore_launcher()
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description="松果掌柜（PineaKeeper）统一板端触屏＋实时语音应用")
+    ap.add_argument("--db", type=Path, default=DEFAULT_DB, help="持久化 SQLite 业务库路径")
+    ap.add_argument("--port", type=int, default=8001, help="本地回环工具服务端口（默认 8001）")
+    ap.add_argument("--web-port", "--mirror-port", dest="mirror_port", type=int, default=DEFAULT_WEB_PORT, help="局域网网页工作台与投屏端口（默认 8088，0 为禁用）")
+    ap.add_argument("--web-on", action="store_true", help="启动时默认开启局域网网页工作台（默认关闭，需在设备屏幕点开）")
+    ap.add_argument("--enable-stock", action="store_true", help="开启货位盘点与留货扩展模块（备齐箱子/袋装后启用）")
+    ap.add_argument("--no-voice", action="store_true", help="启动时不自动拉起 O5 语音（可在顶栏随时点开）")
+    ap.add_argument("--grant-seconds", type=int, default=3600, help="本地拍摄与草稿在场授权窗口秒数")
+    raw = sys.argv[1:] if argv is None else list(argv)
+    # MaixCAM2 桌面 launcher 拉起 Python 应用时会传入空字符串参数 ""，予以过滤
+    cleaned = [a for a in raw if isinstance(a, str) and a.strip() != ""]
+    return ap.parse_args(cleaned)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    return run_app(
+        db_path=args.db,
+        port=args.port,
+        mirror_port=args.mirror_port,
+        web_on=args.web_on,
+        enable_stock=args.enable_stock,
+        start_voice=not args.no_voice,
+        grant_seconds=args.grant_seconds,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
