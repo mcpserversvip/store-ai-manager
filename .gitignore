@@ -4,6 +4,8 @@
 *.pem
 feishu.json
 faces.bin
+boss_voice_ref.wav
+tts_cache/
 
 # Python
 __pycache__/

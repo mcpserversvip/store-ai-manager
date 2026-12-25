@@ -177,19 +177,40 @@ def _finish_wav(path):
     return str(path)
 
 
-def tts(text: str, out_path: str = "/tmp/tts_out.wav", timeout: int = 60) -> str:
-    """VoxCPM2 语音生成（官方 endpoint 2026-12-17 实证：POST /v1/audio/speech，0.6s 出 48kHz wav）。
+def tts(
+    text: str,
+    out_path: str = "/tmp/tts_out.wav",
+    timeout: int = 60,
+    *,
+    reference_wav: bytes | str | Path | None = None,
+) -> str:
+    """VoxCPM2 语音生成与音色克隆（POST /v1/audio/speech，实测 1.07s~1.25s 出 48kHz wav）。
 
-    - 声音描述写文本前括号：如 "(温柔)你好，考勤正常"
+    - 声音描述写文本前括号：如 "(严肃威严男声)警告！"
+    - 音色克隆：传入 reference_wav（WAV 字节流或本地 .wav 路径，<=5 MiB），自动编码为 ref_audio data URL
     - SSE 分片：speech.audio.delta 携带 base64 音频，至 speech.audio.done/[DONE]
-    - 克隆：payload 加 ref_audio/ref_text（见社区文档 02-模型API）
     返回输出文件路径；未收集到音频显式抛错，不静默返回空文件。
     """
+    ref_bytes: bytes | None = None
+    if reference_wav is not None:
+        ref_bytes = Path(reference_wav).read_bytes() if isinstance(reference_wav, (str, Path)) else bytes(reference_wav)
+        if not (12 <= len(ref_bytes) <= 5 * 1024 * 1024 and ref_bytes[:4] == b"RIFF" and ref_bytes[8:12] == b"WAVE"):
+            raise ValueError("reference_wav 须为有效 WAV 数据（<=5 MiB）")
+
     device = _device_client()
     if device:
-        device.speech.synthesize_wav(device.auth.api_key, text, out_path, signer=device.auth.signer)
+        if ref_bytes is not None:
+            device.speech.synthesize_wav(
+                device.auth.api_key, text, out_path, reference_wav=ref_bytes, signer=device.auth.signer
+            )
+        else:
+            device.speech.synthesize_wav(device.auth.api_key, text, out_path, signer=device.auth.signer)
         return _finish_wav(out_path)
+
     payload = {"model": MODELS.get("tts", "VoxCPM2"), "input": text, "stream": True}
+    if ref_bytes is not None:
+        payload["response_format"] = "wav"
+        payload["ref_audio"] = "data:audio/wav;base64," + base64.b64encode(ref_bytes).decode("ascii")
     req = urllib.request.Request(
         f"{BASE_URL}/audio/speech",
         data=json.dumps(payload).encode("utf-8"),

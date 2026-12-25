@@ -446,6 +446,9 @@ class PineaKeeperState:
         self.patrol_auto_running: bool = False
         self.patrol_sim_night: bool = False
         self.offline_tts_ready: bool = False
+        self.boss_voice_cloned: bool = False
+        self.boss_voice_busy: bool = False
+        self.alarm_voice_label: str = "告警语音未就绪"
         self.patrol_last_msg: str = "闭店值守待命（进入后已释放语音）"
 
         self.stock_page_offset: int = 0
@@ -615,6 +618,18 @@ class PineaKeeperState:
                        enabled=not self.receipt_busy, tone="tap"),
             ])
         elif self.page == "patrol":
+            clone_lbl = "克隆中..." if self.boss_voice_busy else ("已录店长声" if self.boss_voice_cloned else "录店长声")
+            btns.append(
+                Button(
+                    "pat_clone_voice",
+                    clone_lbl,
+                    Rect(268, 8, 98, 42),
+                    C_GREEN if self.boss_voice_cloned else C_BLUE,
+                    C_GREEN_HI if self.boss_voice_cloned else C_BLUE_HI,
+                    enabled=not self.boss_voice_busy,
+                    tone="tap",
+                )
+            )
             sim_lbl = "模拟闭店:开" if self.patrol_sim_night else "真实时段"
             auto_lbl = "停止定时值守" if self.patrol_auto_running else "开启定时值守"
             btns.extend([
@@ -1026,6 +1041,16 @@ class PineaKeeperState:
             return {"event": "receipt_next", "count": len(self.stall_drafts_list) + len(self.receipt_pending_list)}
 
         # 4. 闭店值守动作
+        if bid == "pat_clone_voice":
+            cb = self.callbacks.get("pat_clone_voice")
+            if cb:
+                self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+                cb()
+                return {"event": "pat_clone_voice_started"}
+            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+            self.set_toast("当前环境未挂载声纹克隆服务", C_AMBER, duration=2.2)
+            return {"event": "pat_clone_voice_noop"}
+
         if bid == "pat_toggle_sim":
             self.patrol_sim_night = not self.patrol_sim_night
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")

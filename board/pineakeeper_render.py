@@ -275,6 +275,12 @@ def _draw_icon(draw: ImageDraw.ImageDraw, kind: str, cx: int, cy: int, color, si
         draw.ellipse((cx - 4, cy - 4, cx - 2, cy - 2), fill=color)
         draw.ellipse((cx + 2, cy - 4, cx + 4, cy - 2), fill=color)
         draw.arc((cx - 4, cy - 1, cx + 4, cy + 5), start=20, end=160, fill=color, width=2)
+    elif kind == "mic":
+        # 现代极简麦克风矢量图标（用于 VoxCPM2 店长声纹克隆）
+        draw.rounded_rectangle((cx - 4, cy - 9, cx + 4, cy + 1), radius=4, outline=color, width=2)
+        draw.arc((cx - 7, cy - 4, cx + 7, cy + 5), start=0, end=180, fill=color, width=2)
+        draw.line((cx, cy + 5, cx, cy + 9), fill=color, width=2)
+        draw.line((cx - 4, cy + 9, cx + 4, cy + 9), fill=color, width=2)
 
 
 def _draw_battery_pill(draw: ImageDraw.ImageDraw, x: int, y: int, battery: dict, font) -> int:
@@ -353,7 +359,22 @@ class ModernRenderer:
         dy = 2 if pressed else 0
         box = (r.x, r.y + dy, r.x + r.w, r.y + r.h + dy)
 
-        # 顶部特殊胶囊按钮：网页开关、补光灯开关、人脸录入开关、语音开关 & 退出/返回
+        # 顶部特殊胶囊按钮：网页开关、补光灯开关、人脸录入开关、店长声纹克隆、语音开关 & 退出/返回
+        if btn.id == "pat_clone_voice":
+            busy = state.boss_voice_busy
+            cloned = state.boss_voice_cloned
+            bg = AMBER_SOFT if busy else (EMERALD_SOFT if cloned else CHESTNUT_SOFT)
+            fg = AMBER if busy else (EMERALD_DARK if cloned else CHESTNUT)
+            out_col = AMBER if busy else (EMERALD if (pressed or cloned) else CHESTNUT)
+            if pressed and not busy:
+                bg = (220, 252, 231) if cloned else (254, 215, 170)
+            draw.rounded_rectangle(box, radius=21, fill=bg, outline=out_col, width=2 if pressed else 1)
+            _draw_icon(draw, "mic", r.x + 17, r.y + dy + r.h // 2, fg, size=18)
+            f = self.fonts.get(12 if cloned else 13)
+            lbl = "克隆中…" if busy else ("已录店长声" if cloned else "录店长声")
+            draw.text((r.x + 29, r.y + dy + 13), lbl, font=f, fill=fg)
+            return
+
         if btn.id == "att_face_action":
             staff = state.active_staff()
             is_enr = staff["id"] in state.enrolled_staff_ids
@@ -997,16 +1018,16 @@ class ModernRenderer:
         )
         draw.line((30, 140, 610, 140), fill=BORDER, width=1)
 
-        # 四项柔和信息行（含六轴物理防搬动 + 前置补光频闪 + 离线语音警告状态）
+        # 四项柔和信息行（含六轴物理防搬动 + 前置补光频闪 + VoxCPM2/MeloTTS 双层告警语音状态）
         imu_txt = state.imu_patrol_status if state.imu_available else "当前环境未检测到板载六轴 IMU"
         if "告警" not in imu_txt:
             extras = []
             if state.fill_light_available:
                 extras.append("补光频闪")
-            if state.offline_tts_ready:
-                extras.append("离线语音警告")
+            if state.offline_tts_ready and state.alarm_voice_label:
+                extras.append(state.alarm_voice_label)
             if extras:
-                imu_txt = f"{imu_txt} · {'+'.join(extras)}待命"
+                imu_txt = f"{imu_txt} · {'+'.join(extras)}"
         rows = [
             ("最近巡检结果", f"{state.metrics['last_patrol']}   |   今日告警 {state.metrics['patrol_alerts']} 次"),
             ("时段检测策略", "模拟闭店模式（不修改系统时钟）" if state.patrol_sim_night else "真实闭店窗（17:30 - 次日 04:45）"),

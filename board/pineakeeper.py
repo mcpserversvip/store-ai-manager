@@ -935,7 +935,10 @@ def run_app(
         state.fill_light_mode = fill_light.mode
         state.key_available = key_watcher.available
         state.face_engine_available = face_rec.available
+        vs_alarm = alarm_speaker.voice_status()
         state.offline_tts_ready = alarm_speaker.any_ready()
+        state.boss_voice_cloned = vs_alarm["engine"] == "voxcpm2_cloned"
+        state.alarm_voice_label = vs_alarm["label"]
         state.battery = battery_mon.read(force=True)
         state.callbacks["cycle_fill_light"] = fill_light.cycle_mode
         state.callbacks["on_sale_shortages"] = lambda sh, summary: feishu_notify.push_shortage_alert_async(
@@ -1182,10 +1185,42 @@ def run_app(
             patrol_thread_holder["t"] = t
             t.start()
 
+        def _clone_boss_voice_async():
+            if state.boss_voice_busy or alarm_speaker is None:
+                return
+            state.boss_voice_busy = True
+            state.patrol_last_msg = "正在录制 5 秒店长原声，请对着松果 CAM 正常说话..."
+            state.set_toast("开始录音 5 秒：请说一句如“我是店长，请立刻离开”", C_BLUE, duration=5.2)
+
+            def _job():
+                try:
+                    # 闭店页已暂停 O5；额外兜底确保语音停止释放麦克风
+                    if voice is not None and voice.is_active():
+                        voice.stop()
+                    res = alarm_speaker.record_and_clone_boss_voice(duration_sec=5)
+                    st_v = alarm_speaker.voice_status()
+                    state.offline_tts_ready = alarm_speaker.any_ready()
+                    state.boss_voice_cloned = st_v["engine"] == "voxcpm2_cloned"
+                    state.alarm_voice_label = st_v["label"]
+                    if res.get("ok"):
+                        state.patrol_last_msg = "VoxCPM2 店长声纹克隆成功！正在试听告警原声..."
+                        state.set_toast("VoxCPM2 店长原声克隆成功！正在试听...", C_GREEN, duration=4.5)
+                        alarm_speaker.speak_alarm("tamper", bypass_throttle=True)
+                    else:
+                        err = str(res.get("error") or "声纹克隆失败")
+                        state.patrol_last_msg = err
+                        state.set_toast(err[:36], C_AMBER if res.get("saved_ref") else C_RED, duration=4.0)
+                        audio.play("error")
+                finally:
+                    state.boss_voice_busy = False
+
+            threading.Thread(target=_job, name="pineakeeper-vox-clone", daemon=True).start()
+
         state.callbacks["toggle_voice"] = voice.toggle
         state.callbacks["capture_receipt"] = _capture_receipt_async
         state.callbacks["patrol_once"] = _run_patrol_once
         state.callbacks["patrol_toggle_auto"] = _toggle_patrol_auto
+        state.callbacks["pat_clone_voice"] = _clone_boss_voice_async
 
         # 初始化板载六轴 IMU（ST LSM6DSOW）：营业俯拍切拍单＋稳拍提示，闭店物理防搬动＋VLM 视觉复核
         imu_reader = imu_guard.BoardImuReader()
