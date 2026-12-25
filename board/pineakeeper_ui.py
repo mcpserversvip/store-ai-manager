@@ -445,6 +445,7 @@ class PineaKeeperState:
 
         self.patrol_auto_running: bool = False
         self.patrol_sim_night: bool = False
+        self.offline_tts_ready: bool = False
         self.patrol_last_msg: str = "闭店值守待命（进入后已释放语音）"
 
         self.stock_page_offset: int = 0

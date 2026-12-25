@@ -997,10 +997,16 @@ class ModernRenderer:
         )
         draw.line((30, 140, 610, 140), fill=BORDER, width=1)
 
-        # 四项柔和信息行（含六轴物理防搬动 + 前置补光频闪警示状态）
+        # 四项柔和信息行（含六轴物理防搬动 + 前置补光频闪 + 离线语音警告状态）
         imu_txt = state.imu_patrol_status if state.imu_available else "当前环境未检测到板载六轴 IMU"
-        if state.fill_light_available and "告警" not in imu_txt:
-            imu_txt = f"{imu_txt} · 补光频闪待命"
+        if "告警" not in imu_txt:
+            extras = []
+            if state.fill_light_available:
+                extras.append("补光频闪")
+            if state.offline_tts_ready:
+                extras.append("离线语音警告")
+            if extras:
+                imu_txt = f"{imu_txt} · {'+'.join(extras)}待命"
         rows = [
             ("最近巡检结果", f"{state.metrics['last_patrol']}   |   今日告警 {state.metrics['patrol_alerts']} 次"),
             ("时段检测策略", "模拟闭店模式（不修改系统时钟）" if state.patrol_sim_night else "真实闭店窗（17:30 - 次日 04:45）"),

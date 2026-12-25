@@ -51,6 +51,7 @@ PACKAGE_FILES = (
     "src/db.py",
     "src/jobs.py",
     "src/lab_tools.py",
+    "src/offline_tts.py",
     "src/modules/__init__.py",
     "src/modules/attendance.py",
     "src/modules/inventory.py",

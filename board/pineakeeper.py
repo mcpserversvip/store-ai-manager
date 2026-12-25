@@ -41,7 +41,7 @@ from board.pineakeeper_ui import (
     TactileAudio,
 )
 from board.pineakeeper_web import DEFAULT_WEB_PORT, WebConsoleController
-from src import board_hw, chestnut_ops, face_id, feishu_notify, imu_guard
+from src import board_hw, chestnut_ops, face_id, feishu_notify, imu_guard, offline_tts
 from src import db as legacy_db
 from src import jobs, lab_tools, receipt_flow, work_db
 
@@ -836,6 +836,7 @@ def run_app(
     key_watcher = None
     battery_mon = None
     face_rec = None
+    alarm_speaker = None
     stop_event = threading.Event()
     cam_lock = threading.Lock()
     tmp_dir = Path(tempfile.mkdtemp(prefix="pineakeeper-run-"))
@@ -925,11 +926,16 @@ def run_app(
         battery_mon = board_hw.BatteryMonitor()
         key_watcher = board_hw.PhysicalKeyWatcher()
         face_rec = face_id.BoardFaceRecognizer(face_id.faces_path_for_db(target_db))
+        alarm_speaker = offline_tts.OfflineAlarmSpeaker(
+            offline_tts.tts_cache_dir_for_db(target_db),
+            is_voice_active=lambda: bool(voice_holder["ctrl"] and voice_holder["ctrl"].is_active()),
+        )
         face_enroll_req: dict[str, Optional[str]] = {"staff_id": None}
         state.fill_light_available = fill_light.available
         state.fill_light_mode = fill_light.mode
         state.key_available = key_watcher.available
         state.face_engine_available = face_rec.available
+        state.offline_tts_ready = alarm_speaker.any_ready()
         state.battery = battery_mon.read(force=True)
         state.callbacks["cycle_fill_light"] = fill_light.cycle_mode
         state.callbacks["on_sale_shortages"] = lambda sh, summary: feishu_notify.push_shortage_alert_async(
@@ -1139,9 +1145,14 @@ def run_app(
                 fs_tag = " · 已推飞书" if res.get("feishu") == "sent" else (" · 飞书失败待补发" if res.get("feishu") == "failed" else "")
                 state.patrol_last_msg = f"巡检结果：{st} · {detail}{fs_tag}"
                 state.set_toast(state.patrol_last_msg, C_RED if st == "alert" else C_GREEN, duration=3.5)
-                audio.play("error" if st == "alert" else "confirm")
-                if st == "alert" and fill_light is not None:
-                    fill_light.trigger_alert_strobe()
+                if st == "alert":
+                    if fill_light is not None:
+                        fill_light.trigger_alert_strobe()
+                    spoken = alarm_speaker.speak_alarm("intrusion") if alarm_speaker is not None else "off"
+                    if spoken != "playing":
+                        audio.play("error")
+                else:
+                    audio.play("confirm")
                 return res
             except Exception as exc:
                 state.patrol_last_msg = f"巡检异常：{str(exc)[:22]}"
@@ -1196,6 +1207,8 @@ def run_app(
             tamper_guard.disarm()
             if fill_light is not None:
                 fill_light.stop_strobe()
+            if alarm_speaker is not None:
+                alarm_speaker.stop()
             if imu_reader.available:
                 state.imu_patrol_status = f"{imu_reader.chip_name} 物理防搬动待命"
             if start_voice:
@@ -1281,9 +1294,11 @@ def run_app(
                             state.imu_patrol_status = f"物理防搬动告警 · {evt['detail']}"
                             state.patrol_last_msg = f"[六轴告警] {evt['detail']}，正在调用 MiniCPM-V 复核..."
                             state.set_toast(f"防搬动告警：{evt['detail']}", C_RED, duration=4.0)
-                            audio.play("error")
                             if fill_light is not None:
                                 fill_light.trigger_alert_strobe()
+                            spoken = alarm_speaker.speak_alarm("tamper") if alarm_speaker is not None else "off"
+                            if spoken != "playing":
+                                audio.play("error")
                             if feishu_notify.is_enabled(target_db, "notify_alert"):
                                 threading.Thread(
                                     target=feishu_notify.push_tamper_alert,
@@ -1421,6 +1436,11 @@ def run_app(
         if face_rec is not None:
             try:
                 face_rec.close()
+            except Exception:
+                pass
+        if alarm_speaker is not None:
+            try:
+                alarm_speaker.stop()
             except Exception:
                 pass
         if disp is not None:
