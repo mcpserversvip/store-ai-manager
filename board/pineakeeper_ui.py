@@ -425,7 +425,12 @@ class PineaKeeperState:
         self.staff_index: int = 0
         self.attendance_sim_mode: str = "real"  # real | sim_in | sim_out
         self.attendance_person_count: int = 0
-        self.attendance_last_msg: str = "请站入镜头框内后点击确认"
+        self.face_engine_available: bool = False
+        self.enrolled_staff_ids: set[str] = set()
+        self.attendance_faces: list[dict] = []
+        self.attendance_matched_staff_id: Optional[str] = None
+        self.attendance_matched_score: float = 0.0
+        self.attendance_last_msg: str = "请正对镜头（支持端侧人脸识别）后点击确认"
 
         self.receipt_busy: bool = False
         self.receipt_preview_mode: bool = False
@@ -482,6 +487,31 @@ class PineaKeeperState:
             return {"id": "S001", "name": "员工一"}
         return self.roster[self.staff_index % len(self.roster)]
 
+    def staff_name_by_id(self, staff_id: Optional[str]) -> str:
+        if not staff_id:
+            return ""
+        for p in self.roster:
+            if p.get("id") == staff_id:
+                return str(p.get("name") or staff_id)
+        return str(staff_id)
+
+    def update_attendance_faces(self, faces: list[dict]) -> None:
+        """更新端侧 NPU 人脸检测与身份匹配结果；单人识别成功时自动锁定对应员工工号。"""
+        with self._lock:
+            self.attendance_faces = list(faces)
+            self.attendance_person_count = len(faces)
+            if len(faces) == 1 and faces[0].get("known") and faces[0].get("staff_id"):
+                matched_id = str(faces[0]["staff_id"])
+                self.attendance_matched_staff_id = matched_id
+                self.attendance_matched_score = float(faces[0].get("score") or 0.0)
+                for idx, person in enumerate(self.roster):
+                    if person.get("id") == matched_id:
+                        self.staff_index = idx
+                        break
+            else:
+                self.attendance_matched_staff_id = None
+                self.attendance_matched_score = 0.0
+
     def attendance_effective_time(self) -> tuple[datetime, bool]:
         """返回考勤生效时刻与是否为模拟时段（绝不静默伪造真实时间）。"""
         now = self.now_dt()
@@ -522,7 +552,7 @@ class PineaKeeperState:
             btns.append(Button("exit_app", "退出", Rect(516, 8, 108, 42), C_RED, C_RED_HI, tone="tap"))
             # 底部 2x2 大按钮网格（每块 298x98px，2.8寸小屏极易点击）
             btns.extend([
-                Button("go_attendance", "实时打卡", Rect(16, 250, 298, 98), C_BLUE, C_BLUE_HI, "YOLO实时画框签到", tone="tap"),
+                Button("go_attendance", "实时打卡", Rect(16, 250, 298, 98), C_BLUE, C_BLUE_HI, "端侧NPU人脸识别签到", tone="tap"),
                 Button("go_receipt", "拍单/核账", Rect(326, 250, 298, 98), C_GREEN, C_GREEN_HI, "手写打印双拍·语音录单", tone="tap"),
                 Button("go_stock", "门店库存", Rect(16, 360, 298, 98), C_AMBER, C_AMBER_HI, "板栗品种·大中小标·袋色", tone="tap"),
                 Button("go_patrol", "闭店值守", Rect(326, 360, 298, 98), C_PURPLE, C_PURPLE_HI, "双帧巡检防误报", tone="tap"),
@@ -537,8 +567,20 @@ class PineaKeeperState:
             sim_col = C_SLATE if self.attendance_sim_mode == "real" else C_AMBER
             sim_hi = C_SLATE_HI if self.attendance_sim_mode == "real" else C_AMBER_HI
             staff = self.active_staff()
+            is_enrolled = staff["id"] in self.enrolled_staff_ids
+            btns.append(
+                Button(
+                    "att_face_action",
+                    "清除人脸" if is_enrolled else "录入人脸",
+                    Rect(268, 8, 98, 42),
+                    C_RED if is_enrolled else C_BLUE,
+                    C_RED_HI if is_enrolled else C_BLUE_HI,
+                    tone="tap" if is_enrolled else "shutter",
+                )
+            )
             btns.extend([
-                Button("att_next_staff", f"{staff['id']} {staff['name']}", Rect(428, 70, 198, 74), C_CARD, C_BLUE_HI, "点此切换工号", tone="tap"),
+                Button("att_next_staff", f"{staff['id']} {staff['name']}", Rect(428, 70, 198, 74), C_CARD, C_BLUE_HI,
+                       "已录人脸 · 点此切换" if is_enrolled else "未录人脸 · 点此切换", tone="tap"),
                 Button("att_toggle_sim", sim_lbl, Rect(428, 156, 198, 66), sim_col, sim_hi, "点击切换时段", tone="tap"),
                 Button("att_punch_in", "确认签到", Rect(428, 236, 198, 104), C_GREEN, C_GREEN_HI, "本人到岗", tone="confirm"),
                 Button("att_punch_out", "确认签退", Rect(428, 352, 198, 104), C_BLUE, C_BLUE_HI, "本人下班", tone="confirm"),
@@ -796,6 +838,13 @@ class PineaKeeperState:
                 cb = self.callbacks.get("on_leave_receipt")
                 if cb:
                     cb()
+            elif prev == "attendance":
+                self.attendance_faces = []
+                self.attendance_matched_staff_id = None
+                self.attendance_matched_score = 0.0
+                cb = self.callbacks.get("on_leave_attendance")
+                if cb:
+                    cb()
             self.set_toast("已返回松果掌柜主页", C_BLUE, duration=1.5)
             return {"event": "nav", "page": "home"}
 
@@ -803,7 +852,11 @@ class PineaKeeperState:
             target = bid.removeprefix("go_")
             self.page = target
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
-            if target == "receipt":
+            if target == "attendance":
+                cb = self.callbacks.get("on_enter_attendance")
+                if cb:
+                    cb()
+            elif target == "receipt":
                 self._reload_pending_receipts()
                 self.receipt_preview_mode = False
             elif target == "stock":
@@ -865,6 +918,35 @@ class PineaKeeperState:
             return {"event": "toggle_voice", "voice_state": self.voice_state}
 
         # 2. 实时考勤动作
+        if bid == "att_face_action":
+            staff = self.active_staff()
+            sid = staff["id"]
+            if sid in self.enrolled_staff_ids:
+                cb = self.callbacks.get("face_remove")
+                if cb:
+                    res = cb(sid)
+                    if isinstance(res, dict) and "enrolled_ids" in res:
+                        self.enrolled_staff_ids = set(res["enrolled_ids"])
+                    else:
+                        self.enrolled_staff_ids.discard(sid)
+                else:
+                    self.enrolled_staff_ids.discard(sid)
+                self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+                msg = f"已清除 {sid} {staff['name']} 本地人脸特征"
+                self.attendance_last_msg = msg
+                self.set_toast(msg, C_AMBER, duration=2.6)
+                return {"event": "face_removed", "staff_id": sid}
+            cb = self.callbacks.get("face_enroll")
+            if cb:
+                self._emit_feedback(x, y, btn=btn, ok=True, tone="shutter")
+                cb(sid)
+                self.attendance_last_msg = f"正在录入 {sid} {staff['name']} 人脸，请正视镜头..."
+                self.set_toast(f"正在录入 {sid} 人脸（纯本地 NPU 存储）...", C_BLUE, duration=2.2)
+                return {"event": "face_enroll_requested", "staff_id": sid}
+            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+            self.set_toast("当前环境未连接板端 NPU 人脸引擎", C_AMBER, duration=2.2)
+            return {"event": "face_enroll_unavailable"}
+
         if bid == "att_next_staff":
             if self.roster:
                 self.staff_index = (self.staff_index + 1) % len(self.roster)
@@ -998,12 +1080,36 @@ class PineaKeeperState:
         return {"event": "unknown", "button": bid}
 
     def _do_attendance_punch(self, btn: Button, x: int, y: int, direction: str) -> dict:
-        from src import receipt_flow
+        from src import face_id, receipt_flow
         from src.modules import attendance
 
         staff = self.active_staff()
         moment, is_sim = self.attendance_effective_time()
-        present = self.attendance_person_count == 1
+        verdict = face_id.evaluate_face_attendance(
+            staff["id"],
+            faces=self.attendance_faces,
+            enrolled_ids=self.enrolled_staff_ids,
+            fallback_person_count=self.attendance_person_count,
+        )
+        action_zh = "签到" if direction == "in" else "签退"
+        if verdict["mode"] == "face_id" and not verdict["allowed"] and verdict["reason"] in ("face_unregistered", "face_mismatch"):
+            res = face_id.record_face_rejection(
+                self.db_path,
+                staff_id=staff["id"],
+                direction=direction,
+                reason=str(verdict["reason"]),
+                moment=moment,
+                confidence=verdict.get("confidence"),
+            )
+            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+            msg = f"{action_zh}拦截：{verdict['detail']}"
+            self.attendance_last_msg = msg
+            self.set_toast(msg, C_RED, duration=3.5)
+            self.refresh_metrics()
+            return {"event": "attendance_punch", "result": res}
+
+        present = bool(verdict["allowed"])
+        face_conf = verdict.get("confidence")
         cb = self.callbacks.get("attendance_punch")
         if cb:
             res = cb(staff["id"], direction=direction, present=present, moment=moment, is_sim=is_sim)
@@ -1016,12 +1122,13 @@ class PineaKeeperState:
                     direction=direction,
                     now=moment,
                     roster=self.roster,
+                    confidence=face_conf,
                 )
-        action_zh = "签到" if direction == "in" else "签退"
         sim_tag = "[模拟]" if is_sim else ""
         if res.get("recorded"):
             self._emit_feedback(x, y, btn=btn, ok=True, tone="confirm")
-            msg = f"{sim_tag}{staff['name']}{action_zh}成功（{res['status']} {res['clock_time'][:5]}）"
+            face_tag = f" 人脸{int(round(face_conf * 100))}%" if face_conf is not None else ""
+            msg = f"{sim_tag}{staff['name']}{action_zh}成功（{res['status']} {res['clock_time'][:5]}{face_tag}）"
             self.attendance_last_msg = msg
             self.set_toast(msg, C_GREEN, duration=3.5)
         elif res.get("duplicate"):
@@ -1036,6 +1143,9 @@ class PineaKeeperState:
                 "absent": "未检测到单人在场",
                 "unknown_staff": "未知工号",
                 "unconfirmed": "缺少本人确认",
+                "low_confidence": "人脸相似度偏低",
+                "face_unregistered": "未录入人脸",
+                "face_mismatch": "人脸与工号不符",
             }.get(res.get("reason"), str(res.get("reason")))
             msg = f"{action_zh}拦截：{reason_zh}"
             self.attendance_last_msg = msg

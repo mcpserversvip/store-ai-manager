@@ -2,6 +2,8 @@
 .env
 *.key
 *.pem
+feishu.json
+faces.bin
 
 # Python
 __pycache__/

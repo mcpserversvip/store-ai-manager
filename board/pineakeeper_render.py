@@ -266,6 +266,15 @@ def _draw_icon(draw: ImageDraw.ImageDraw, kind: str, cx: int, cy: int, color, si
             x2 = cx + int(round(9.0 * math.cos(rad)))
             y2 = cy + int(round(9.0 * math.sin(rad)))
             draw.line((x1, y1, x2, y2), fill=color, width=2)
+    elif kind == "face":
+        # 现代人脸识别取景框图标
+        draw.line((cx - 8, cy - 4, cx - 8, cy - 8, cx - 4, cy - 8), fill=color, width=2)
+        draw.line((cx + 4, cy - 8, cx + 8, cy - 8, cx + 8, cy - 4), fill=color, width=2)
+        draw.line((cx - 8, cy + 4, cx - 8, cy + 8, cx - 4, cy + 8), fill=color, width=2)
+        draw.line((cx + 4, cy + 8, cx + 8, cy + 8, cx + 8, cy + 4), fill=color, width=2)
+        draw.ellipse((cx - 4, cy - 4, cx - 2, cy - 2), fill=color)
+        draw.ellipse((cx + 2, cy - 4, cx + 4, cy - 2), fill=color)
+        draw.arc((cx - 4, cy - 1, cx + 4, cy + 5), start=20, end=160, fill=color, width=2)
 
 
 def _draw_battery_pill(draw: ImageDraw.ImageDraw, x: int, y: int, battery: dict, font) -> int:
@@ -344,7 +353,22 @@ class ModernRenderer:
         dy = 2 if pressed else 0
         box = (r.x, r.y + dy, r.x + r.w, r.y + r.h + dy)
 
-        # 顶部特殊胶囊按钮：网页开关、补光灯开关、语音开关 & 退出/返回
+        # 顶部特殊胶囊按钮：网页开关、补光灯开关、人脸录入开关、语音开关 & 退出/返回
+        if btn.id == "att_face_action":
+            staff = state.active_staff()
+            is_enr = staff["id"] in state.enrolled_staff_ids
+            bg = ROSE_SOFT if is_enr else SKY_SOFT
+            fg = ROSE if is_enr else SKY_DARK
+            out_col = ROSE if (pressed or is_enr) else SKY
+            if pressed:
+                bg = (254, 202, 202) if is_enr else (219, 234, 254)
+            draw.rounded_rectangle(box, radius=21, fill=bg, outline=out_col, width=2 if pressed else 1)
+            _draw_icon(draw, "face", r.x + 18, r.y + dy + r.h // 2, fg, size=18)
+            f = self.fonts.get(13)
+            lbl = "清除人脸" if is_enr else "录入人脸"
+            draw.text((r.x + 32, r.y + dy + 13), lbl, font=f, fill=fg)
+            return
+
         if btn.id == "rcp_light":
             mode = state.fill_light_mode
             is_on = mode != "off"
@@ -670,29 +694,79 @@ class ModernRenderer:
         yolo_boxes: Optional[list[tuple[int, int, int, int]]],
     ) -> None:
         vx, vy, vw, vh = 16, 70, 400, 300
+        faces = state.attendance_faces or []
         p_cnt = state.attendance_person_count
-        border_c = EMERALD if p_cnt == 1 else (ROSE if p_cnt > 1 else CHESTNUT)
+        has_enrolled = bool(state.enrolled_staff_ids)
+        matched_id = state.attendance_matched_staff_id
+
+        if matched_id:
+            border_c = EMERALD
+        elif p_cnt > 1 or (has_enrolled and p_cnt == 1 and not matched_id):
+            border_c = ROSE
+        elif p_cnt == 1:
+            border_c = EMERALD
+        else:
+            border_c = CHESTNUT
         self._paste_camera_preview(im, draw, (vx, vy, vx + vw, vy + vh), camera_rgb, camera_size, border_color=border_c)
 
-        # 绘制圆角现代 YOLO 人形框
-        if yolo_boxes and camera_size:
+        # 绘制端侧 NPU 人脸识别框 + 5点关键点 + 工号/相似度标签（无脸引擎时回退 YOLO 人形框）
+        if faces and camera_size:
+            sx, sy = vw / float(camera_size[0]), vh / float(camera_size[1])
+            for fc in faces:
+                bx, by, bw, bh = fc["box"]
+                rx1, ry1 = vx + int(bx * sx), vy + int(by * sy)
+                rx2, ry2 = rx1 + max(16, int(bw * sx)), ry1 + max(16, int(bh * sy))
+                known = bool(fc.get("known") and fc.get("staff_id"))
+                box_col = EMERALD if known else (ROSE if has_enrolled else AMBER)
+                draw.rounded_rectangle((rx1, ry1, rx2, ry2), radius=10, outline=box_col, width=3)
+                pts = fc.get("points") or []
+                for pi in range(0, len(pts) - 1, 2):
+                    px, py = vx + int(pts[pi] * sx), vy + int(pts[pi + 1] * sy)
+                    draw.ellipse((px - 2, py - 2, px + 2, py + 2), fill=box_col)
+                if known:
+                    sid = str(fc["staff_id"])
+                    sname = state.staff_name_by_id(sid)
+                    pct = int(round(float(fc.get("score") or 0.0) * 100))
+                    tag_txt = f"{sid} {sname} · {pct}%"
+                else:
+                    tag_txt = "未录入人员"
+                ty = max(vy + 44, ry1 - 24)
+                _draw_pill(draw, max(vx + 6, min(vx + vw - 130, rx1)), ty, tag_txt, self.fonts.get(12), bg=DARK_GLASS, fg=SURFACE, dot_color=box_col, pad_x=7, h=22)
+        elif yolo_boxes and camera_size:
             sx, sy = vw / float(camera_size[0]), vh / float(camera_size[1])
             for bx, by, bw, bh in yolo_boxes:
                 rx1, ry1 = vx + int(bx * sx), vy + int(by * sy)
                 rx2, ry2 = rx1 + max(12, int(bw * sx)), ry1 + max(12, int(bh * sy))
                 draw.rounded_rectangle((rx1, ry1, rx2, ry2), radius=10, outline=EMERALD, width=3)
 
-        # 顶部磨砂人数胶囊
-        pill_txt = f"检测到 {p_cnt} 人 · 可点右侧确认" if p_cnt == 1 else f"检测到 {p_cnt} 人 · 请单人正对镜头"
-        draw.rounded_rectangle((vx + 10, vy + 10, vx + 286, vy + 40), radius=15, fill=DARK_GLASS)
-        draw.ellipse((vx + 22, vy + 20, vx + 32, vy + 30), fill=EMERALD if p_cnt == 1 else AMBER)
-        draw.text((vx + 40, vy + 17), pill_txt, font=self.fonts.get(13), fill=SURFACE)
+        # 顶部磨砂身份/人数状态胶囊
+        if matched_id:
+            sname = state.staff_name_by_id(matched_id)
+            pct = int(round(state.attendance_matched_score * 100))
+            pill_txt = f"已识别 {matched_id} {sname} ({pct}%) · 可点确认"
+            dot_c = EMERALD
+        elif has_enrolled and p_cnt == 1:
+            pill_txt = "未录入人脸 · 禁止代打卡（可点顶栏录入）"
+            dot_c = ROSE
+        elif p_cnt == 1:
+            pill_txt = "检测到 1 人 · 可点顶栏【录入人脸】或确认"
+            dot_c = EMERALD
+        else:
+            pill_txt = f"检测到 {p_cnt} 人 · 请单人正对镜头"
+            dot_c = ROSE if p_cnt > 1 else AMBER
+        draw.rounded_rectangle((vx + 10, vy + 10, vx + vw - 10, vy + 40), radius=15, fill=DARK_GLASS)
+        draw.ellipse((vx + 22, vy + 20, vx + 32, vy + 30), fill=dot_c)
+        draw.text((vx + 40, vy + 17), _truncate(draw, pill_txt, self.fonts.get(13), vw - 60), font=self.fonts.get(13), fill=SURFACE)
 
-        # 左下方状态白卡
+        # 左下方状态白卡（时段标签 + 端侧人脸库状态 + 实时回执）
         _draw_shadow_card(draw, (16, 382, 416, 458), radius=16, fill=SURFACE, outline=BORDER)
         eff_dt, is_sim = state.attendance_effective_time()
         mode_lbl = f"模拟演示时段 {eff_dt.strftime('%H:%M')}" if is_sim else f"当前时刻 {eff_dt.strftime('%H:%M')}"
-        _draw_pill(draw, 28, 392, mode_lbl, self.fonts.get(12), bg=AMBER_SOFT if is_sim else SKY_SOFT, fg=AMBER if is_sim else SKY, pad_x=8, h=22)
+        w_m = _draw_pill(draw, 28, 392, mode_lbl, self.fonts.get(12), bg=AMBER_SOFT if is_sim else SKY_SOFT, fg=AMBER if is_sim else SKY, pad_x=8, h=22)
+        if state.face_engine_available or state.enrolled_staff_ids:
+            enr_n = len(state.enrolled_staff_ids)
+            flbl = f"端侧人脸 · 已录 {enr_n} 人" if enr_n else "端侧人脸 · 未录入"
+            _draw_pill(draw, 28 + w_m + 6, 392, flbl, self.fonts.get(12), bg=EMERALD_SOFT if enr_n else SLATE_SOFT, fg=EMERALD_DARK if enr_n else INK_SUB, pad_x=8, h=22)
         msg = _truncate(draw, state.attendance_last_msg, self.fonts.get(15), 374)
         draw.text((28, 424), msg, font=self.fonts.get(15), fill=INK)
 

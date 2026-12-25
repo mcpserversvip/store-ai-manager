@@ -42,6 +42,7 @@ PACKAGE_FILES = (
     "src/camera.py",
     "src/capture_worker.py",
     "src/chestnut_ops.py",
+    "src/face_id.py",
     "src/feishu_notify.py",
     "src/imu_guard.py",
     "src/clients/__init__.py",

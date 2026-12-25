@@ -500,7 +500,7 @@ def query_readonly_logs(db_path: Path, *, biz_date: Optional[str] = None) -> dic
             attendance = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT id, date, staff_id, staff_name, direction, clock_time, status FROM attendance WHERE date=? ORDER BY id DESC LIMIT 100",
+                    "SELECT id, date, staff_id, staff_name, direction, clock_time, status, confidence FROM attendance WHERE date=? ORDER BY id DESC LIMIT 100",
                     (day,),
                 ).fetchall()
             ]
@@ -1310,17 +1310,29 @@ function renderCatalogTable(){
 async function loadLogs(){
   const res = await api('/api/logs?date=' + encodeURIComponent(dateEl.value));
   const at = document.getElementById('att-tbody');
-  at.innerHTML = res.attendance.length ? res.attendance.map(r => `<tr>
+  at.innerHTML = res.attendance.length ? res.attendance.map(r => {
+    const faceTag = r.confidence ? ` · 人脸 ${Math.round(Number(r.confidence)*100)}%` : '';
+    return `<tr>
     <th scope="row">${esc(r.staff_id)}</th><td data-label="日期">${esc(r.date)}</td>
     <td data-label="动作">${r.direction==='in'?'签到':'签退'}</td><td data-label="时刻">${esc(r.clock_time)}</td>
-    <td data-label="状态"><span class="pill ${r.status==='normal'?'pill-green':'pill-amber'}">${esc(r.status)}</span></td>
-  </tr>`).join('') : '<tr><td colspan="5" class="empty">当日暂无正式打卡记录</td></tr>';
+    <td data-label="状态"><span class="pill ${r.status==='normal'?'pill-green':'pill-amber'}">${esc(r.status)}${esc(faceTag)}</span></td>
+  </tr>`;
+  }).join('') : '<tr><td colspan="5" class="empty">当日暂无正式打卡记录</td></tr>';
 
+  const reasonMap = {
+    face_unregistered: '未录入人脸（禁止代打卡）',
+    face_mismatch: '人脸与所选工号不符',
+    outside_window: '非打卡时段',
+    absent: '未检测到单人在场',
+    unknown_staff: '未知工号',
+    unconfirmed: '缺少本人确认',
+    low_confidence: '人脸相似度偏低'
+  };
   const tr = document.getElementById('att-try-tbody');
   tr.innerHTML = res.attendance_attempts.length ? res.attendance_attempts.map(r => `<tr>
     <th scope="row">${esc((r.date||'')+' '+(r.clock_time||''))}</th><td data-label="工号">${esc(r.staff_id||'未知')}</td>
     <td data-label="动作">${esc(r.direction||'—')}</td><td data-label="结果">${esc(r.status||'')}</td>
-    <td data-label="原因">${esc(r.reason||'')}</td>
+    <td data-label="原因">${esc(reasonMap[r.reason] || r.reason || '')}</td>
   </tr>`).join('') : '<tr><td colspan="5" class="empty">暂无打卡拦截记录</td></tr>';
 
   const pt = document.getElementById('pat-tbody');

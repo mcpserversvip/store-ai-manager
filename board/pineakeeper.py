@@ -41,7 +41,7 @@ from board.pineakeeper_ui import (
     TactileAudio,
 )
 from board.pineakeeper_web import DEFAULT_WEB_PORT, WebConsoleController
-from src import board_hw, chestnut_ops, feishu_notify, imu_guard
+from src import board_hw, chestnut_ops, face_id, feishu_notify, imu_guard
 from src import db as legacy_db
 from src import jobs, lab_tools, receipt_flow, work_db
 
@@ -835,6 +835,7 @@ def run_app(
     fill_light = None
     key_watcher = None
     battery_mon = None
+    face_rec = None
     stop_event = threading.Event()
     cam_lock = threading.Lock()
     tmp_dir = Path(tempfile.mkdtemp(prefix="pineakeeper-run-"))
@@ -919,18 +920,46 @@ def run_app(
             }
             state.set_toast(tip_map.get(reason, "网页端数据已同步"), C_BLUE, duration=2.6)
 
-        # 初始化板载外设：前置补光灯（B25/PWM6）、CW2015 电量计、侧边物理快门键（gpio_keys）
+        # 初始化板载外设：前置补光灯（B25/PWM6）、CW2015 电量计、侧边物理快门键（gpio_keys）、端侧 NPU 人脸识别（按需加载）
         fill_light = board_hw.FillLightController()
         battery_mon = board_hw.BatteryMonitor()
         key_watcher = board_hw.PhysicalKeyWatcher()
+        face_rec = face_id.BoardFaceRecognizer(face_id.faces_path_for_db(target_db))
+        face_enroll_req: dict[str, Optional[str]] = {"staff_id": None}
         state.fill_light_available = fill_light.available
         state.fill_light_mode = fill_light.mode
         state.key_available = key_watcher.available
+        state.face_engine_available = face_rec.available
         state.battery = battery_mon.read(force=True)
         state.callbacks["cycle_fill_light"] = fill_light.cycle_mode
         state.callbacks["on_sale_shortages"] = lambda sh, summary: feishu_notify.push_shortage_alert_async(
             target_db, sh, draft_summary=summary
         )
+
+        def _on_enter_attendance():
+            if face_rec.available:
+                face_rec.open()
+                state.enrolled_staff_ids = face_rec.enrolled_ids
+
+        def _on_leave_attendance():
+            face_enroll_req["staff_id"] = None
+            if face_rec is not None:
+                face_rec.close()
+
+        def _req_face_enroll(staff_id: str):
+            face_enroll_req["staff_id"] = staff_id
+
+        def _do_face_remove(staff_id: str) -> dict:
+            if face_rec is not None and face_rec.available:
+                res = face_rec.remove(staff_id)
+                state.enrolled_staff_ids = face_rec.enrolled_ids
+                return res
+            return {"ok": False, "enrolled_ids": []}
+
+        state.callbacks["on_enter_attendance"] = _on_enter_attendance
+        state.callbacks["on_leave_attendance"] = _on_leave_attendance
+        state.callbacks["face_enroll"] = _req_face_enroll
+        state.callbacks["face_remove"] = _do_face_remove
 
         web_ctrl = WebConsoleController(
             target_db,
@@ -1305,20 +1334,40 @@ def run_app(
                                     _scan_receipt_jpeg_async(jpeg, sz)
                             else:
                                 cam_frame = raw_frame
-                                det = _ensure_yolo()
-                                if det is not None:
-                                    det_in = (
-                                        cam_frame
-                                        if (cam_frame.width() == det.input_width() and cam_frame.height() == det.input_height())
-                                        else cam_frame.resize(det.input_width(), det.input_height())
-                                    )
-                                    sx = cam_frame.width() / float(det_in.width())
-                                    sy = cam_frame.height() / float(det_in.height())
-                                    objs = det.detect(det_in, conf_th=0.45, iou_th=0.45)
-                                    for o in objs:
-                                        if o.class_id == 0:
-                                            yolo_boxes.append((int(o.x * sx), int(o.y * sy), int(o.w * sx), int(o.h * sy)))
-                                    state.attendance_person_count = len(yolo_boxes)
+                                if face_rec is not None and face_rec.available:
+                                    pend_sid = face_enroll_req.get("staff_id")
+                                    if pend_sid:
+                                        face_enroll_req["staff_id"] = None
+                                        eres = face_rec.enroll(cam_frame, pend_sid)
+                                        if eres.get("ok"):
+                                            state.enrolled_staff_ids = face_rec.enrolled_ids
+                                            sname = state.staff_name_by_id(pend_sid)
+                                            msg = f"已录入 {pend_sid} {sname} 人脸特征（纯本地存储）"
+                                            state.attendance_last_msg = msg
+                                            state.set_toast(msg, C_GREEN, duration=3.2)
+                                            audio.play("confirm")
+                                        else:
+                                            emsg = f"人脸录入未完成：{eres.get('error', '请重试')}"
+                                            state.attendance_last_msg = emsg
+                                            state.set_toast(emsg, C_RED, duration=3.2)
+                                            audio.play("error")
+                                    faces_out, _ = face_rec.recognize_frame(cam_frame)
+                                    state.update_attendance_faces(faces_out)
+                                else:
+                                    det = _ensure_yolo()
+                                    if det is not None:
+                                        det_in = (
+                                            cam_frame
+                                            if (cam_frame.width() == det.input_width() and cam_frame.height() == det.input_height())
+                                            else cam_frame.resize(det.input_width(), det.input_height())
+                                        )
+                                        sx = cam_frame.width() / float(det_in.width())
+                                        sy = cam_frame.height() / float(det_in.height())
+                                        objs = det.detect(det_in, conf_th=0.45, iou_th=0.45)
+                                        for o in objs:
+                                            if o.class_id == 0:
+                                                yolo_boxes.append((int(o.x * sx), int(o.y * sy), int(o.w * sx), int(o.h * sy)))
+                                        state.attendance_person_count = len(yolo_boxes)
                     except Exception:
                         if receipt_capture_req.is_set():
                             receipt_capture_req.clear()
@@ -1367,6 +1416,11 @@ def run_app(
         if key_watcher is not None:
             try:
                 key_watcher.close()
+            except Exception:
+                pass
+        if face_rec is not None:
+            try:
+                face_rec.close()
             except Exception:
                 pass
         if disp is not None:
