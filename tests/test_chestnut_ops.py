@@ -618,9 +618,12 @@ class ChestnutOpsTests(unittest.TestCase):
         )
         self.assertIsNone(d_round["lines"][0]["problem"])
         self.assertTrue(any("单价除不尽" in w for w in d_round["warnings"]))
+        self.assertTrue(d_round["has_calc_alerts"])
+        self.assertIn("单价除不尽", d_round["calc_voice_alert"])
+        self.assertIn("廖大姐", d_round["calc_voice_alert"])
         self.assertTrue(chestnut_ops.confirm_draft(self.db, d_round["draft_id"], now_fn=lambda: self.now)["ok"])
 
-        # 除得尽的账单（100斤 650元 = 6.50元/斤）不产生任何告警噪音
+        # 除得尽的账单（100斤 650元 = 6.50元/斤）不产生任何告警噪音与播报稿
         d_exact = chestnut_ops.create_draft(
             self.db,
             kind="sale",
@@ -628,8 +631,10 @@ class ChestnutOpsTests(unittest.TestCase):
             now_fn=lambda: self.now,
         )
         self.assertEqual(d_exact["warnings"], [])
+        self.assertFalse(d_exact["has_calc_alerts"])
+        self.assertEqual(d_exact["calc_voice_alert"], "")
 
-        # 同时验证：真正有算术错误的草稿经其他行修改后仍严格拦截，绝不被洗白
+        # 同时验证：真正有算术错误的草稿生成明确语音告警稿，且经其他行修改后仍严格拦截，绝不被洗白
         bad_d = chestnut_ops.create_draft(
             self.db,
             kind="sale",
@@ -640,6 +645,10 @@ class ChestnutOpsTests(unittest.TestCase):
             now_fn=lambda: self.now,
         )
         self.assertIsNotNone(bad_d["lines"][0]["problem"])
+        self.assertTrue(bad_d["has_hard_problems"])
+        self.assertTrue(bad_d["has_calc_alerts"])
+        self.assertIn("禁止入账", bad_d["calc_voice_alert"])
+        self.assertIn("李四", bad_d["calc_voice_alert"])
         bad_after = chestnut_ops.edit_draft_line(
             self.db, bad_d["draft_id"], line_no=2, action="update", amount=550, now_fn=lambda: self.now
         )

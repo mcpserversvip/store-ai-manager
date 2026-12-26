@@ -103,7 +103,7 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "2. 店长口述从冻库/库房取货（同样支持一次报多笔品种放入 lines），先调用 draft_warehouse_pickup 生成库房入库草稿；"
         "如果店长说「把欠库的货补齐」「一键补齐欠库」「把今天缺的货从冻库补平」，调用 draft_shortage_restock 自动生成全部欠库的1B冻库取货草稿并复述，等店长确认后再调用 confirm_draft 一次性补平；"
         "3. 如果店长只说几袋没说每袋多少斤（30/50/100斤），或没说品种/金额，必须按工具提示先追问清楚，绝不瞎猜；"
-        "4. 草稿生成后，完整简短复述笔数、每笔编号要点（有地区务必报出地区＋客户、品种、斤数、金额）和总账，请店长核对；若工具返回 has_duplicates=true，务必第一时间清晰播报具体哪几条今天已经录入过（如「注意第1条内江老王勾七800元、第3条唐山老王迁西900元今天已录过」），并提醒店长可说「删掉重复的」（调用 edit_draft_line(action='remove_duplicates') 一键剔除重复项只留新账）或明确说「确认重复入账」；若工具提示某条「单价除不尽」（如约2.67元/斤），也务必顺口提醒店长核对确认，核对无误可直接说「确认入账」；若店长指出某一条需要修正（如「把第2条金额改成950」「第1条地区改成承德」「第3条客户改成老李」「删掉第4条」「再加一条绵阳老周50斤冰板栗500块」），立即调用 edit_draft_line 按编号实时修正并复述更新后的明细与总账；"
+        "4. 草稿生成后，完整简短复述笔数、每笔编号要点（有地区务必报出地区＋客户、品种、斤数、金额）和总账，请店长核对；若工具返回 has_duplicates=true，务必第一时间清晰播报具体哪几条今天已经录入过（如「注意第1条内江老王勾七800元、第3条唐山老王迁西900元今天已录过」），并提醒店长可说「删掉重复的」（调用 edit_draft_line(action='remove_duplicates') 一键剔除重复项只留新账）或明确说「确认重复入账」；若工具返回 has_calc_alerts=true 或 calc_voice_alert 非空（包括单价除不尽或金额算术不符），务必第一时间大声把具体哪一条的计算异常播报出来，明确提醒店长核对确认（单价除不尽核对无误可直接说「确认入账」，算术不符则需修改或取消）；若店长指出某一条需要修正（如「把第2条金额改成950」「第1条地区改成承德」「第3条客户改成老李」「删掉第4条」「再加一条绵阳老周50斤冰板栗500块」），立即调用 edit_draft_line 按编号实时修正并复述更新后的明细与总账；"
         "5. 只有店长明确说出确认（如「确认」「确认入账」「没问题记上」）后，才调用 confirm_draft 完成正式入账与库存更新；若草稿包含今日重复提醒，必须等店长明确说出「确认重复入账」「没关系都记上」时才传 allow_duplicates=true 调用 confirm_draft；"
         "如果店长说「取消」「不对」「作废」，调用 cancel_draft。闲聊、询价、旁人插话绝不建草稿也不确认！"
         "【拍单】店长说拍手写单或打印单时调用 request_capture(kind='receipt')，告知屏幕已切入拍单框。"
@@ -929,14 +929,9 @@ def make_observable_lab_server(
                     doc_no=args.get("doc_no"),
                     ttl_seconds=180 if len(extracted) > 1 else chestnut_ops.DEFAULT_DRAFT_TTL_SECONDS,
                 )
-                has_hard = any(ln.get("problem") for ln in (draft.get("lines") or []))
-                non_dup_warns = [w for w in (draft.get("warnings") or []) if "疑似重复" not in w]
-                if draft.get("has_duplicates"):
-                    warn_part = draft["duplicate_voice_alert"]
-                    if non_dup_warns:
-                        warn_part += "另提醒：" + "；".join(non_dup_warns) + "。"
-                elif has_hard:
-                    warn_part = "注意存在算术异常禁止入账：" + "；".join(draft["warnings"]) + "，请核对后说修改第几条或取消。"
+                calc_speech = draft.get("calc_voice_alert") or ""
+                if draft.get("has_duplicates") or calc_speech:
+                    warn_part = "".join(p for p in (draft.get("duplicate_voice_alert") or "", calc_speech) if p)
                 elif draft["warnings"]:
                     warn_part = "提醒：" + "；".join(draft["warnings"]) + "。如核对无误可直接说「确认入账」，或说修改第几条。"
                 else:
@@ -948,6 +943,8 @@ def make_observable_lab_server(
                     "has_duplicates": bool(draft.get("has_duplicates")),
                     "duplicate_line_nos": draft.get("duplicate_line_nos") or [],
                     "duplicate_voice_alert": draft.get("duplicate_voice_alert") or "",
+                    "has_calc_alerts": bool(calc_speech),
+                    "calc_voice_alert": calc_speech,
                     "draft": draft,
                     "answer": f"草稿#{draft['draft_id']}：{draft['summary']}。{warn_part}",
                 }
@@ -978,16 +975,9 @@ def make_observable_lab_server(
                     "add": f"已追加第{updated['edited_line_no']}条",
                     "remove_duplicates": f"已一键剔除{updated.get('removed_dup_count', 0)}条重复账目，保留{len(updated.get('lines') or [])}条新账",
                 }.get(updated["edit_action"], "已更新草稿")
-                has_hard = any(ln.get("problem") for ln in (updated.get("lines") or []))
-                non_dup_warns = [w for w in (updated.get("warnings") or []) if "疑似重复" not in w]
-                if updated.get("has_duplicates"):
-                    dup_tail = updated["duplicate_voice_alert"]
-                    if non_dup_warns:
-                        dup_tail += "另提醒：" + "；".join(non_dup_warns) + "。"
-                elif has_hard:
-                    dup_tail = "注意存在算术异常禁止入账：" + "；".join(updated["warnings"]) + "，请修改或取消。"
-                elif non_dup_warns:
-                    dup_tail = "提醒：" + "；".join(non_dup_warns) + "。如核对无误可直接说「确认入账」。"
+                calc_speech = updated.get("calc_voice_alert") or ""
+                if updated.get("has_duplicates") or calc_speech:
+                    dup_tail = "".join(p for p in (updated.get("duplicate_voice_alert") or "", calc_speech) if p)
                 else:
                     dup_tail = "核对无误请说「确认入账」。"
                 return {
@@ -997,6 +987,8 @@ def make_observable_lab_server(
                     "edited_line_no": updated["edited_line_no"],
                     "has_duplicates": bool(updated.get("has_duplicates")),
                     "duplicate_line_nos": updated.get("duplicate_line_nos") or [],
+                    "has_calc_alerts": bool(calc_speech),
+                    "calc_voice_alert": calc_speech,
                     "draft": updated,
                     "answer": f"{act_zh}。最新{updated['summary']}，{dup_tail}",
                 }
@@ -2036,16 +2028,28 @@ def run_app(
                     n_ln = len(draft.get("lines") or [])
                     cnt_part = f"（共{n_ln}笔）" if n_ln > 1 else ""
                     jev_part = f"·Jev {draft['ocr_score']:.2f}" if draft.get("ocr_score") is not None else ""
-                    if draft.get("has_duplicates"):
-                        dup_nos = draft.get("duplicate_line_nos") or []
-                        nos_s = "、".join(str(n) for n in dup_nos)
-                        state.receipt_last_msg = f"⚠ 第{nos_s}条今日已录疑似重复！可点【删重复项】或【仍要入账】"
+                    dup_speech = draft.get("duplicate_voice_alert") or ""
+                    calc_speech = draft.get("calc_voice_alert") or ""
+                    alert_speech = "".join(p for p in (dup_speech, calc_speech) if p)
+                    if draft.get("has_hard_problems"):
+                        state.receipt_last_msg = "⚠ 发现计算异常禁止入账，请核对后修改或取消"
+                        state.set_toast(state.receipt_last_msg, C_RED, duration=5.0)
+                        audio.play("error")
+                        if alert_speech:
+                            state.set_voice_ticker(alert_speech, duration=16.0)
+                            _speak_idle_return_async("receipt_alert", alert_speech, max_dur_sec=18.0, restore_o5=True)
+                    elif draft.get("has_duplicates") or calc_speech:
+                        if draft.get("has_duplicates"):
+                            dup_nos = draft.get("duplicate_line_nos") or []
+                            nos_s = "、".join(str(n) for n in dup_nos)
+                            state.receipt_last_msg = f"⚠ 第{nos_s}条今日已录疑似重复！可点【删重复项】或【仍要入账】"
+                        else:
+                            state.receipt_last_msg = "⚠ 存在单价除不尽提醒，请核对金额后点【整单确认】"
                         state.set_toast(state.receipt_last_msg, C_AMBER, duration=5.0)
                         audio.play("error")
-                        dup_speech = draft.get("duplicate_voice_alert") or ""
-                        if dup_speech:
-                            state.set_voice_ticker(dup_speech, duration=15.0)
-                            _speak_idle_return_async("dup_alert", dup_speech, max_dur_sec=16.0)
+                        if alert_speech:
+                            state.set_voice_ticker(alert_speech, duration=16.0)
+                            _speak_idle_return_async("receipt_alert", alert_speech, max_dur_sec=18.0, restore_o5=True)
                     else:
                         state.receipt_last_msg = f"{src_tag}#{draft['draft_id']}{cnt_part}{jev_part}已生成，点【整单确认】一次入账"
                         state.set_toast(state.receipt_last_msg, C_GREEN, duration=3.8)
@@ -2325,8 +2329,14 @@ def run_app(
                 fill_light.set_active(False)
             gesture_guard.reset_cooldown(time.monotonic())
 
-        def _speak_idle_return_async(clip_key: str, text: str, *, max_dur_sec: float = 10.0) -> None:
-            """用 O5 同款音色播报系统提醒（自动返主页/重复账单告警），严格遵守声卡互斥不冲突。"""
+        def _speak_idle_return_async(
+            clip_key: str,
+            text: str,
+            *,
+            max_dur_sec: float = 10.0,
+            restore_o5: bool = False,
+        ) -> None:
+            """用 O5 同款音色播报系统提醒（自动返主页/重复账单/计算异常告警），严格遵守声卡互斥不冲突。"""
             def _job() -> None:
                 was_o5 = False
                 try:
@@ -2341,7 +2351,10 @@ def run_app(
                     if state.running and not stop_event.is_set() and start_voice:
                         with voice_mode_lock:
                             if not voice.is_active():
-                                if was_o5 and not (wake_cfg_box["cfg"].get("enabled") and wake_ctrl is not None and wake_ctrl.available):
+                                if was_o5 and (
+                                    restore_o5
+                                    or not (wake_cfg_box["cfg"].get("enabled") and wake_ctrl is not None and wake_ctrl.available)
+                                ):
                                     _activate_o5_locked(from_wake=False)
                                 else:
                                     _enter_standby_locked(update_ticker=False)

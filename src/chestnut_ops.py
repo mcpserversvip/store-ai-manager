@@ -613,6 +613,50 @@ def build_duplicate_voice_alert(draft: dict) -> str:
     )
 
 
+def build_calc_voice_alert(draft: dict) -> str:
+    """生成清晰、适合语音播报的计算异常提醒稿（涵盖硬算术不符与单价除不尽软告警，明确提醒用户核对确认）。"""
+    lines = draft.get("lines") or []
+    line_map = {int(ln.get("line_no") or (i + 1)): ln for i, ln in enumerate(lines)}
+
+    hard_items: list[str] = []
+    for i, ln in enumerate(lines):
+        prob = str(ln.get("problem") or "").strip()
+        if not prob:
+            continue
+        lno = int(ln.get("line_no") or (i + 1))
+        party = format_party_label(ln.get("customer"), ln.get("region")).replace("·", "")
+        who = f"{party}" if party else ""
+        spoken_prob = prob.replace("×", "乘").replace("/", "每")
+        hard_items.append(f"第{lno}条{who}{ln['variety_name']}{spoken_prob}")
+
+    soft_items: list[str] = []
+    for w in (draft.get("warnings") or []):
+        ws = str(w or "").strip()
+        if "单价除不尽" not in ws:
+            continue
+        m = re.match(r"^第(\d+)[条行][：:]\s*(.+)$", ws)
+        if m:
+            lno = int(m.group(1))
+            body = m.group(2)
+            ln = line_map.get(lno)
+            if ln:
+                party = format_party_label(ln.get("customer"), ln.get("region")).replace("·", "")
+                who = f"{party}" if party else ""
+                body_spoken = body.replace("×", "乘").replace("/", "每").replace("（", "，").replace("）", "")
+                soft_items.append(f"第{lno}条{who}{ln['variety_name']}{body_spoken}")
+                continue
+        soft_items.append(ws.replace("×", "乘").replace("/", "每").replace("（", "，").replace("）", ""))
+
+    parts: list[str] = []
+    if hard_items:
+        detail = "；".join(hard_items[:3]) + (f"等共{len(hard_items)}条" if len(hard_items) > 3 else "")
+        parts.append(f"注意发现计算异常，禁止入账：{detail}。请核对金额后修改或取消。")
+    if soft_items:
+        detail = "；".join(soft_items[:3]) + (f"等共{len(soft_items)}条" if len(soft_items) > 3 else "")
+        parts.append(f"注意计算提醒：{detail}。如核对无误请明确确认入账，有误请修改。")
+    return "".join(parts)
+
+
 def create_draft(
     db_path: Path,
     *,
@@ -718,9 +762,13 @@ def get_draft(db_path: Path, draft_id: int) -> dict:
     d["total_amount_yuan"] = round(d["total_amount_cents"] / 100.0, 2)
     d["lines"] = lines
     dup_nos = [int(ln["line_no"]) for ln in lines if ln.get("duplicate_hint")]
+    hard_nos = [int(ln["line_no"]) for ln in lines if ln.get("problem")]
     d["duplicate_line_nos"] = dup_nos
     d["has_duplicates"] = bool(dup_nos)
     d["duplicate_voice_alert"] = build_duplicate_voice_alert(d) if dup_nos else ""
+    d["has_hard_problems"] = bool(hard_nos)
+    d["calc_voice_alert"] = build_calc_voice_alert(d)
+    d["has_calc_alerts"] = bool(d["calc_voice_alert"])
     return d
 
 
