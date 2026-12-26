@@ -1309,15 +1309,15 @@ class ModernRenderer:
                 if has_dup:
                     nos_s = "、".join(str(n) for n in dup_nos)
                     tip = (
-                        f"⚠ 第{nos_s}条今日已录疑似重复 · 点【删重复项】或【仍要入账】"
+                        f"注意：第{nos_s}条今日已录疑似重复 · 点【删重复项】或【仍要入账】"
                         if len(dup_nos) < len(lines_all)
-                        else f"⚠ 第{nos_s}条今日已录疑似重复 · 建议取消或点【仍要入账】"
+                        else f"注意：第{nos_s}条今日已录疑似重复 · 建议取消或点【仍要入账】"
                     )
                     draw.text((vx + 22, vy + vh - 34), _truncate(draw, tip, self.fonts.get(12), vw - 44), font=self.fonts.get(12), fill=ROSE)
                 elif has_soft_warn:
                     w_list = [str(w).strip() for w in (draft.get("warnings") or []) if str(w or "").strip()]
                     if w_list and "Jev" not in w_list[0]:
-                        soft_tip = f"⚠ {w_list[0]} · 无误可点确认"
+                        soft_tip = f"提醒：{w_list[0]} · 无误可点确认"
                     else:
                         soft_tip = "提示：Jev 偏低，核对无误可直接点【整单确认】"
                     draw.text((vx + 22, vy + vh - 34), _truncate(draw, soft_tip, self.fonts.get(12), vw - 44), font=self.fonts.get(12), fill=AMBER)
