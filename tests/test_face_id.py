@@ -251,6 +251,22 @@ class FaceIdAttendanceTests(unittest.TestCase):
             self.assertEqual([r[0] for r in rows], ["disarm_denied", "disarmed"])
             self.assertIn("员工一", rows[1][1])
 
+    def test_read_enrolled_ids_from_faces_bin_without_npu(self):
+        import struct
+
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "faces.bin"
+            # 按 MaixPy FaceRecognizer.save_faces 二进制格式写入两条 512 维特征（S001、S002）
+            blob = (
+                b"S001\x00" + struct.pack("<H", 512) + (b"\x00\x00\x80\x3f" * 512)
+                + b"S002\x00" + struct.pack("<H", 512) + (b"\x00\x00\x00\x3f" * 512)
+            )
+            fp.write_bytes(blob)
+            self.assertEqual(face_id.read_enrolled_ids_from_file(fp), {"S001", "S002"})
+            rec = face_id.BoardFaceRecognizer(fp)
+            self.assertEqual(rec.enrolled_ids, {"S001", "S002"})
+            self.assertFalse(rec.is_loaded)
+
 
 if __name__ == "__main__":
     unittest.main()

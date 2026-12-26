@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-from src import chestnut_ops, feishu_notify, staff_store, wake_word, weather_store
+from src import chestnut_ops, face_id, feishu_notify, staff_store, wake_word, weather_store
 
 SHANGHAI = timezone(timedelta(hours=8))
 DEFAULT_WEB_PORT = 8088
@@ -2360,14 +2360,15 @@ def make_web_console_server(
             if path == "/api/staff":
                 q_s = (qs.get("q") or [None])[0] or None
                 dev = get_device_status() if get_device_status else {}
-                enrolled = sorted(str(x) for x in (dev.get("enrolled_staff_ids") or []))
+                enrolled_set = {str(x) for x in (dev.get("enrolled_staff_ids") or [])}
+                enrolled_set |= face_id.read_enrolled_ids_from_file(face_id.faces_path_for_db(db_path))
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "staff": staff_store.list_staff(db_path, q=q_s),
                         "next_id": staff_store.next_staff_id(db_path),
-                        "enrolled_face_ids": enrolled,
+                        "enrolled_face_ids": sorted(enrolled_set),
                     },
                 )
                 return

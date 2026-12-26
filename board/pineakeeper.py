@@ -1735,6 +1735,7 @@ def run_app(
         state.fill_light_mode = fill_light.mode
         state.key_available = key_watcher.available
         state.face_engine_available = face_rec.available
+        state.enrolled_staff_ids = face_rec.enrolled_ids
         state.has_enrolled_face_file = face_rec.has_saved_faces_file()
         face_frame_event = threading.Event()
         attendance_wait_cancel_ev = threading.Event()

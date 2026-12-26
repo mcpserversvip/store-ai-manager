@@ -12,6 +12,7 @@ from __future__ import annotations
 import gc
 import os
 import sqlite3
+import struct
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -43,6 +44,39 @@ class FaceMatch:
 
 def faces_path_for_db(db_path: Path) -> Path:
     return Path(db_path).expanduser().resolve().parent / "faces.bin"
+
+
+def read_enrolled_ids_from_file(faces_path: Path) -> set[str]:
+    """零 NPU 开销快速解析 MaixPy `faces.bin` 中已录入的员工工号集合（格式：<label>\\0 + uint16_le(dim) + dim*float32）。"""
+    p = Path(faces_path)
+    if not p.is_file():
+        return set()
+    try:
+        data = p.read_bytes()
+    except OSError:
+        return set()
+    if not data:
+        return set()
+    ids: set[str] = set()
+    pos = 0
+    total = len(data)
+    while pos < total:
+        nul = data.find(b"\x00", pos)
+        if nul <= pos or nul + 3 > total:
+            break
+        try:
+            label = data[pos:nul].decode("utf-8").strip()
+        except UnicodeDecodeError:
+            break
+        dim = struct.unpack_from("<H", data, nul + 1)[0]
+        feat_bytes = dim * 4
+        nxt = nul + 3 + feat_bytes
+        if not (1 <= dim <= 4096) or nxt > total:
+            break
+        if label and label.lower() != "unknown":
+            ids.add(label)
+        pos = nxt
+    return ids
 
 
 def evaluate_face_attendance(
@@ -287,7 +321,8 @@ class BoardFaceRecognizer:
         self.available: bool = (
             Path(self.detect_model).is_file() and Path(self.feature_model).is_file()
         )
-        self._enrolled: set[str] = set()
+        # 启动时零 NPU 开销从 faces.bin 预读已录入工号，避免未进打卡页前网页端误显示“未录人脸”
+        self._enrolled: set[str] = read_enrolled_ids_from_file(self.faces_path)
 
     @property
     def is_loaded(self) -> bool:
