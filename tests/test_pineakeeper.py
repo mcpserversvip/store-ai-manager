@@ -763,13 +763,14 @@ class PineaKeeperTests(unittest.TestCase):
         )
         cfg = pineakeeper.build_headless_o5_config(port=8123, vendor_dir=fake_vendor)
         tool_names = {t["name"] for t in cfg["tools"]["custom"]["http"]}
-        for name in ("set_web_service", "set_patrol_mode", "open_attendance", "confirm_attendance"):
+        for name in ("set_web_service", "set_patrol_mode", "open_attendance", "confirm_attendance", "go_home"):
             self.assertIn(name, tool_names)
         prompt = cfg["foreground"]["taskPrompt"]
         self.assertIn("set_web_service", prompt)
         self.assertIn("set_patrol_mode", prompt)
         self.assertIn("open_attendance", prompt)
         self.assertIn("confirm_attendance", prompt)
+        self.assertIn("go_home", prompt)
 
         # 2. 通过本地 HTTP 工具服务验证网页开关、闭店值守刷脸关闭、语音开启与确认人脸打卡全链路
         web_running = [False]
@@ -813,6 +814,12 @@ class PineaKeeperTests(unittest.TestCase):
                 return {"ok": True, "recorded": True, "answer": out["message"]}
             return {"ok": False, "recorded": False, "reason": out["result"].get("reason"), "answer": out["message"]}
 
+        def hook_go_home(args: dict) -> dict:
+            if self.state.page == "patrol" and self.state.has_any_enrolled_faces():
+                return hook_patrol({"action": "close"})
+            self.state.page = "home"
+            return {"ok": True, "page": "home", "answer": "已返回主页。"}
+
         srv = pineakeeper.make_observable_lab_server(
             self.db_path,
             port=0,
@@ -822,6 +829,7 @@ class PineaKeeperTests(unittest.TestCase):
                 "set_patrol_mode": hook_patrol,
                 "open_attendance": hook_open_att,
                 "confirm_attendance": hook_confirm_att,
+                "go_home": hook_go_home,
             },
         )
         port = srv.server_address[1]
@@ -873,6 +881,21 @@ class PineaKeeperTests(unittest.TestCase):
             a_ok = post("/tools/confirm_attendance", {"direction": "in"})
             self.assertTrue(a_ok["ok"] and a_ok["recorded"])
             self.assertEqual(self.state.metrics["clocked_in"], 1)
+            self.assertEqual(self.state.page, "home")
+
+            # 语音返回主页：普通子页直接回主页；闭店值守下仍强制刷脸验证
+            self.state.page = "stock"
+            gh1 = post("/tools/go_home", {})
+            self.assertTrue(gh1["ok"])
+            self.assertEqual(self.state.page, "home")
+            post("/tools/set_patrol_mode", {"action": "open"})
+            self.state.update_attendance_faces([{"box": (10, 10, 90, 90), "staff_id": None, "score": 0.25, "known": False}])
+            gh_deny = post("/tools/go_home", {})
+            self.assertFalse(gh_deny["ok"])
+            self.assertEqual(self.state.page, "patrol")
+            self.state.update_attendance_faces([{"box": (10, 10, 90, 90), "staff_id": "S001", "score": 0.91, "known": True}])
+            gh_ok = post("/tools/go_home", {})
+            self.assertTrue(gh_ok["ok"])
             self.assertEqual(self.state.page, "home")
         finally:
             srv.shutdown()

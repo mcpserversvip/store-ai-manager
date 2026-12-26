@@ -103,6 +103,7 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "【网页工作台控制】店长说「打开网页」「开启网页服务」「关掉网页」「关闭网页服务」「查网页口令」时，调用 set_web_service(action='open'|'close'|'status')；开启后清晰播报6位口令与网址。"
         "【闭店值守控制（关闭须刷脸）】店长说「打开闭店值守」「开启夜间值守」「进入闭店模式」时，调用 set_patrol_mode(action='open')；店长说「关闭闭店值守」「解除闭店值守」「退出闭店」「关掉值守」时，必须调用 set_patrol_mode(action='close') 触发端侧员工人脸识别验证，绝不可未经工具核验就口头答应关闭。"
         "【实时人脸打卡】员工说「我要打卡」「打开人脸打卡」「准备签到」「准备签退」时调用 open_attendance；员工说「确认签到」「确认打卡」「确认签退」「帮我签到/签退」时调用 confirm_attendance(direction='in'|'out') 完成端侧人脸核验与落库；仅当用户明确说「模拟签到/模拟签退」演示时才传 sim_mode='sim_in'|'sim_out'，否则绝不伪造时段。"
+        "【返回主页】用户说「返回主页」「回首页」「回到主界面」「退出当前页面」时，调用 go_home 返回主页（若正处于闭店值守，将自动要求员工刷脸验证，绝不绕过安全锁）。"
         "【飞书日报】店长说把今天经营日报或账单汇总发到飞书群时，调用 send_feishu_report（问今天时省略 date 参数）。"
         "【休眠省流】店长说「先休息」「退下」「休眠」「没事了挂吧」时，调用 sleep_voice，简短告别即可。"
         "【工具调用与口播节奏】仅在需要查新数据或执行新操作时调用工具；普通打招呼、闲聊、复述确认或刚查过的数据不要重复调用工具，避免播报中途停顿。"
@@ -424,6 +425,14 @@ def build_headless_o5_config(
             "background": False,
         },
         {
+            "name": "go_home",
+            "description": "让松果掌柜屏幕返回主页并释放当前子页相机/补光资源；若正处于闭店值守模式，将自动触发员工人脸核验解除。",
+            "url": f"{base_url}/tools/go_home",
+            "parameters": {"type": "object", "properties": {}},
+            "foreground": True,
+            "background": False,
+        },
+        {
             "name": "sleep_voice",
             "description": "当店长说先休息、退下、休眠、没事了挂吧时调用，回复告别语后自动断连进入离线省流待唤醒模式。",
             "url": f"{base_url}/tools/sleep_voice",
@@ -610,6 +619,7 @@ CHESTNUT_ROUTES = {
     "/tools/set_patrol_mode",
     "/tools/open_attendance",
     "/tools/confirm_attendance",
+    "/tools/go_home",
     "/tools/sleep_voice",
 }
 
@@ -746,6 +756,7 @@ def make_observable_lab_server(
                 "/tools/set_patrol_mode",
                 "/tools/open_attendance",
                 "/tools/confirm_attendance",
+                "/tools/go_home",
             ):
                 hook_key = path.removeprefix("/tools/")
                 hook = (runtime_hooks or {}).get(hook_key)
@@ -1266,6 +1277,7 @@ def run_app(
                 "/tools/set_patrol_mode",
                 "/tools/open_attendance",
                 "/tools/confirm_attendance",
+                "/tools/go_home",
             ):
                 if ans:
                     state.on_voice_event(route, ans)
@@ -2063,12 +2075,35 @@ def run_app(
                 "answer": f"{action_zh}拦截：未检测到单人正脸，请单人正对镜头后再说确认{action_zh}。",
             }
 
+        def _hook_go_home(args: dict) -> dict:
+            if state.page == "patrol":
+                if state.has_any_enrolled_faces():
+                    # 闭店值守下说「返回主页」同样走员工刷脸验证，绝不允许绕过防入侵安全锁
+                    return _hook_set_patrol_mode({"action": "close"})
+                state.patrol_auto_running = False
+                state.patrol_verify_active = False
+                state.page = "home"
+                _on_leave_patrol()
+                state.refresh_metrics()
+                state.set_toast("已关闭闭店值守并返回主页", C_BLUE, duration=2.4)
+                return {"ok": True, "page": "home", "answer": "已退出闭店值守并返回主页。"}
+            if state.page == "home":
+                if state.voice_modal_open:
+                    state.voice_modal_open = False
+                    return {"ok": True, "page": "home", "answer": "已关闭弹窗，当前就在主页。"}
+                return {"ok": True, "page": "home", "answer": "当前已经在主页了。"}
+            _navigate_to_page("home")
+            state.refresh_metrics()
+            state.set_toast("语音已返回松果掌柜主页", C_BLUE, duration=2.0)
+            return {"ok": True, "page": "home", "answer": "已返回主页。"}
+
         runtime_hooks.update(
             {
                 "set_web_service": _hook_set_web_service,
                 "set_patrol_mode": _hook_set_patrol_mode,
                 "open_attendance": _hook_open_attendance,
                 "confirm_attendance": _hook_confirm_attendance,
+                "go_home": _hook_go_home,
             }
         )
 
