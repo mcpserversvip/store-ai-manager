@@ -1830,8 +1830,9 @@ class PineaKeeperState:
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
             cb = self.callbacks.get("toggle_voice")
             if cb:
-                new_state = cb()
-                self.voice_state = str(new_state)
+                new_state = str(cb())
+                if not (new_state == "starting" and self.voice_state == "online"):
+                    self.voice_state = new_state
             else:
                 self.voice_state = "paused" if self.voice_state == "online" else "online"
             if self.voice_state in ("online", "starting"):

@@ -1436,6 +1436,30 @@ def render_frame(
     return image_mod.from_bytes(SCREEN_W, SCREEN_H, image_mod.Format.FMT_RGB888, pil_im.tobytes())
 
 
+def should_auto_sleep_o5(
+    *,
+    wake_enabled: bool,
+    idle_limit_sec: int,
+    voice_state: str,
+    idle_elapsed_sec: float,
+    page: str,
+    has_active_draft: bool,
+) -> tuple[bool, int]:
+    """判定当前处于活跃态的 O5 语音是否应自动切回离线待唤醒省流模式。
+
+    规则：
+    1. 只要开启唤醒模式且 idle_limit_sec > 0，且 O5 处于 online 或 starting（避免连网异常/状态竞争卡死）；
+    2. 无待核草稿、或已不在拍单核对页时，静默满 idle_limit_sec 立即切回待唤醒；
+    3. 正在拍单核对页且有未过期的待核草稿时，给予 max(idle_limit_sec, 90) 秒宽限期，超时后同样自动省流休眠（草稿继续保留在屏上可点触确认，绝不永久锁死 O5 烧 Token）。
+    """
+    if not wake_enabled or int(idle_limit_sec or 0) <= 0:
+        return False, 0
+    if voice_state not in ("online", "starting"):
+        return False, 0
+    eff = max(int(idle_limit_sec), 90) if (has_active_draft and page == "receipt") else int(idle_limit_sec)
+    return float(idle_elapsed_sec) >= float(eff), eff
+
+
 def run_app(
     *,
     db_path: Path = DEFAULT_DB,
@@ -3345,7 +3369,23 @@ def run_app(
                     if state.receipt_idle_modal_open:
                         state.dismiss_receipt_idle_modal()
 
-                # 2.2 语音省流自动休眠检查（口令休眠 或 静默超时自动回离线待唤醒，有待核草稿时绝不误断）
+                # 2.2 语音省流自动休眠检查（先自动清理已过期待核草稿，杜绝内存中过期草稿永久锁死自动休眠）
+                if state.stall_drafts_list:
+                    cur_dt = state.now_dt()
+                    has_expired = False
+                    for _dr in state.stall_drafts_list:
+                        exp_s = _dr.get("expires_at")
+                        if exp_s:
+                            try:
+                                if cur_dt > datetime.fromisoformat(str(exp_s)):
+                                    has_expired = True
+                                    break
+                            except ValueError:
+                                pass
+                    if has_expired:
+                        state._reload_pending_receipts()
+                        state.refresh_metrics(force=True)
+
                 if voice.is_active():
                     req_at = sleep_requested_at[0]
                     idle_limit = int(wake_cfg_box["cfg"].get("idle_sleep_sec") or 0)
@@ -3356,22 +3396,25 @@ def run_app(
                                 voice.stop()
                                 _enter_standby_locked(update_ticker=True)
                                 state.set_toast(f"已进入省流待命（喊「{state.wake_primary_phrase}」即醒）", C_BLUE, duration=2.6)
-                    elif (
-                        wake_on
-                        and idle_limit > 0
-                        and state.voice_state == "online"
-                        and not state.stall_drafts_list
-                        and (now - voice_activity_at[0]) >= idle_limit
-                    ):
-                        with voice_mode_lock:
-                            if voice.is_active():
-                                voice.stop()
-                                _enter_standby_locked(update_ticker=True)
-                                state.set_toast(
-                                    f"静默 {idle_limit} 秒已自动省流休眠，喊「{state.wake_primary_phrase}」即醒",
-                                    C_BLUE,
-                                    duration=3.0,
-                                )
+                    else:
+                        do_sleep, eff_idle = should_auto_sleep_o5(
+                            wake_enabled=wake_on,
+                            idle_limit_sec=idle_limit,
+                            voice_state=state.voice_state,
+                            idle_elapsed_sec=(now - voice_activity_at[0]),
+                            page=state.page,
+                            has_active_draft=bool(state.stall_drafts_list),
+                        )
+                        if do_sleep:
+                            with voice_mode_lock:
+                                if voice.is_active():
+                                    voice.stop()
+                                    _enter_standby_locked(update_ticker=True)
+                                    state.set_toast(
+                                        f"静默 {eff_idle} 秒已自动省流休眠，喊「{state.wake_primary_phrase}」即醒",
+                                        C_BLUE,
+                                        duration=3.0,
+                                    )
 
             # 2.5 六轴 IMU 轮询（~10Hz）：俯拍切拍单 / 稳拍提示 / 闭店防搬动触发 MiniCPM-V
             if imu_reader.available and (now - last_imu_at) >= 0.10:

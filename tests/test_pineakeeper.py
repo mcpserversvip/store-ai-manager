@@ -1294,6 +1294,63 @@ class PineaKeeperTests(unittest.TestCase):
         cfg = pineakeeper.build_headless_o5_config(port=8001, vendor_dir=fake_vendor)
         self.assertIn("edit_draft_line", {t["name"] for t in cfg["tools"]["custom"]["http"]})
 
+    def test_o5_auto_sleep_does_not_get_stuck_by_draft_or_starting_state(self):
+        """验证 O5 静默自动切回待唤醒：普通页 60s 即休眠；拍单核对页有待核草稿给 90s 宽限后照样休眠；starting 卡死也能休眠。"""
+        # 1. 主页无草稿：59s 不休眠，60s 立即切回待唤醒
+        self.assertEqual(
+            pineakeeper.should_auto_sleep_o5(
+                wake_enabled=True, idle_limit_sec=60, voice_state="online",
+                idle_elapsed_sec=59.0, page="home", has_active_draft=False,
+            ),
+            (False, 60),
+        )
+        self.assertEqual(
+            pineakeeper.should_auto_sleep_o5(
+                wake_enabled=True, idle_limit_sec=60, voice_state="online",
+                idle_elapsed_sec=60.0, page="home", has_active_draft=False,
+            ),
+            (True, 60),
+        )
+        # 2. 即使有未确认草稿，离开拍单页回到主页后 60s 照样休眠
+        self.assertEqual(
+            pineakeeper.should_auto_sleep_o5(
+                wake_enabled=True, idle_limit_sec=60, voice_state="online",
+                idle_elapsed_sec=60.0, page="home", has_active_draft=True,
+            ),
+            (True, 60),
+        )
+        # 3. 留在拍单核对页且有未过期草稿时宽限至 90s，超过 90s 同样自动休眠，不再永久烧 Token
+        self.assertEqual(
+            pineakeeper.should_auto_sleep_o5(
+                wake_enabled=True, idle_limit_sec=60, voice_state="online",
+                idle_elapsed_sec=75.0, page="receipt", has_active_draft=True,
+            ),
+            (False, 90),
+        )
+        self.assertEqual(
+            pineakeeper.should_auto_sleep_o5(
+                wake_enabled=True, idle_limit_sec=60, voice_state="online",
+                idle_elapsed_sec=90.0, page="receipt", has_active_draft=True,
+            ),
+            (True, 90),
+        )
+        # 4. O5 处于 starting 状态（网络慢/状态竞争）超时同样自动回收切回待唤醒
+        self.assertEqual(
+            pineakeeper.should_auto_sleep_o5(
+                wake_enabled=True, idle_limit_sec=60, voice_state="starting",
+                idle_elapsed_sec=61.0, page="home", has_active_draft=False,
+            ),
+            (True, 60),
+        )
+        # 5. 关闭唤醒省流模式或 idle_limit=0 时不自动休眠
+        self.assertEqual(
+            pineakeeper.should_auto_sleep_o5(
+                wake_enabled=False, idle_limit_sec=60, voice_state="online",
+                idle_elapsed_sec=300.0, page="home", has_active_draft=False,
+            ),
+            (False, 0),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
