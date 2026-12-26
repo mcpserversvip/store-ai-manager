@@ -327,18 +327,25 @@ def detect_lan_ip() -> str:
     return "127.0.0.1"
 
 
-# ── 双轨鉴权管理（扫码自动登录 + 6 位一次性3分钟口令 + 防爆破）──────────
+# ── 双轨鉴权管理（扫码自动登录 + 6 位一次性3分钟口令 + 30分钟闲置过期 + 防爆破）──────────
 class WebAuthManager:
-    """管理设备屏幕 6 位一次性动态口令（3 分钟有效）、扫码免输令牌与 HttpOnly 会话。"""
+    """管理设备屏幕 6 位一次性动态口令（3 分钟有效）、扫码免输令牌与 30 分钟无操作自动过期会话。"""
 
     COOKIE_NAME = "pk_session"
     MAX_FAILS = 5
     LOCK_SECONDS = 60.0
     PIN_TTL_SECONDS = 180.0
+    SESSION_IDLE_TIMEOUT_SECONDS = 1800.0
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic):
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        session_idle_timeout: float = SESSION_IDLE_TIMEOUT_SECONDS,
+    ):
         self._lock = threading.Lock()
         self._clock = clock
+        self.session_idle_timeout = max(1.0, float(session_idle_timeout))
         self.pin: str = ""
         self.qr_token: str = ""
         self._sessions: dict[str, float] = {}
@@ -348,6 +355,12 @@ class WebAuthManager:
         self._pin_used: bool = False
         self._pin_used_at: float = 0.0
         self.rotate()
+
+    def _prune_expired_sessions_locked(self, now: float) -> None:
+        cutoff = now - self.session_idle_timeout
+        expired = [sid for sid, last_at in self._sessions.items() if last_at <= cutoff]
+        for sid in expired:
+            self._sessions.pop(sid, None)
 
     def rotate(self) -> tuple[str, str]:
         """轮换 6 位一次性口令与扫码令牌，并立即踢出全部已登录会话。"""
@@ -396,7 +409,9 @@ class WebAuthManager:
             self._sessions.clear()
 
     def active_sessions(self) -> int:
+        now = self._clock()
         with self._lock:
+            self._prune_expired_sessions_locked(now)
             return len(self._sessions)
 
     def login_with_pin(self, raw_pin: str) -> tuple[bool, str]:
@@ -427,18 +442,26 @@ class WebAuthManager:
 
     def login_with_token(self, token: str) -> Optional[str]:
         tok = str(token or "").strip()
+        now = self._clock()
         with self._lock:
+            self._prune_expired_sessions_locked(now)
             if tok and secrets.compare_digest(tok, self.qr_token):
                 sid = secrets.token_urlsafe(24)
-                self._sessions[sid] = self._clock()
+                self._sessions[sid] = now
                 return sid
             return None
 
-    def is_valid_session(self, sid: Optional[str]) -> bool:
+    def is_valid_session(self, sid: Optional[str], *, touch: bool = True) -> bool:
         if not sid:
             return False
+        now = self._clock()
         with self._lock:
-            return sid in self._sessions
+            self._prune_expired_sessions_locked(now)
+            if sid not in self._sessions:
+                return False
+            if touch:
+                self._sessions[sid] = now
+            return True
 
     def logout(self, sid: Optional[str]) -> None:
         if not sid:
@@ -696,12 +719,16 @@ _LOGIN_HTML = """<!doctype html>
       <button type="submit">登录工作台</button>
     </form>
     <div id="err" class="err" role="alert"></div>
-    <p class="tip">安全说明：6 位电脑登录口令为<strong>一次性</strong>且 <strong>3 分钟内有效</strong>；使用一次或超期即自动作废，请在松果 CAM 点击【换新口令】刷新。手机端也可直接扫码免输口令进入。</p>
+    <p class="tip">安全说明：6 位电脑登录口令为<strong>一次性</strong>且 <strong>3 分钟内有效</strong>；登录后默认 <strong>30 分钟无操作自动过期</strong>，过期或口令失效后请在松果 CAM 点击【换新口令】重新生成并登录。手机端也可直接扫码免输口令进入。</p>
   </main>
   <script>
     const form = document.getElementById('login-form');
     const pinEl = document.getElementById('pin');
     const errEl = document.getElementById('err');
+    if (new URLSearchParams(location.search).get('expired') === '1') {
+      errEl.textContent = '登录会话已超时（超过 30 分钟未使用）或已失效，请在松果 CAM 获取新口令重新登录';
+      errEl.style.display = 'block';
+    }
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       errEl.style.display = 'none';
@@ -1317,11 +1344,21 @@ function bagPill(color){
 }
 async function api(url, opts={}){
   const resp = await fetch(url, opts);
-  if (resp.status === 401){ location.replace('/'); throw new Error('未登录'); }
+  if (resp.status === 401){ location.replace('/?expired=1'); throw new Error('登录已过期，请重新认证'); }
   const data = await resp.json().catch(()=>({}));
   if (!resp.ok) throw new Error(data.error || ('请求失败 ' + resp.status));
   return data;
 }
+// 30 分钟前端闲置自动锁屏退出（与后端 30 分钟会话超时双重保障）
+(function(){
+  const IDLE_MS = 30 * 60 * 1000;
+  let lastAct = Date.now();
+  const mark = () => { lastAct = Date.now(); };
+  ['pointerdown','keydown','input','scroll','touchstart'].forEach(ev => window.addEventListener(ev, mark, {passive:true}));
+  setInterval(() => {
+    if (Date.now() - lastAct >= IDLE_MS){ location.replace('/?expired=1'); }
+  }, 30000);
+})();
 
 // Fallback for closedby="any" where unsupported (modern-web-guidance: dialog)
 if (!('closedBy' in HTMLDialogElement.prototype)){
@@ -2153,8 +2190,13 @@ def make_web_console_server(
             m = jar.get(WebAuthManager.COOKIE_NAME)
             return m.value if m else None
 
-        def _is_authed(self) -> bool:
-            return auth.is_valid_session(self._session_id())
+        def _is_authed(self, *, touch: bool = True) -> bool:
+            return auth.is_valid_session(self._session_id(), touch=touch)
+
+        def _clear_cookie_header(self) -> dict[str, str]:
+            return {
+                "Set-Cookie": f"{WebAuthManager.COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+            }
 
         def _send_bytes(
             self,
@@ -2218,21 +2260,33 @@ def make_web_console_server(
 
             # 2. 主页（未登录展示 6 位口令登录页，已登录展示工作台）
             if path == "/":
-                html = _APP_HTML if self._is_authed() else _LOGIN_HTML
-                self._send_bytes(200, html.encode("utf-8"), "text/html; charset=utf-8")
+                if self._is_authed():
+                    self._send_bytes(200, _APP_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                else:
+                    extra = self._clear_cookie_header() if self._session_id() else None
+                    self._send_bytes(200, _LOGIN_HTML.encode("utf-8"), "text/html; charset=utf-8", extra)
                 return
 
             if path == "/api/auth":
-                self._send_json(200, {"authenticated": self._is_authed()})
+                self._send_json(200, {"authenticated": self._is_authed(touch=False)})
                 return
 
-            # 以下全部需要鉴权
-            if not self._is_authed():
+            # 以下全部需要鉴权（/mirror/frame.jpg 不续期闲置计时，防止自动轮询永不过期）
+            need_touch = path not in ("/mirror/frame.jpg", "/mirror/stream.mjpg")
+            if not self._is_authed(touch=need_touch):
+                had_cookie = bool(self._session_id())
                 if path.startswith("/api/"):
-                    self._send_json(401, {"ok": False, "error": "请先扫码或输入松果 CAM 屏幕 6 位口令登录"})
+                    msg = (
+                        "登录已超过 30 分钟未使用或口令已失效，请重新获取新口令登录"
+                        if had_cookie
+                        else "请先扫码或输入松果 CAM 屏幕 6 位口令登录"
+                    )
+                    self._send_json(401, {"ok": False, "expired": had_cookie, "error": msg}, self._clear_cookie_header() if had_cookie else None)
                 else:
                     self.send_response(302)
-                    self.send_header("Location", "/")
+                    self.send_header("Location", "/?expired=1" if had_cookie else "/")
+                    if had_cookie:
+                        self.send_header("Set-Cookie", self._clear_cookie_header()["Set-Cookie"])
                     self.end_headers()
                 return
 
@@ -2346,6 +2400,7 @@ def make_web_console_server(
                 if mirror_buf is None:
                     self._send_json(503, {"ok": False, "error": "画面镜像暂不可用"})
                     return
+                stream_sid = self._session_id()
                 self.send_response(200)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.send_header("Cache-Control", "no-store")
@@ -2355,6 +2410,8 @@ def make_web_console_server(
                 try:
                     self.wfile.write(b"--frame\r\n")
                     while stop_event is None or not stop_event.is_set():
+                        if not auth.is_valid_session(stream_sid, touch=False):
+                            break
                         seq, data = mirror_buf.get_jpeg()
                         now_t = time.monotonic()
                         # 首帧立即推且附带下一个边界，确保 Chrome/Safari 零等待首帧即显示
@@ -2402,7 +2459,16 @@ def make_web_console_server(
                 return
 
             if not self._is_authed():
-                self._send_json(401, {"ok": False, "error": "未登录或口令已失效，请重新扫码或输口令"})
+                had_cookie = bool(self._session_id())
+                self._send_json(
+                    401,
+                    {
+                        "ok": False,
+                        "expired": had_cookie,
+                        "error": "登录已超过 30 分钟未使用或口令已失效，请重新获取新口令登录",
+                    },
+                    self._clear_cookie_header() if had_cookie else None,
+                )
                 return
 
             try:
@@ -2735,5 +2801,6 @@ class WebConsoleController:
             "qr_url": f"{base_url}/?token={self.auth.qr_token}" if running else "",
             "pin": self.auth.pin if running else "",
             "active_sessions": self.auth.active_sessions(),
+            "session_idle_timeout_sec": int(self.auth.session_idle_timeout),
             **ps,
         }

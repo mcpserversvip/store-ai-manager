@@ -130,6 +130,73 @@ class PineaKeeperWebTests(unittest.TestCase):
         ok3_again, _ = auth.login_with_pin(pin3)
         self.assertFalse(ok3_again)
 
+    def test_auth_manager_session_30min_idle_timeout_and_reauth_requires_new_pin(self):
+        now = [1000.0]
+        auth = pineakeeper_web.WebAuthManager(clock=lambda: now[0])
+        self.assertEqual(auth.session_idle_timeout, 1800.0)
+        pin1 = auth.pin
+
+        ok, sid = auth.login_with_pin(pin1)
+        self.assertTrue(ok)
+        self.assertEqual(auth.active_sessions(), 1)
+
+        # 20 分钟内操作一次，滑动续期 30 分钟
+        now[0] += 1200.0
+        self.assertTrue(auth.is_valid_session(sid, touch=True))
+        self.assertEqual(auth.active_sessions(), 1)
+
+        # 再次闲置 25 分钟（1500s < 1800s），非触碰探活不会续期
+        now[0] += 1500.0
+        self.assertTrue(auth.is_valid_session(sid, touch=False))
+
+        # 再过 6 分钟（累计闲置 31 分钟 >= 1800s），会话自动过期，在线人数归零
+        now[0] += 360.0
+        self.assertEqual(auth.active_sessions(), 0)
+        self.assertFalse(auth.is_valid_session(sid))
+
+        # 旧口令已使用失效，必须刷新换新口令重新登录认证
+        ok_old, msg_old = auth.login_with_pin(pin1)
+        self.assertFalse(ok_old)
+        self.assertIn("已使用", msg_old)
+
+        pin2, _ = auth.rotate()
+        ok_new, sid_new = auth.login_with_pin(pin2)
+        self.assertTrue(ok_new)
+        self.assertTrue(auth.is_valid_session(sid_new))
+        self.assertEqual(auth.active_sessions(), 1)
+
+    def test_home_and_web_buttons_reflect_online_user_count(self):
+        state = pineakeeper_ui.PineaKeeperState(self.db_path)
+        renderer = pineakeeper_render.ModernRenderer()
+
+        # 关闭状态显示 网页:关
+        state.page = "home"
+        btn_off = next(b for b in state.current_buttons() if b.id == "go_web")
+        self.assertEqual(btn_off.label, "网页:关")
+
+        # 开启且 0 人在线 -> 网页:0人；2 人在线 -> 网页:2人
+        state.web_status = {
+            "running": True, "host_ip": "192.168.31.13", "port": 8088,
+            "url": "http://192.168.31.13:8088", "qr_url": "http://192.168.31.13:8088/?token=abcd",
+            "pin": "123456", "active_sessions": 0, "pin_state": "active", "pin_remaining_sec": 120,
+        }
+        btn_0 = next(b for b in state.current_buttons() if b.id == "go_web")
+        self.assertEqual(btn_0.label, "网页:0人")
+        self.assertEqual(renderer.render(state).size, (640, 480))
+
+        state.web_status = {**state.web_status, "active_sessions": 2}
+        btn_2 = next(b for b in state.current_buttons() if b.id == "go_web")
+        self.assertEqual(btn_2.label, "网页:2人")
+        self.assertEqual(renderer.render(state).size, (640, 480))
+
+        # 网页控制子页的关闭按钮与刷新按钮也同步显示在线人数
+        state.page = "web"
+        btog = next(b for b in state.current_buttons() if b.id == "web_toggle")
+        bref = next(b for b in state.current_buttons() if b.id == "web_refresh")
+        self.assertIn("2 人", btog.sublabel)
+        self.assertIn("2 人", bref.sublabel)
+        self.assertEqual(renderer.render(state).size, (640, 480))
+
     def test_web_console_e2e_qr_login_crud_export_catalog_and_reset(self):
         changes: list[str] = []
         buf = pineakeeper.ScreenMirrorBuffer()

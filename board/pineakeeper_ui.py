@@ -996,10 +996,11 @@ class PineaKeeperState:
                     Button("close_voice_modal", "关闭弹窗", Rect(200, 348, 240, 48), C_BLUE, C_BLUE_HI, tone="tap"),
                 ]
             web_on = bool(self.web_status.get("running"))
+            web_users = int(self.web_status.get("active_sessions", 0))
             btns.append(
                 Button(
                     "go_web",
-                    "网页:开" if web_on else "网页:关",
+                    f"网页:{web_users}人" if web_on else "网页:关",
                     Rect(254, 10, 112, 46),
                     C_BLUE if web_on else C_SLATE,
                     C_BLUE_HI if web_on else C_SLATE_HI,
@@ -1191,6 +1192,7 @@ class PineaKeeperState:
             ])
         elif self.page == "web":
             web_on = bool(self.web_status.get("running"))
+            web_users = int(self.web_status.get("active_sessions", 0))
             btns.extend([
                 Button(
                     "web_toggle",
@@ -1198,7 +1200,7 @@ class PineaKeeperState:
                     Rect(428, 82, 198, 118),
                     C_RED if web_on else C_GREEN,
                     C_RED_HI if web_on else C_GREEN_HI,
-                    "立即停止端口" if web_on else "生成二维码与口令",
+                    f"在线 {web_users} 人 · 立即停止" if web_on else "生成二维码与口令",
                     tone="confirm",
                 ),
                 Button(
@@ -1217,7 +1219,7 @@ class PineaKeeperState:
                     Rect(428, 338, 198, 110),
                     C_BLUE,
                     C_BLUE_HI,
-                    f"已连 {int(self.web_status.get('active_sessions', 0))} 台设备",
+                    f"当前在线 {web_users} 人",
                     tone="tap",
                 ),
             ])

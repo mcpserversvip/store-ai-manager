@@ -488,16 +488,17 @@ class ModernRenderer:
 
         if btn.id == "go_web":
             is_on = bool(state.web_status.get("running"))
-            bg = SKY_SOFT if is_on else SURFACE
-            fg = SKY_DARK if is_on else INK_SUB
-            out_col = SKY if (pressed or is_on) else BORDER
+            n_online = int(state.web_status.get("active_sessions", 0))
+            bg = (EMERALD_SOFT if n_online > 0 else SKY_SOFT) if is_on else SURFACE
+            fg = (EMERALD_DARK if n_online > 0 else SKY_DARK) if is_on else INK_SUB
+            out_col = (EMERALD if n_online > 0 else SKY) if (pressed or is_on) else BORDER
             if pressed:
-                bg = (219, 234, 254) if is_on else SLATE_SOFT
+                bg = ((209, 250, 229) if n_online > 0 else (219, 234, 254)) if is_on else SLATE_SOFT
             draw.rounded_rectangle(box, radius=rad, fill=bg, outline=out_col, width=2 if pressed else 1)
-            _draw_icon(draw, "globe", r.x + 20, r.y + dy + r.h // 2, fg, size=18)
-            f = self.fonts.get(14)
-            lbl = "网页已开" if is_on else "网页端"
-            draw.text((r.x + 34, r.y + dy + (r.h - f.size) // 2 - 1), lbl, font=f, fill=fg)
+            _draw_icon(draw, "globe", r.x + 19, r.y + dy + r.h // 2, fg, size=18)
+            f = self.fonts.get(13 if (is_on and n_online >= 10) else 14)
+            lbl = f"网页·{n_online}人" if is_on else "网页端"
+            draw.text((r.x + 33, r.y + dy + (r.h - f.size) // 2 - 1), lbl, font=f, fill=fg)
             return
 
         if btn.id == "toggle_voice":
@@ -1485,7 +1486,7 @@ class ModernRenderer:
         draw.text((32, 82), "网页工作台已开启", font=self.fonts.get(18), fill=INK)
         _draw_pill(
             draw, 196, 83,
-            f"在线 {int(ws.get('active_sessions', 0))} 台",
+            f"在线 {int(ws.get('active_sessions', 0))} 人",
             self.fonts.get(12), bg=EMERALD_SOFT, fg=EMERALD_DARK, dot_color=EMERALD, h=22,
         )
         draw.line((30, 114, 398, 114), fill=BORDER, width=1)
