@@ -487,13 +487,15 @@ def query_ledger_rows(
     kind: Optional[str] = None,
     variety: Optional[str] = None,
     grade: Optional[str] = None,
+    region: Optional[str] = None,
     q: Optional[str] = None,
     limit: int = 300,
 ) -> list[dict]:
     sql = """
         SELECT move_id, draft_id, line_no, biz_date, kind, variety_name, grade,
                bag_color, delta_base_qty, base_unit, pack_desc, amount_cents,
-               customer, confirmed_by, COALESCE(weather_summary, '') AS weather_summary, created_at
+               customer, COALESCE(region, '') AS region, confirmed_by,
+               COALESCE(weather_summary, '') AS weather_summary, created_at
         FROM stall_stock_ledger
         WHERE 1=1
     """
@@ -521,10 +523,17 @@ def query_ledger_rows(
         else:
             sql += " AND grade = ?"
             params.append(g_val)
+    if region is not None and str(region).strip() != "":
+        r_val = str(region).strip()
+        if r_val == "__NONE__":
+            sql += " AND COALESCE(region, '') = ''"
+        else:
+            sql += " AND COALESCE(region, '') = ?"
+            params.append(r_val)
     if q and q.strip():
         like = f"%{q.strip()}%"
-        sql += " AND (variety_name LIKE ? OR COALESCE(customer,'') LIKE ? OR COALESCE(grade,'') LIKE ? OR COALESCE(bag_color,'') LIKE ? OR COALESCE(weather_summary,'') LIKE ?)"
-        params.extend([like, like, like, like, like])
+        sql += " AND (variety_name LIKE ? OR COALESCE(customer,'') LIKE ? OR COALESCE(region,'') LIKE ? OR COALESCE(grade,'') LIKE ? OR COALESCE(bag_color,'') LIKE ? OR COALESCE(weather_summary,'') LIKE ?)"
+        params.extend([like, like, like, like, like, like])
     sql += " ORDER BY biz_date DESC, move_id DESC LIMIT ?"
     params.append(int(limit))
     with closing(_open_ro_conn(db_path)) as conn:
@@ -542,7 +551,7 @@ def build_ledger_csv(rows: list[dict]) -> bytes:
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow([
-        "日期", "记录时间", "类型", "客户", "板栗品种", "规格", "口袋颜色",
+        "日期", "记录时间", "类型", "地区", "客户", "板栗品种", "规格", "口袋颜色",
         "包装与换算", "库存变动", "基准单位", "金额(元)", "确认方式", "当时天气", "草稿编号",
     ])
     confirm_map = {
@@ -556,6 +565,7 @@ def build_ledger_csv(rows: list[dict]) -> bytes:
             r.get("biz_date", ""),
             r.get("created_at", ""),
             "库房取货" if r.get("kind") == "pickup" else "销售出货",
+            r.get("region") or "",
             r.get("customer") or "",
             r.get("variety_name", ""),
             r.get("grade") or "",
@@ -977,6 +987,10 @@ _APP_HTML = r"""<!doctype html>
           <option value="sale">仅销售出货</option>
           <option value="pickup">仅库房取货</option>
         </select>
+        <select id="ledger-region" aria-label="按地区筛选">
+          <option value="">全部地区</option>
+          <option value="__NONE__">未填地区</option>
+        </select>
         <select id="ledger-variety" aria-label="按品种筛选">
           <option value="">全部品种</option>
         </select>
@@ -987,7 +1001,7 @@ _APP_HTML = r"""<!doctype html>
           <option value="小标">小标</option>
           <option value="__NONE__">未分标</option>
         </select>
-        <input id="ledger-q" type="search" placeholder="搜客户/品种/袋色/天气">
+        <input id="ledger-q" type="search" placeholder="搜地区/客户/品种/袋色/天气">
         <button type="button" class="btn-sm" id="ledger-reset-filter-btn">重置筛选</button>
         <span id="ledger-summary-pill" class="pill pill-brand" style="margin-left:auto;">共 0 条</span>
       </div>
@@ -995,7 +1009,7 @@ _APP_HTML = r"""<!doctype html>
         <table>
           <caption id="ledger-cap" class="sr-only">板栗档口进销存流水明细</caption>
           <thead>
-            <tr><th>日期 / 单号</th><th>类型</th><th>客户</th><th>品种与规格</th><th>包装换算</th><th>库存变动</th><th>金额(元)</th><th>当时天气</th><th>确认方式</th><th>操作</th></tr>
+            <tr><th>日期 / 单号</th><th>类型</th><th>地区</th><th>客户</th><th>品种与规格</th><th>包装换算</th><th>库存变动</th><th>金额(元)</th><th>当时天气</th><th>确认方式</th><th>操作</th></tr>
           </thead>
           <tbody id="ledger-tbody"></tbody>
         </table>
@@ -1017,6 +1031,7 @@ _APP_HTML = r"""<!doctype html>
       <form id="manual-form">
         <div class="grid-form">
           <div class="field"><label for="m-kind">单据类型</label><select id="m-kind"><option value="sale">销售出货单</option><option value="pickup">库房取货单 (1B)</option></select></div>
+          <div class="field"><label for="m-region">地区（销售选填）</label><input id="m-region" list="lg-region-dl" placeholder="如：内江 / 唐山"></div>
           <div class="field"><label for="m-customer">客户（销售选填）</label><input id="m-customer" placeholder="如：老王"></div>
           <div class="field"><label for="m-variety">板栗品种</label><select id="m-variety"></select></div>
           <div class="field"><label for="m-grade">规格等级</label><select id="m-grade"><option value="">不区分</option><option value="大标">大标</option><option value="中标">中标</option><option value="小标">小标</option></select></div>
@@ -1277,6 +1292,7 @@ _APP_HTML = r"""<!doctype html>
   <form id="edit-draft-form">
     <input type="hidden" id="ed-id">
     <div class="grid-form">
+      <div class="field"><label for="ed-region">地区（选填）</label><input id="ed-region" list="lg-region-dl" placeholder="如：内江 / 唐山"></div>
       <div class="field"><label for="ed-customer">客户</label><input id="ed-customer"></div>
       <div class="field"><label for="ed-variety">品种</label><input id="ed-variety" required></div>
       <div class="field"><label for="ed-grade">规格</label><select id="ed-grade"><option value="">不区分</option><option value="大标">大标</option><option value="中标">中标</option><option value="小标">小标</option></select></div>
@@ -1372,6 +1388,7 @@ _APP_HTML = r"""<!doctype html>
     <div class="grid-form">
       <div class="field"><label for="lg-date">业务日期</label><input id="lg-date" type="date" required></div>
       <div class="field"><label for="lg-kind">流水类型</label><select id="lg-kind"><option value="sale">销售出货</option><option value="pickup">库房取货 (1B)</option></select></div>
+      <div class="field"><label for="lg-region">地区（选填）</label><input id="lg-region" list="lg-region-dl" placeholder="如：内江 / 唐山 / 承德"><datalist id="lg-region-dl"></datalist></div>
       <div class="field"><label for="lg-customer">客户（选填）</label><input id="lg-customer" placeholder="如：李三哥 / 老王"></div>
       <div class="field"><label for="lg-variety">品种名称</label><input id="lg-variety" list="lg-variety-dl" required placeholder="如：迁西板栗 / 勾七板栗"><datalist id="lg-variety-dl"></datalist></div>
       <div class="field"><label for="lg-grade">规格等级</label><select id="lg-grade"><option value="">未分标</option><option value="大标">大标</option><option value="中标">中标</option><option value="小标">小标</option></select></div>
@@ -1498,6 +1515,7 @@ function buildLedgerQuery(){
   const df = document.getElementById('ledger-date-from')?.value || '';
   const dt = document.getElementById('ledger-date-to')?.value || '';
   const k = document.getElementById('ledger-kind')?.value || '';
+  const r = document.getElementById('ledger-region')?.value || '';
   const v = document.getElementById('ledger-variety')?.value || '';
   const g = document.getElementById('ledger-grade')?.value || '';
   const q = (document.getElementById('ledger-q')?.value || '').trim();
@@ -1505,6 +1523,7 @@ function buildLedgerQuery(){
   if (df) p.set('date_from', df);
   if (dt) p.set('date_to', dt);
   if (k) p.set('kind', k);
+  if (r) p.set('region', r);
   if (v) p.set('variety', v);
   if (g) p.set('grade', g);
   if (q) p.set('q', q);
@@ -1593,6 +1612,17 @@ async function loadLedger(){
   const res = await api('/api/ledger' + (qs ? ('?' + qs) : ''));
   state.ledgerRows = res.rows || [];
 
+  // 动态同步地区下拉列表与自动补全
+  const rSel = document.getElementById('ledger-region');
+  const rDl = document.getElementById('lg-region-dl');
+  const prevR = rSel ? rSel.value : '';
+  const rArr = (res.regions || []).filter(Boolean);
+  if (rSel){
+    rSel.innerHTML = '<option value="">全部地区</option>' + rArr.map(rg => `<option value="${esc(rg)}">${esc(rg)}</option>`).join('') + '<option value="__NONE__">未填地区</option>';
+    if (prevR && (prevR === '__NONE__' || rArr.includes(prevR))) rSel.value = prevR;
+  }
+  if (rDl) rDl.innerHTML = rArr.map(rg => `<option value="${esc(rg)}"></option>`).join('');
+
   // 动态同步品种下拉列表（词典预设 + 历史流水中出现过的品种）
   const vSel = document.getElementById('ledger-variety');
   const vDl = document.getElementById('lg-variety-dl');
@@ -1610,13 +1640,14 @@ async function loadLedger(){
 
   const tb = document.getElementById('ledger-tbody');
   if (!state.ledgerRows.length){
-    tb.innerHTML = '<tr><td colspan="10" class="empty">当前筛选条件下暂无流水记录</td></tr>';
+    tb.innerHTML = '<tr><td colspan="11" class="empty">当前筛选条件下暂无流水记录</td></tr>';
     return;
   }
   const cmap = {voice_2step:'语音确认',touch:'触屏确认',web:'网页确认',cli:'命令行'};
   tb.innerHTML = state.ledgerRows.map(r => `<tr>
     <th scope="row">${esc(r.biz_date || (r.created_at||'').slice(0,10))} <small style="color:var(--sub)">${esc((r.created_at||'').slice(11,16))} #${r.move_id}</small></th>
     <td data-label="类型"><span class="pill ${r.kind==='pickup'?'pill-sky':'pill-green'}">${r.kind==='pickup'?'库房取货':'销售出货'}</span></td>
+    <td data-label="地区">${r.region ? `<span class="pill pill-sky">${esc(r.region)}</span>` : '<span style="color:var(--sub)">—</span>'}</td>
     <td data-label="客户">${esc(r.customer||'—')}</td>
     <td data-label="品种规格">${esc(r.variety_name)}${r.grade?' ('+esc(r.grade)+')':''} ${bagPill(r.bag_color)}</td>
     <td data-label="包装换算">${esc(r.pack_desc)}</td>
@@ -1638,6 +1669,7 @@ async function loadLedger(){
     document.getElementById('lg-move-id').value = String(row.move_id);
     document.getElementById('lg-date').value = row.biz_date || todayISO();
     document.getElementById('lg-kind').value = row.kind || 'sale';
+    document.getElementById('lg-region').value = row.region || '';
     document.getElementById('lg-customer').value = row.customer || '';
     document.getElementById('lg-variety').value = row.variety_name || '';
     document.getElementById('lg-grade').value = row.grade || '';
@@ -1672,10 +1704,11 @@ async function loadDrafts(){
   }
   box.innerHTML = state.drafts.map(dr => {
     const warns = (dr.warnings||[]).length ? `<div class="draft-warn">异常提示：${esc(dr.warnings.join('；'))}</div>` : '';
-    const linesHtml = (dr.lines||[]).map((ln, idx) => `<div style="font-size:13px;margin:4px 0;"><strong>#${ln.line_no || (idx+1)}</strong> ${ln.customer ? `<span class="pill pill-sky">${esc(ln.customer)}</span> ` : ''}${esc(ln.variety_name)}${ln.grade?'('+esc(ln.grade)+')':''} ${bagPill(ln.bag_color)} — ${ln.pack_unit==='袋'&&ln.bag_weight_jin?`${ln.pack_qty}袋×${ln.bag_weight_jin}斤=${ln.base_qty}斤`:`${ln.base_qty}${esc(ln.base_unit)}`} ${dr.kind==='sale'?`· ¥${(ln.amount_cents/100).toFixed(2)}`:''}</div>`).join('');
+    const linesHtml = (dr.lines||[]).map((ln, idx) => `<div style="font-size:13px;margin:4px 0;"><strong>#${ln.line_no || (idx+1)}</strong> ${ln.region ? `<span class="pill pill-brand">${esc(ln.region)}</span> ` : ''}${ln.customer ? `<span class="pill pill-sky">${esc(ln.customer)}</span> ` : ''}${esc(ln.variety_name)}${ln.grade?'('+esc(ln.grade)+')':''} ${bagPill(ln.bag_color)} — ${ln.pack_unit==='袋'&&ln.bag_weight_jin?`${ln.pack_qty}袋×${ln.bag_weight_jin}斤=${ln.base_qty}斤`:`${ln.base_qty}${esc(ln.base_unit)}`} ${dr.kind==='sale'?`· ¥${(ln.amount_cents/100).toFixed(2)}`:''}</div>`).join('');
+    const partyHead = [dr.region, dr.customer].filter(Boolean).join(' · ');
     return `<div class="draft-card">
       <div class="draft-head">
-        <strong>#${dr.draft_id} · ${dr.kind==='pickup'?'库房取货草稿':'销售待核草稿'}${dr.customer?'（'+esc(dr.customer)+'）':''}</strong>
+        <strong>#${dr.draft_id} · ${dr.kind==='pickup'?'库房取货草稿':'销售待核草稿'}${partyHead?'（'+esc(partyHead)+'）':''}</strong>
         <span class="pill pill-amber">来源：${esc(dr.source)} · v${dr.version}</span>
       </div>
       ${linesHtml}
@@ -1705,7 +1738,8 @@ async function loadDrafts(){
     if (!dr || !dr.lines.length) return;
     const ln = dr.lines[0];
     document.getElementById('ed-id').value = dr.draft_id;
-    document.getElementById('ed-customer').value = dr.customer || '';
+    document.getElementById('ed-region').value = ln.region || dr.region || '';
+    document.getElementById('ed-customer').value = ln.customer || dr.customer || '';
     document.getElementById('ed-variety').value = ln.variety_name || '';
     document.getElementById('ed-grade').value = ln.grade || '';
     document.getElementById('ed-qty').value = ln.pack_qty || ln.base_qty;
@@ -2088,7 +2122,13 @@ document.getElementById('manual-form').addEventListener('submit', async (e) => {
   try{
     const res = await api('/api/drafts', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({kind, customer: document.getElementById('m-customer').value || null, lines:[line], auto_confirm: autoConfirm})
+      body: JSON.stringify({
+        kind,
+        region: document.getElementById('m-region').value.trim() || null,
+        customer: document.getElementById('m-customer').value.trim() || null,
+        lines:[line],
+        auto_confirm: autoConfirm
+      })
     });
     toast(autoConfirm ? '已入账并同步松果 CAM！' : `草稿 #${res.draft.draft_id} 已生成`);
     document.getElementById('m-qty').value = '';
@@ -2114,7 +2154,11 @@ document.getElementById('edit-draft-form').addEventListener('submit', async (e) 
   try{
     await api(`/api/drafts/${id}/update`, {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({customer: document.getElementById('ed-customer').value.trim() || null, lines:[line]})
+      body: JSON.stringify({
+        region: document.getElementById('ed-region').value.trim() || null,
+        customer: document.getElementById('ed-customer').value.trim() || null,
+        lines:[line]
+      })
     });
     document.getElementById('edit-draft-dlg').close();
     toast(`草稿 #${id} 已更新`);
@@ -2285,6 +2329,7 @@ document.getElementById('add-ledger-btn').addEventListener('click', () => {
   document.getElementById('lg-move-id').value = '';
   document.getElementById('lg-date').value = document.getElementById('ledger-date-to').value || dateEl.value || todayISO();
   document.getElementById('lg-kind').value = 'sale';
+  document.getElementById('lg-region').value = '';
   document.getElementById('lg-customer').value = '';
   document.getElementById('lg-variety').value = '';
   document.getElementById('lg-grade').value = '';
@@ -2306,6 +2351,7 @@ document.getElementById('ledger-edit-form').addEventListener('submit', async (e)
   const payload = {
     biz_date: document.getElementById('lg-date').value,
     kind,
+    region: document.getElementById('lg-region').value.trim(),
     customer: document.getElementById('lg-customer').value.trim(),
     variety: document.getElementById('lg-variety').value.trim(),
     grade: document.getElementById('lg-grade').value,
@@ -2368,6 +2414,7 @@ document.getElementById('ledger-reset-filter-btn').addEventListener('click', () 
   document.getElementById('ledger-date-from').value = todayISO();
   document.getElementById('ledger-date-to').value = todayISO();
   document.getElementById('ledger-kind').value = '';
+  document.getElementById('ledger-region').value = '';
   document.getElementById('ledger-variety').value = '';
   document.getElementById('ledger-grade').value = '';
   document.getElementById('ledger-q').value = '';
@@ -2382,6 +2429,7 @@ dateEl.addEventListener('change', () => {
 document.getElementById('ledger-date-from').addEventListener('change', loadLedger);
 document.getElementById('ledger-date-to').addEventListener('change', loadLedger);
 document.getElementById('ledger-kind').addEventListener('change', loadLedger);
+document.getElementById('ledger-region').addEventListener('change', loadLedger);
 document.getElementById('ledger-variety').addEventListener('change', loadLedger);
 document.getElementById('ledger-grade').addEventListener('change', loadLedger);
 document.getElementById('ledger-q').addEventListener('input', () => { clearTimeout(loadLedger._t); loadLedger._t = setTimeout(loadLedger, 220); });
@@ -2577,6 +2625,7 @@ def make_web_console_server(
                 kind = (qs.get("kind") or [None])[0] or None
                 variety = (qs.get("variety") or [None])[0] or None
                 grade = (qs.get("grade") or [None])[0] or None
+                region = (qs.get("region") or [None])[0] or None
                 q = (qs.get("q") or [None])[0] or None
                 rows = query_ledger_rows(
                     db_path,
@@ -2586,6 +2635,7 @@ def make_web_console_server(
                     kind=kind,
                     variety=variety,
                     grade=grade,
+                    region=region,
                     q=q,
                 )
                 with closing(_open_ro_conn(db_path)) as conn:
@@ -2595,7 +2645,13 @@ def make_web_console_server(
                             "SELECT DISTINCT variety_name FROM stall_stock_ledger WHERE COALESCE(variety_name,'')<>'' ORDER BY variety_name"
                         ).fetchall()
                     ]
-                self._send_json(200, {"ok": True, "rows": rows, "varieties": v_list})
+                    r_list = [
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT DISTINCT region FROM stall_stock_ledger WHERE COALESCE(region,'')<>'' ORDER BY region"
+                        ).fetchall()
+                    ]
+                self._send_json(200, {"ok": True, "rows": rows, "varieties": v_list, "regions": r_list})
                 return
 
             if path == "/api/export.csv":
@@ -2605,6 +2661,7 @@ def make_web_console_server(
                 kind = (qs.get("kind") or [None])[0] or None
                 variety = (qs.get("variety") or [None])[0] or None
                 grade = (qs.get("grade") or [None])[0] or None
+                region = (qs.get("region") or [None])[0] or None
                 q = (qs.get("q") or [None])[0] or None
                 rows = query_ledger_rows(
                     db_path,
@@ -2614,6 +2671,7 @@ def make_web_console_server(
                     kind=kind,
                     variety=variety,
                     grade=grade,
+                    region=region,
                     q=q,
                     limit=5000,
                 )
@@ -2790,6 +2848,7 @@ def make_web_console_server(
                         lines=body.get("lines") or [],
                         source="touch",
                         customer=body.get("customer"),
+                        region=body.get("region"),
                         doc_no=body.get("doc_no"),
                         catalog=cat,
                     )
@@ -2824,6 +2883,7 @@ def make_web_console_server(
                         unit_price=body.get("unit_price"),
                         amount=body.get("amount"),
                         customer=body.get("customer"),
+                        region=body.get("region"),
                         weather_summary=body.get("weather_summary") if body.get("weather_summary") else None,
                         confirmed_by="web",
                         catalog=cat,
@@ -2853,6 +2913,7 @@ def make_web_console_server(
                         unit_price=body["unit_price"] if "unit_price" in body else None,
                         amount=body["amount"] if "amount" in body else None,
                         customer=body["customer"] if "customer" in body else None,
+                        region=body["region"] if "region" in body else None,
                         weather_summary=body["weather_summary"] if "weather_summary" in body else None,
                         catalog=cat,
                     )
@@ -2876,6 +2937,7 @@ def make_web_console_server(
                         did,
                         lines=body.get("lines") or [],
                         customer=body.get("customer"),
+                        region=body.get("region"),
                         doc_no=body.get("doc_no"),
                         catalog=cat,
                     )

@@ -1188,14 +1188,29 @@ class ModernRenderer:
                     jev_w += 8
                 except (TypeError, ValueError):
                     jev_w = 0
-            distinct_custs = {str(ln.get("customer") or "").strip() for ln in lines_all if str(ln.get("customer") or "").strip()}
-            multi_cust = len(distinct_custs) > 1
-            if multi_cust:
-                cust = f"多客户({len(distinct_custs)}位)"
+            distinct_parties: list[str] = []
+            for ln in lines_all:
+                r_s = str(ln.get("region") or "").strip()
+                c_s = str(ln.get("customer") or "").strip()
+                party = f"{r_s}·{c_s}" if (r_s and c_s) else (r_s or c_s)
+                if party and party not in distinct_parties:
+                    distinct_parties.append(party)
+            multi_party = len(distinct_parties) > 1
+            if multi_party:
+                cust = f"多客户({len(distinct_parties)}笔)"
             else:
-                cust = f"客户：{draft['customer']}" if draft.get("customer") else ("入门店现货" if draft["kind"] == "pickup" else "散客")
+                d_reg = str(draft.get("region") or "").strip()
+                d_cust = str(draft.get("customer") or "").strip()
+                if d_reg and d_cust:
+                    cust = f"{d_reg} · {d_cust}"
+                elif d_reg:
+                    cust = f"地区：{d_reg}"
+                elif d_cust:
+                    cust = f"客户：{d_cust}"
+                else:
+                    cust = "入门店现货" if draft["kind"] == "pickup" else "散客"
             avail_cust_w = max(36, vw - w_pill - 34 - jev_w)
-            draw.text((vx + 22 + w_pill, vy + 19), _truncate(draw, cust, self.fonts.get(13), avail_cust_w), font=self.fonts.get(13), fill=INK_SUB)
+            draw.text((vx + 22 + w_pill, vy + 19), _truncate(draw, cust, self.fonts.get(13), avail_cust_w), font=self.fonts.get(13), fill=SKY_DARK if (not multi_party and draft.get("region")) else INK_SUB)
             draw.line((vx + 14, vy + 50, vx + vw - 14, vy + 50), fill=BORDER, width=1)
 
             # 一页多笔自动排版：每条强制显示 1-based 编号（方便 O5 语音按“第几条”精准修正）；>4 条支持手势滑动 + 右侧滚动条
@@ -1217,9 +1232,15 @@ class ModernRenderer:
                 num_w = _draw_pill(draw, px, ly + (0 if compact else 1), str(lno), self.fonts.get(11), bg=num_bg, fg=num_fg, pad_x=5, h=19)
                 px += num_w + 4
 
-                if multi_cust and ln.get("customer"):
-                    c_lbl = _truncate(draw, str(ln["customer"]), self.fonts.get(11), 68)
+                ln_reg = str(ln.get("region") or "").strip()
+                ln_cust = str(ln.get("customer") or "").strip()
+                ln_party = f"{ln_reg}·{ln_cust}" if (ln_reg and ln_cust) else (ln_reg or ln_cust)
+                if multi_party and ln_party:
+                    c_lbl = _truncate(draw, ln_party, self.fonts.get(11), 96)
                     px += _draw_pill(draw, px, ly + (0 if compact else 1), c_lbl, self.fonts.get(11), bg=SKY_SOFT, fg=SKY_DARK, pad_x=5, h=19) + 4
+                elif (not multi_party) and ln_reg and len(lines_all) == 1:
+                    r_lbl = _truncate(draw, ln_reg, self.fonts.get(11), 64)
+                    px += _draw_pill(draw, px, ly + (0 if compact else 1), r_lbl, self.fonts.get(11), bg=SKY_SOFT, fg=SKY_DARK, pad_x=5, h=19) + 4
                 name_font = self.fonts.get(15 if compact else 17)
                 name_txt = _truncate(draw, ln["variety_name"], name_font, max(64, vx + vw - right_margin - 96 - px))
                 draw.text((px, ly), name_txt, font=name_font, fill=ROSE if ln.get("problem") else INK)

@@ -411,6 +411,76 @@ class ChestnutOpsTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertAlmostEqual(legacy_after, 480.0)
 
+    def test_region_voice_camera_same_name_customers_edit_render_and_persist(self):
+        """不同地区同名客户（内江老王 vs 唐山老王）在拍照/语音草稿核对、按行语音改地区、渲染及入库全链路清晰区分。"""
+        from board import pineakeeper_render, pineakeeper_ui, pineakeeper_web
+
+        # 1. 拍照抽取一页两笔：同叫「老王」但分属「内江」与「唐山」
+        draft = chestnut_ops.scan_document_to_draft(
+            "same_name_regions.jpg",
+            db_path=self.db,
+            extractor=lambda _p: {
+                "doc_type": "handwritten",
+                "ocr_score": 0.88,
+                "lines": [
+                    {"region": "内江", "customer": "老王", "variety": "勾七板栗", "qty": 100, "unit": "斤", "amount": 800},
+                    {"region": "唐山", "customer": "老王", "variety": "迁西板栗", "grade": "大标", "qty": 2, "unit": "袋", "bag_weight_jin": 50, "amount": 900},
+                ],
+            },
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(draft["lines"][0]["region"], "内江")
+        self.assertEqual(draft["lines"][1]["region"], "唐山")
+        self.assertIn("内江·老王", draft["summary"])
+        self.assertIn("唐山·老王", draft["summary"])
+
+        # 2. 拍单核对卡渲染（多地区同名客户 + 单地区单客户）均正常无错
+        renderer = pineakeeper_render.ModernRenderer()
+        st = pineakeeper_ui.PineaKeeperState(self.db)
+        st.page = "receipt"
+        st.active_draft = draft
+        self.assertEqual(renderer.render(st).size, (640, 480))
+
+        # 3. 语音按编号修正第 2 条地区为「承德」，第 1 条「内江」不受影响
+        edited = chestnut_ops.edit_draft_line(
+            self.db, draft["draft_id"], line_no=2, region="承德", now_fn=lambda: self.now
+        )
+        self.assertEqual(edited["lines"][0]["region"], "内江")
+        self.assertEqual(edited["lines"][1]["region"], "承德")
+        self.assertIn("承德·老王", edited["summary"])
+
+        # 4. 整单确认后地区落库，支持按地区精准筛选和关键词搜索
+        c_res = chestnut_ops.confirm_draft(self.db, edited["draft_id"], confirmed_by="voice_2step", now_fn=lambda: self.now)
+        self.assertTrue(c_res["ok"])
+        day = self.now.date().isoformat()
+        nj_rows = pineakeeper_web.query_ledger_rows(self.db, biz_date=day, region="内江")
+        cd_rows = pineakeeper_web.query_ledger_rows(self.db, biz_date=day, region="承德")
+        q_rows = pineakeeper_web.query_ledger_rows(self.db, biz_date=day, q="承德")
+        self.assertEqual(len(nj_rows), 1)
+        self.assertEqual(nj_rows[0]["region"], "内江")
+        self.assertAlmostEqual(nj_rows[0]["amount_yuan"], 800.0)
+        self.assertEqual(len(cd_rows), 1)
+        self.assertEqual(cd_rows[0]["region"], "承德")
+        self.assertAlmostEqual(cd_rows[0]["amount_yuan"], 900.0)
+        self.assertEqual(len(q_rows), 1)
+        self.assertEqual(q_rows[0]["move_id"], cd_rows[0]["move_id"])
+
+        # 5. 单地区单客户草稿摘要明确报出地区与客户
+        d_single = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            region="绵阳",
+            customer="李三哥",
+            lines=[{"variety": "冰板栗", "qty": 50, "unit": "斤", "amount": 500}],
+            source="voice",
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(d_single["region"], "绵阳")
+        self.assertIn("地区绵阳", d_single["summary"])
+        self.assertIn("客户李三哥", d_single["summary"])
+        st.active_draft = d_single
+        self.assertEqual(renderer.render(st).size, (640, 480))
+
 
 if __name__ == "__main__":
     unittest.main()

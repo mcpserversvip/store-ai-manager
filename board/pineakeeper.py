@@ -99,11 +99,11 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "4. 查员工打卡/考勤/谁签到了/有没有代签拦截调用 query_attendance（问今天省略参数，问昨天传 days_ago=1）；"
         "5. 查门店值守/闭店巡检/夜间异常/告警/设备防搬动调用 query_patrol_status（听到「闭店/B店/值班/值守/巡检/告警/搬动/昨晚异常」一律调用 query_patrol_status，问昨晚或昨天传 days_ago=1）。"
         "【两阶段语音录单与库房取货】"
-        "1. 店长口述卖货或发货（支持单笔，也支持一口气连报多笔不同客户或不同品种，如「记两笔账：李三哥200斤勾七板栗1600块，老王6袋50斤装迁西大标900块」），一次性把全部明细放进 draft_sale_order 的 lines 数组（每行各自填好 customer、variety、grade、qty、unit、bag_weight_jin、amount），屏幕会自动切入拍单核对界面展示带编号的每一笔与总账；"
+        "1. 店长口述卖货或发货（支持单笔，也支持一口气连报多笔不同地区、不同客户或不同品种，如「记两笔账：内江李三哥200斤勾七板栗1600块，唐山老王6袋50斤装迁西大标900块」），一次性把全部明细放进 draft_sale_order 的 lines 数组（每行各自填好 region、customer、variety、grade、qty、unit、bag_weight_jin、amount；凡提到地名/地区务必单独填进 region、纯客户名填进 customer，防止不同地区客户同名混淆），屏幕会自动切入拍单核对界面展示带编号与地区的每一笔和总账；"
         "2. 店长口述从冻库/库房取货（同样支持一次报多笔品种放入 lines），先调用 draft_warehouse_pickup 生成库房入库草稿；"
         "如果店长说「把欠库的货补齐」「一键补齐欠库」「把今天缺的货从冻库补平」，调用 draft_shortage_restock 自动生成全部欠库的1B冻库取货草稿并复述，等店长确认后再调用 confirm_draft 一次性补平；"
         "3. 如果店长只说几袋没说每袋多少斤（30/50/100斤），或没说品种/金额，必须按工具提示先追问清楚，绝不瞎猜；"
-        "4. 草稿生成后，完整简短复述笔数、每笔编号要点（客户、品种、斤数、金额）和总账，请店长核对；若店长指出某一条需要修正（如「把第2条金额改成950」「第3条客户改成老李」「删掉第4条」「再加一条老周50斤冰板栗500块」），立即调用 edit_draft_line 按编号实时修正并复述更新后的明细与总账；"
+        "4. 草稿生成后，完整简短复述笔数、每笔编号要点（有地区务必报出地区＋客户、品种、斤数、金额）和总账，请店长核对；若店长指出某一条需要修正（如「把第2条金额改成950」「第1条地区改成承德」「第3条客户改成老李」「删掉第4条」「再加一条绵阳老周50斤冰板栗500块」），立即调用 edit_draft_line 按编号实时修正并复述更新后的明细与总账；"
         "5. 只有店长明确说出确认（如「确认」「确认入账」「没问题记上」）后，才调用 confirm_draft 完成正式入账与库存更新；"
         "如果店长说「取消」「不对」「作废」，调用 cancel_draft。闲聊、询价、旁人插话绝不建草稿也不确认！"
         "【拍单】店长说拍手写单或打印单时调用 request_capture(kind='receipt')，告知屏幕已切入拍单框。"
@@ -271,12 +271,13 @@ def build_headless_o5_config(
     chestnut_tools = [
         {
             "name": "draft_sale_order",
-            "description": "根据店长口述创建待确认销售草稿（不直接入账，屏幕自动切至拍单核对卡展示带编号明细与总账）。支持单笔，也支持一次性录入多笔不同客户/不同品种账目（全部填入 lines 数组，每项可独立指定 customer、variety、grade、bag_color、qty、unit、bag_weight_jin、unit_price、amount）。",
+            "description": "根据店长口述创建待确认销售草稿（不直接入账，屏幕自动切至拍单核对卡展示带编号、地区的明细与总账）。支持单笔，也支持一次性录入多笔不同地区/不同客户/不同品种账目（全部填入 lines 数组，每项可独立指定 region、customer、variety、grade、bag_color、qty、unit、bag_weight_jin、unit_price、amount）。凡提到地区/地名必须单独填入 region 以防不同地区客户同名混淆。",
             "url": f"{base_url}/tools/draft_sale_order",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "customer": {"type": "string", "description": "单客户整单时的客户名称，多客户请分别写在 lines 每项的 customer 中"},
+                    "region": {"type": "string", "description": "单地区整单时的客户所在地区/地名（如内江/唐山/承德），多地区请分别写在 lines 每项的 region 中"},
+                    "customer": {"type": "string", "description": "单客户整单时的纯客户名称（不含地名），多客户请分别写在 lines 每项的 customer 中"},
                     "variety": {"type": "string", "description": "单笔时的品种名，如迁西板栗/云南板栗/3113板栗/勾七板栗/勾八板栗/老树板栗/冰板栗"},
                     "grade": {"type": "string", "description": "规格：大标、中标或小标，可省略"},
                     "bag_color": {"type": "string", "description": "口袋颜色，如红袋/蓝袋，可省略"},
@@ -287,11 +288,12 @@ def build_headless_o5_config(
                     "amount": {"type": "number", "description": "总金额（元），可省略"},
                     "lines": {
                         "type": "array",
-                        "description": "一页/一次口述多笔账目明细数组（支持多客户多品种一次性录入）",
+                        "description": "一页/一次口述多笔账目明细数组（支持多地区多客户多品种一次性录入）",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "customer": {"type": "string", "description": "该笔客户名，如李三哥/老王"},
+                                "region": {"type": "string", "description": "该笔客户所在地区/地名，如内江/唐山/承德，无则省略"},
+                                "customer": {"type": "string", "description": "该笔纯客户名，如李三哥/老王"},
                                 "variety": {"type": "string", "description": "品种名"},
                                 "grade": {"type": "string", "description": "大标/中标/小标"},
                                 "bag_color": {"type": "string", "description": "袋色"},
@@ -350,6 +352,7 @@ def build_headless_o5_config(
                     "draft_id": {"type": "integer", "description": "草稿编号，当前仅有一笔待核草稿时可省略"},
                     "line_no": {"type": "integer", "description": "要修改或删除的条目编号（从 1 开始，对应屏幕上的编号徽章）；action=add 时省略"},
                     "action": {"type": "string", "description": "操作类型：update（修改该条，默认）、delete（删除该条）或 add（追加一条新账目）"},
+                    "region": {"type": "string", "description": "新地区/地名（如内江/唐山），不改省略"},
                     "customer": {"type": "string", "description": "新客户名，不改省略"},
                     "variety": {"type": "string", "description": "新品种名，不改省略"},
                     "grade": {"type": "string", "description": "新规格（大标/中标/小标），不改省略"},
@@ -877,11 +880,12 @@ def make_observable_lab_server(
             self._reply(200, result)
 
         def _extract_lines(self, args: dict) -> list[dict]:
-            flattened, _ = chestnut_ops._flatten_extracted_lines(args)
+            flattened, _, _ = chestnut_ops._flatten_extracted_lines(args)
             if flattened:
                 return flattened
             return [{
                 "customer": args.get("customer"),
+                "region": args.get("region") or args.get("area") or args.get("location"),
                 "variety": args.get("variety") or args.get("item"),
                 "grade": args.get("grade"),
                 "bag_color": args.get("bag_color"),
@@ -917,6 +921,7 @@ def make_observable_lab_server(
                     lines=extracted,
                     source="voice",
                     customer=args.get("customer"),
+                    region=args.get("region") or args.get("area") or args.get("location"),
                     doc_no=args.get("doc_no"),
                     ttl_seconds=180 if len(extracted) > 1 else chestnut_ops.DEFAULT_DRAFT_TTL_SECONDS,
                 )
@@ -943,6 +948,7 @@ def make_observable_lab_server(
                     line_no=lno,
                     action=str(args.get("action") or "update"),
                     customer=args["customer"] if "customer" in args and args["customer"] is not None else None,
+                    region=args["region"] if "region" in args and args["region"] is not None else None,
                     variety=args["variety"] if "variety" in args and args["variety"] is not None else None,
                     grade=args["grade"] if "grade" in args and args["grade"] is not None else None,
                     bag_color=args["bag_color"] if "bag_color" in args and args["bag_color"] is not None else None,

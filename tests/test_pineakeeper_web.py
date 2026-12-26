@@ -520,6 +520,108 @@ class PineaKeeperWebTests(unittest.TestCase):
         finally:
             ctrl.stop()
 
+    def test_web_region_draft_ledger_filter_search_edit_and_csv(self):
+        """验证 Web 端草稿/流水的地区展示、按地区筛选、按地区搜索、修改地区及 CSV 导出。"""
+        import urllib.parse
+        from datetime import date
+
+        today = date.today().isoformat()
+        ctrl = pineakeeper_web.WebConsoleController(
+            self.db_path, port=0, catalog_path=self.cat_path,
+        )
+        info = ctrl.start()
+        base = f"http://127.0.0.1:{info['port']}"
+        try:
+            jar = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), _NoRedirect())
+            token = info["qr_url"].split("token=", 1)[1]
+            try:
+                opener.open(f"{base}/?token={token}", timeout=3)
+            except urllib.error.HTTPError as redir:
+                self.assertEqual(redir.code, 302)
+            authed = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+            def post_json(path: str, payload: dict) -> dict:
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with authed.open(req, timeout=3) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            def get_json(path: str) -> dict:
+                with authed.open(f"{base}{path}", timeout=3) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            with authed.open(f"{base}/", timeout=3) as r:
+                html = r.read().decode("utf-8")
+            self.assertIn("ledger-region", html)
+            self.assertIn("<th>地区</th>", html)
+            self.assertIn("lg-region", html)
+
+            # 1. 待核草稿带地区创建 -> 修改地区 -> 确认入账
+            dr = post_json("/api/drafts", {
+                "kind": "sale", "region": "内江", "customer": "老王",
+                "lines": [{"variety": "勾七板栗", "qty": 100, "unit": "斤", "amount": 800}],
+                "auto_confirm": False,
+            })
+            did = dr["draft"]["draft_id"]
+            self.assertEqual(dr["draft"]["region"], "内江")
+            upd_dr = post_json(f"/api/drafts/{did}/update", {
+                "region": "绵阳", "customer": "老王",
+                "lines": [{"variety": "勾七板栗", "qty": 100, "unit": "斤", "amount": 800}],
+            })
+            self.assertEqual(upd_dr["draft"]["region"], "绵阳")
+            self.assertTrue(post_json(f"/api/drafts/{did}/confirm", {"version": upd_dr["draft"]["version"]})["ok"])
+
+            # 2. 直接新增两条流水：唐山老王 + 未填地区张姐
+            r_ts = post_json("/api/ledger", {
+                "biz_date": today, "kind": "sale", "region": "唐山", "customer": "老王",
+                "variety": "迁西板栗", "grade": "大标", "qty": 50, "unit": "斤", "amount": 450,
+            })
+            self.assertTrue(r_ts["ok"])
+            r_empty = post_json("/api/ledger", {
+                "biz_date": today, "kind": "sale", "region": "", "customer": "张姐",
+                "variety": "冰板栗", "qty": 30, "unit": "斤", "amount": 360,
+            })
+            self.assertTrue(r_empty["ok"])
+
+            # 3. 地区下拉列表、精准按地区筛选、未填地区筛选、搜索地区、CSV 导出
+            res_all = get_json(f"/api/ledger?date_from={today}&date_to={today}")
+            self.assertEqual(set(res_all["regions"]), {"绵阳", "唐山"})
+
+            res_ts = get_json("/api/ledger?" + urllib.parse.urlencode({"region": "唐山"}))
+            self.assertEqual(len(res_ts["rows"]), 1)
+            self.assertEqual(res_ts["rows"][0]["region"], "唐山")
+            self.assertEqual(res_ts["rows"][0]["customer"], "老王")
+
+            res_none = get_json("/api/ledger?" + urllib.parse.urlencode({"date_from": today, "date_to": today, "region": "__NONE__"}))
+            self.assertEqual(len(res_none["rows"]), 1)
+            self.assertEqual(res_none["rows"][0]["customer"], "张姐")
+
+            res_q = get_json("/api/ledger?" + urllib.parse.urlencode({"q": "绵阳"}))
+            self.assertEqual(len(res_q["rows"]), 1)
+            self.assertEqual(res_q["rows"][0]["region"], "绵阳")
+
+            with authed.open(f"{base}/api/export.csv?" + urllib.parse.urlencode({"region": "唐山"}), timeout=3) as r:
+                csv_txt = r.read().decode("utf-8-sig")
+            self.assertIn("地区", csv_txt)
+            self.assertIn("唐山", csv_txt)
+            self.assertNotIn("绵阳", csv_txt)
+
+            # 4. 编辑流水的地区（唐山 -> 承德）
+            mid_ts = r_ts["entry"]["move_id"]
+            r_u = post_json(f"/api/ledger/{mid_ts}/update", {"region": "承德"})
+            self.assertTrue(r_u["ok"])
+            self.assertEqual(r_u["entry"]["region"], "承德")
+            res_cd = get_json("/api/ledger?" + urllib.parse.urlencode({"region": "承德"}))
+            self.assertEqual(len(res_cd["rows"]), 1)
+            self.assertEqual(res_cd["rows"][0]["move_id"], mid_ts)
+        finally:
+            ctrl.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
