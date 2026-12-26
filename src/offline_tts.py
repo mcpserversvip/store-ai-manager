@@ -247,22 +247,53 @@ def record_boss_voice_sample(
     duration_sec: int = 5,
     capture_device: str = "plughw:0,0",
 ) -> Path:
-    """通过松果 CAM 麦克风录制店长原声 WAV（16kHz 16-bit 单声道，0600 私有存储）。"""
+    """通过松果 CAM 麦克风录制店长原声 WAV（优先 maix.audio.Recorder 16kHz 单声道零失真，0600 私有存储）。"""
     out = Path(out_wav)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    dur = max(2, min(10, int(duration_sec)))
     try:
+        # 优先使用 MaixPy 原生 Axera AX_AI 录音（避免 ALSA arecord 在 AX630C 上的频谱镜像失真）
+        recorded_pcm = bytearray()
+        try:
+            import gc
+            from maix import audio as maix_audio
+
+            rec = maix_audio.Recorder(sample_rate=16000, channel=1, block=True)
+            try:
+                rec.volume(85)
+                for _ in range(dur * 10):
+                    chunk = rec.record(100)
+                    if chunk:
+                        recorded_pcm.extend(chunk)
+            finally:
+                del rec
+                gc.collect()
+        except Exception:
+            recorded_pcm.clear()
+
+        if len(recorded_pcm) >= 8000:
+            usable = len(recorded_pcm) - (len(recorded_pcm) % 2)
+            with wave.open(str(tmp), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(bytes(recorded_pcm[:usable]))
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, out)
+            return out
+
         res = subprocess.run(
             [
                 "arecord", "-q", "-D", capture_device,
                 "-f", "S16_LE", "-r", "16000", "-c", "1",
-                "-d", str(max(2, min(10, int(duration_sec)))),
+                "-d", str(dur),
                 str(tmp),
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            timeout=int(duration_sec) + 8,
+            timeout=dur + 8,
             check=False,
         )
         if res.returncode != 0 or not tmp.is_file() or tmp.stat().st_size < 4096:

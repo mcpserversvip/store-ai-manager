@@ -143,6 +143,61 @@ def _truncate(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
     return text[:lo] + ell
 
 
+def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_w: int, *, max_lines: int = 8) -> list[str]:
+    """按实际像素宽度将中英文文本优雅折行（含中文避头标点），末行超长时自动省略。"""
+    s = " ".join(str(text or "").split()).strip()
+    if not s:
+        return []
+    no_head = "，。！？；：、）》】」,.!?;:)"
+    lines: list[str] = []
+    cur = ""
+    for ch in s:
+        cand = cur + ch
+        if draw.textlength(cand, font=font) <= max_w or not cur:
+            cur = cand
+        elif ch in no_head and draw.textlength(cand, font=font) <= max_w + 18:
+            # 避头标点优先留在上一行末尾
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = ch
+            if len(lines) >= max_lines:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    elif cur and len(lines) == max_lines:
+        lines[-1] = _truncate(draw, lines[-1] + cur, font, max_w)
+    return lines
+
+
+def compute_single_marquee_offset(
+    text_w: float,
+    viewport_w: float,
+    elapsed: float,
+    *,
+    lead_pause: float = 0.7,
+    speed_px_per_sec: float = 68.0,
+    tail_pause: float = 1.5,
+) -> tuple[float, bool]:
+    """计算超长字幕单次平滑滚动的水平偏移量 (offset_px, is_scrolling)。
+
+    流程：停留 lead_pause 秒看清开头 -> 匀速向左滚到完整露出句尾 -> 停留 tail_pause 秒 -> 回到开头静止。
+    """
+    overflow = float(text_w) - float(viewport_w)
+    if overflow <= 2.0 or elapsed < 0.0:
+        return 0.0, False
+    total_dist = overflow + 14.0
+    scroll_dur = total_dist / max(20.0, float(speed_px_per_sec))
+    if elapsed < lead_pause:
+        return 0.0, True
+    t_move = elapsed - lead_pause
+    if t_move < scroll_dur:
+        return t_move * speed_px_per_sec, True
+    if t_move < scroll_dur + tail_pause:
+        return total_dist, True
+    return 0.0, False
+
+
 def _draw_shadow_card(
     draw: ImageDraw.ImageDraw,
     box: tuple[int, int, int, int],
@@ -359,7 +414,18 @@ class ModernRenderer:
         dy = 2 if pressed else 0
         box = (r.x, r.y + dy, r.x + r.w, r.y + r.h + dy)
 
+        # 主页语音条透明点击热区（不重绘底卡，仅按压时叠加轻高亮边框）
+        if btn.id == "open_voice_modal":
+            if pressed:
+                draw.rounded_rectangle((r.x, r.y, r.x + r.w, r.y + r.h), radius=16, outline=EMERALD, width=2)
+            return
+
+        # 语音全文弹窗内按钮由 _render_voice_modal 统一在最顶层绘制
+        if btn.id in ("close_voice_modal", "close_voice_modal_x"):
+            return
+
         # 顶部特殊胶囊按钮：网页开关、补光灯开关、人脸录入开关、店长声纹克隆、语音开关 & 退出/返回
+        rad = r.h // 2
         if btn.id == "pat_clone_voice":
             busy = state.boss_voice_busy
             cloned = state.boss_voice_cloned
@@ -368,11 +434,11 @@ class ModernRenderer:
             out_col = AMBER if busy else (EMERALD if (pressed or cloned) else CHESTNUT)
             if pressed and not busy:
                 bg = (220, 252, 231) if cloned else (254, 215, 170)
-            draw.rounded_rectangle(box, radius=21, fill=bg, outline=out_col, width=2 if pressed else 1)
+            draw.rounded_rectangle(box, radius=rad, fill=bg, outline=out_col, width=2 if pressed else 1)
             _draw_icon(draw, "mic", r.x + 17, r.y + dy + r.h // 2, fg, size=18)
             f = self.fonts.get(12 if cloned else 13)
             lbl = "克隆中…" if busy else ("已录店长声" if cloned else "录店长声")
-            draw.text((r.x + 29, r.y + dy + 13), lbl, font=f, fill=fg)
+            draw.text((r.x + 29, r.y + dy + (r.h - f.size) // 2 - 1), lbl, font=f, fill=fg)
             return
 
         if btn.id == "att_face_action":
@@ -383,11 +449,11 @@ class ModernRenderer:
             out_col = ROSE if (pressed or is_enr) else SKY
             if pressed:
                 bg = (254, 202, 202) if is_enr else (219, 234, 254)
-            draw.rounded_rectangle(box, radius=21, fill=bg, outline=out_col, width=2 if pressed else 1)
+            draw.rounded_rectangle(box, radius=rad, fill=bg, outline=out_col, width=2 if pressed else 1)
             _draw_icon(draw, "face", r.x + 18, r.y + dy + r.h // 2, fg, size=18)
             f = self.fonts.get(13)
             lbl = "清除人脸" if is_enr else "录入人脸"
-            draw.text((r.x + 32, r.y + dy + 13), lbl, font=f, fill=fg)
+            draw.text((r.x + 32, r.y + dy + (r.h - f.size) // 2 - 1), lbl, font=f, fill=fg)
             return
 
         if btn.id == "rcp_light":
@@ -398,11 +464,11 @@ class ModernRenderer:
             out_col = AMBER if (pressed or is_on) else BORDER
             if pressed:
                 bg = (253, 230, 138) if is_on else SLATE_SOFT
-            draw.rounded_rectangle(box, radius=21, fill=bg, outline=out_col, width=2 if pressed else 1)
+            draw.rounded_rectangle(box, radius=rad, fill=bg, outline=out_col, width=2 if pressed else 1)
             _draw_icon(draw, "light", r.x + 20, r.y + dy + r.h // 2, fg, size=18)
             f = self.fonts.get(14)
             lbl = {"off": "补光:关", "soft": "补光:柔", "bright": "补光:亮"}.get(mode, "补光:关")
-            draw.text((r.x + 34, r.y + dy + 12), lbl, font=f, fill=fg)
+            draw.text((r.x + 34, r.y + dy + (r.h - f.size) // 2 - 1), lbl, font=f, fill=fg)
             return
 
         if btn.id == "go_web":
@@ -412,26 +478,39 @@ class ModernRenderer:
             out_col = SKY if (pressed or is_on) else BORDER
             if pressed:
                 bg = (219, 234, 254) if is_on else SLATE_SOFT
-            draw.rounded_rectangle(box, radius=21, fill=bg, outline=out_col, width=2 if pressed else 1)
+            draw.rounded_rectangle(box, radius=rad, fill=bg, outline=out_col, width=2 if pressed else 1)
             _draw_icon(draw, "globe", r.x + 20, r.y + dy + r.h // 2, fg, size=18)
             f = self.fonts.get(14)
             lbl = "网页已开" if is_on else "网页端"
-            draw.text((r.x + 34, r.y + dy + 12), lbl, font=f, fill=fg)
+            draw.text((r.x + 34, r.y + dy + (r.h - f.size) // 2 - 1), lbl, font=f, fill=fg)
             return
 
         if btn.id == "toggle_voice":
             is_on = state.voice_state == "online"
-            is_starting = state.voice_state == "starting"
-            bg = (220, 252, 231) if is_on else (AMBER_SOFT if is_starting else SURFACE)
-            fg = EMERALD_DARK if is_on else (AMBER if is_starting else INK_SUB)
-            out_col = EMERALD if (pressed or is_on) else BORDER
+            is_starting = state.voice_state in ("starting", "wake_loading")
+            is_standby = state.voice_state == "standby"
+            bg = (
+                (220, 252, 231)
+                if is_on
+                else (AMBER_SOFT if is_starting else (SKY_SOFT if is_standby else SURFACE))
+            )
+            fg = EMERALD_DARK if is_on else (AMBER if is_starting else (SKY_DARK if is_standby else INK_SUB))
+            out_col = EMERALD if (pressed or is_on) else (SKY if is_standby else BORDER)
             if pressed:
-                bg = (187, 247, 208) if is_on else SLATE_SOFT
-            draw.rounded_rectangle(box, radius=21, fill=bg, outline=out_col, width=2 if pressed else 1)
+                bg = (187, 247, 208) if is_on else ((219, 234, 254) if is_standby else SLATE_SOFT)
+            draw.rounded_rectangle(box, radius=rad, fill=bg, outline=out_col, width=2 if pressed else 1)
             _draw_voice_waves(draw, r.x + 18, r.y + dy + r.h // 2, active=is_on, t=now, color=fg)
-            f = self.fonts.get(15)
-            lbl = "语音在线" if is_on else ("连接中…" if is_starting else "语音已关")
-            draw.text((r.x + 40, r.y + dy + 11), lbl, font=f, fill=fg)
+            f = self.fonts.get(15 if state.voice_state != "wake_loading" else 13)
+            lbl = (
+                "语音在线"
+                if is_on
+                else (
+                    "唤醒加载…"
+                    if state.voice_state == "wake_loading"
+                    else ("连接中…" if is_starting else ("待唤醒" if is_standby else "语音已关"))
+                )
+            )
+            draw.text((r.x + 40, r.y + dy + (r.h - f.size) // 2 - 1), lbl, font=f, fill=fg)
             return
 
         if btn.id in ("exit_app", "go_home"):
@@ -439,15 +518,16 @@ class ModernRenderer:
             bg = ROSE_SOFT if (is_exit and pressed) else (SLATE_SOFT if pressed else SURFACE)
             fg = ROSE if is_exit else INK_MID
             out_col = ROSE if (is_exit and pressed) else (SKY if pressed else BORDER)
-            draw.rounded_rectangle(box, radius=21, fill=bg, outline=out_col, width=2 if pressed else 1)
+            draw.rounded_rectangle(box, radius=rad, fill=bg, outline=out_col, width=2 if pressed else 1)
             f = self.fonts.get(15)
+            ty = r.y + dy + (r.h - f.size) // 2 - 1
             if is_exit:
                 lbl = "退出"
                 tw = draw.textlength(lbl, font=f)
-                draw.text((r.x + (r.w - tw) / 2, r.y + dy + 11), lbl, font=f, fill=fg)
+                draw.text((r.x + (r.w - tw) / 2, ty), lbl, font=f, fill=fg)
             else:
                 _draw_icon(draw, "chevron_left", r.x + 28, r.y + dy + r.h // 2, fg)
-                draw.text((r.x + 42, r.y + dy + 11), "返回", font=f, fill=fg)
+                draw.text((r.x + 42, ty), "返回", font=f, fill=fg)
             return
 
         # 其余功能按钮按主题渲染
@@ -545,11 +625,11 @@ class ModernRenderer:
         im = Image.new("RGB", (SCREEN_W, SCREEN_H), BG)
         draw = ImageDraw.Draw(im, "RGBA")
 
-        # ── 1. 现代通透顶栏 (0..58) ────────────────────────────
-        draw.rectangle((0, 0, SCREEN_W, 58), fill=SURFACE)
-        draw.line((0, 58, SCREEN_W, 58), fill=BORDER, width=1)
-        _draw_icon(draw, "pinecone", 28, 29, CHESTNUT, size=26)
-        draw.text((48, 16), "松果掌柜", font=self.fonts.get(20), fill=INK)
+        # ── 1. 现代通透顶栏 (0..64，方案 A：增高 6px 便于手指按压) ──
+        draw.rectangle((0, 0, SCREEN_W, 64), fill=SURFACE)
+        draw.line((0, 64, SCREEN_W, 64), fill=BORDER, width=1)
+        _draw_icon(draw, "pinecone", 28, 32, CHESTNUT, size=26)
+        draw.text((48, 19), "松果掌柜", font=self.fonts.get(20), fill=INK)
         page_tags = {
             "home": state.now_dt().strftime("%H:%M"),
             "attendance": "实时打卡",
@@ -560,13 +640,13 @@ class ModernRenderer:
             "web": "网页工作台",
         }
         tag = page_tags.get(state.page, "")
-        tag_w = _draw_pill(draw, 134, 17, tag, self.fonts.get(12), bg=SURFACE_ALT, fg=INK_SUB, pad_x=7, h=24)
+        tag_w = _draw_pill(draw, 134, 20, tag, self.fonts.get(12), bg=SURFACE_ALT, fg=INK_SUB, pad_x=7, h=24)
         if state.battery and state.battery.get("available"):
-            _draw_battery_pill(draw, 134 + tag_w + 5, 17, state.battery, self.fonts.get(11))
+            _draw_battery_pill(draw, 134 + tag_w + 5, 20, state.battery, self.fonts.get(11))
 
         # ── 2. 各页面现代主体内容 ──────────────────────────────
         if state.page == "home":
-            self._render_home(draw, state, now)
+            self._render_home(im, draw, state, now)
         elif state.page == "attendance":
             self._render_attendance(im, draw, state, camera_rgb, camera_size, yolo_boxes)
         elif state.page == "receipt":
@@ -585,18 +665,22 @@ class ModernRenderer:
             is_pressed = state.pressed_btn_id == btn.id and now < state.pressed_until
             self._draw_button(draw, btn, pressed=is_pressed, state=state, now=now)
 
-        # ── 4. 顶部悬浮灵动通知胶囊（磨砂深炭，优雅不刺眼） ────
-        if state.toast_text and now < state.toast_until:
+        # ── 3.5 主页完整语音播报居中弹窗（最顶层遮罩＋完整折行文字） ──
+        if state.page == "home" and state.voice_modal_open:
+            self._render_voice_modal(draw, state, now)
+
+        # ── 4. 顶部悬浮灵动通知胶囊（弹窗打开时让位，绝不遮挡弹窗标题） ────
+        if state.toast_text and now < state.toast_until and not (state.page == "home" and state.voice_modal_open):
             f_t = self.fonts.get(14)
             msg = _truncate(draw, state.toast_text, f_t, 520)
             tw = int(draw.textlength(msg, font=f_t))
             pw = min(580, tw + 52)
             px = (SCREEN_W - pw) // 2
-            draw.rounded_rectangle((px, 64, px + pw, 100), radius=18, fill=DARK_GLASS)
+            draw.rounded_rectangle((px, 68, px + pw, 104), radius=18, fill=DARK_GLASS)
             # 胶囊左侧彩色状态圆点
             dot_c = EMERALD if state.toast_color[1] > 140 else (ROSE if state.toast_color[0] > 180 and state.toast_color[1] < 90 else AMBER)
-            draw.ellipse((px + 16, 77, px + 26, 87), fill=dot_c)
-            draw.text((px + 34, 73), msg, font=f_t, fill=SURFACE)
+            draw.ellipse((px + 16, 81, px + 26, 91), fill=dot_c)
+            draw.text((px + 34, 77), msg, font=f_t, fill=SURFACE)
 
         # ── 5. 丝滑半透明抗锯齿触点水波纹 ──────────────────────
         for rip in list(state.ripples):
@@ -620,7 +704,7 @@ class ModernRenderer:
 
         return im
 
-    def _render_home(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState, now: float) -> None:
+    def _render_home(self, im: Image.Image, draw: ImageDraw.ImageDraw, state: PineaKeeperState, now: float) -> None:
         m = state.metrics
         stock_items = m.get("stock_items") or []
         if m.get("shortage_count", 0) > 0:
@@ -649,26 +733,121 @@ class ModernRenderer:
         cw = 196
         for idx, (title, val, sub, accent, soft) in enumerate(cards):
             cx = 16 + idx * (cw + 10)
-            _draw_shadow_card(draw, (cx, 70, cx + cw, 178), radius=18, fill=SURFACE, outline=BORDER)
+            _draw_shadow_card(draw, (cx, 74, cx + cw, 178), radius=18, fill=SURFACE, outline=BORDER)
             # 顶部精致色点 + 标题
-            draw.ellipse((cx + 14, 86, cx + 22, 94), fill=accent)
-            draw.text((cx + 28, 82), title, font=self.fonts.get(13), fill=INK_SUB)
+            draw.ellipse((cx + 14, 88, cx + 22, 96), fill=accent)
+            draw.text((cx + 28, 84), title, font=self.fonts.get(13), fill=INK_SUB)
             # 醒目主数据
             val_txt = _truncate(draw, val, self.fonts.get(25), cw - 24)
-            draw.text((cx + 14, 108), val_txt, font=self.fonts.get(25), fill=ROSE if accent == ROSE else INK)
+            draw.text((cx + 14, 109), val_txt, font=self.fonts.get(25), fill=ROSE if accent == ROSE else INK)
             # 底部柔和胶囊副标签
             sub_txt = _truncate(draw, sub, self.fonts.get(12), cw - 36)
             _draw_pill(draw, cx + 14, 146, sub_txt, self.fonts.get(12), bg=soft, fg=accent, pad_x=8, h=22)
 
-        # 实时语音互动条 (16, 190, 624, 238)
+        # 实时语音互动条 (16, 190, 624, 238)：超长时自动平滑单次滚动，点击整条弹窗查看全文
         hi = now < state.voice_highlight_until
         bar_bg = EMERALD_SOFT if hi else SURFACE
         bar_out = EMERALD if hi else BORDER
         _draw_shadow_card(draw, (16, 190, 624, 238), radius=16, fill=bar_bg, outline=bar_out, outline_w=2 if hi else 1, shadow=False)
         _draw_voice_waves(draw, 32, 214, active=(state.voice_state == "online"), t=now, color=EMERALD if hi else CHESTNUT)
+
         clean_ticker = state.voice_ticker.lstrip("🎙 ").strip()
-        txt = _truncate(draw, clean_ticker, self.fonts.get(15), 552)
-        draw.text((54, 204), txt, font=self.fonts.get(15), fill=EMERALD_DARK if hi else INK_MID)
+        f_tick = self.fonts.get(15)
+        txt_col = EMERALD_DARK if hi else INK_MID
+        clip_x, clip_y, clip_w, clip_h = 54, 198, 492, 32
+        full_w = float(draw.textlength(clean_ticker, font=f_tick))
+        is_overflow = full_w > float(clip_w)
+        elapsed = now - float(state.voice_ticker_updated_at)
+        offset_px, is_scrolling = compute_single_marquee_offset(full_w, clip_w, elapsed)
+
+        if is_overflow and is_scrolling:
+            # 使用独立裁剪图层平滑滚动，绝不越界覆盖左侧声波与右侧「全文」胶囊
+            strip = Image.new("RGBA", (clip_w, clip_h), (0, 0, 0, 0))
+            sdraw = ImageDraw.Draw(strip)
+            sdraw.text((-int(round(offset_px)), 6), clean_ticker, font=f_tick, fill=txt_col + (255,))
+            im.paste(strip, (clip_x, clip_y), strip)
+        else:
+            shown = _truncate(draw, clean_ticker, f_tick, clip_w)
+            draw.text((clip_x, 204), shown, font=f_tick, fill=txt_col)
+
+        # 右侧「全文」提示胶囊（纯中文字体+矢量箭头，零缺字方框，引导点击弹窗查看完整内容）
+        pill_lbl = "全文" if is_overflow else "详情"
+        pill_bg = (209, 250, 229) if (hi and is_overflow) else (CHESTNUT_SOFT if is_overflow else SURFACE_ALT)
+        pill_fg = EMERALD_DARK if (hi and is_overflow) else (CHESTNUT if is_overflow else INK_SUB)
+        draw.rounded_rectangle((556, 202, 614, 226), radius=12, fill=pill_bg)
+        draw.text((566, 207), pill_lbl, font=self.fonts.get(12), fill=pill_fg)
+        draw.line((598, 210, 603, 214, 598, 218), fill=pill_fg, width=2)
+
+    def _render_voice_modal(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState, now: float) -> None:
+        """渲染主页完整语音播报居中弹窗（暗色半透明遮罩 + 暖白圆角卡片 + 自动折行全文）。"""
+        # 半透明暗色全屏遮罩
+        draw.rectangle((0, 0, SCREEN_W, SCREEN_H), fill=(24, 21, 18, 168))
+        mx1, my1, mx2, my2 = 44, 72, 596, 412
+        _draw_shadow_card(draw, (mx1, my1, mx2, my2), radius=22, fill=SURFACE, outline=EMERALD, outline_w=2, shadow=True)
+
+        # 弹窗标题栏
+        _draw_voice_waves(draw, mx1 + 24, my1 + 31, active=(state.voice_state == "online"), t=now, color=EMERALD)
+        draw.text((mx1 + 48, my1 + 19), "语音播报完整内容", font=self.fonts.get(19), fill=INK)
+        if state.voice_ticker_time_str:
+            _draw_pill(
+                draw, mx1 + 216, my1 + 20, state.voice_ticker_time_str,
+                self.fonts.get(12), bg=EMERALD_SOFT, fg=EMERALD_DARK, pad_x=9, h=24,
+            )
+
+        # 右上角圆形关闭按钮 (546, 84, 38, 38)
+        x_pressed = state.pressed_btn_id == "close_voice_modal_x" and now < state.pressed_until
+        draw.rounded_rectangle(
+            (546, 84, 584, 122),
+            radius=19,
+            fill=SLATE_SOFT if not x_pressed else BORDER,
+            outline=BORDER,
+            width=1,
+        )
+        _draw_icon(draw, "close", 565, 103, INK_MID, size=14)
+        draw.line((mx1 + 20, my1 + 60, mx2 - 20, my1 + 60), fill=BORDER, width=1)
+
+        # 完整语音文字折行正文区
+        clean_main = state.voice_ticker.lstrip("🎙 ").strip()
+        tool_detail = state.voice_last_tool_detail.strip()
+        show_extra_tool = bool(
+            tool_detail
+            and tool_detail not in clean_main
+            and clean_main.startswith("播报：")
+        )
+
+        f_body = self.fonts.get(18)
+        body_max_w = (mx2 - mx1) - 48
+        max_main_lines = 4 if show_extra_tool else 7
+        main_lines = _wrap_text(draw, clean_main, f_body, body_max_w, max_lines=max_main_lines)
+        ty = my1 + 76
+        for ln in main_lines:
+            draw.text((mx1 + 24, ty), ln, font=f_body, fill=INK)
+            ty += 28
+
+        # 若同时存在最近一次本地台账工具回执且与口播不重复，下方附带展示精准数据卡片
+        if show_extra_tool:
+            box_y1 = max(ty + 8, my1 + 196)
+            box_y2 = my1 + 266
+            draw.rounded_rectangle((mx1 + 20, box_y1, mx2 - 20, box_y2), radius=12, fill=SURFACE_ALT, outline=BORDER, width=1)
+            f_sub = self.fonts.get(13)
+            sub_lines = _wrap_text(draw, f"台账明细：{tool_detail}", f_sub, body_max_w - 12, max_lines=3)
+            sy = box_y1 + 8
+            for sln in sub_lines:
+                draw.text((mx1 + 30, sy), sln, font=f_sub, fill=INK_MID)
+                sy += 19
+
+        # 底部醒目「关闭弹窗」按钮 (200, 348, 240, 48)
+        c_pressed = state.pressed_btn_id == "close_voice_modal" and now < state.pressed_until
+        c_dy = 2 if c_pressed else 0
+        draw.rounded_rectangle(
+            (200, 348 + c_dy, 440, 396 + c_dy),
+            radius=24,
+            fill=CHESTNUT_DARK if c_pressed else CHESTNUT,
+        )
+        f_btn = self.fonts.get(17)
+        btn_lbl = "知道了 · 关闭"
+        bw = draw.textlength(btn_lbl, font=f_btn)
+        draw.text((200 + (240 - bw) / 2, 348 + c_dy + 13), btn_lbl, font=f_btn, fill=SURFACE)
 
     def _paste_camera_preview(
         self,

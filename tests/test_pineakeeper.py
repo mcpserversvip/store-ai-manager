@@ -326,6 +326,64 @@ class PineaKeeperTests(unittest.TestCase):
             self.assertTrue(stk["ok"])
             self.assertAlmostEqual(stk["items"][0]["balance"], 500.0)
             self.assertAlmostEqual(stk["items"][0]["today_sales_yuan"], 900.0)
+
+            # 模拟 O5 实时语音查考勤打卡（含正式签到 + 防代签拦截，支持指定日期/yesterday）
+            import sqlite3
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute(
+                    "INSERT INTO attendance(date, staff_id, staff_name, direction, clock_time, status, confidence) "
+                    "VALUES('2026-12-25', 'S001', '员工一', 'in', '05:15:00', 'normal', 0.91)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS attendance_attempts("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT, clock_time TEXT, "
+                    "staff_id TEXT, direction TEXT, status TEXT, reason TEXT, confidence REAL)"
+                )
+                conn.execute(
+                    "INSERT INTO attendance_attempts(date, clock_time, staff_id, direction, status, reason, confidence) "
+                    "VALUES('2026-12-25', '05:16:00', 'S001', 'in', 'abnormal', 'face_unregistered', 0.52)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS patrol_checks("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, night TEXT, status TEXT, "
+                    "detail TEXT, alert_id INTEGER, feishu TEXT, voice TEXT, played_at TEXT, image_file TEXT)"
+                )
+                conn.execute(
+                    "INSERT INTO alerts(ts, type, level, detail, notified) "
+                    "VALUES('2026-12-25T23:28:20+08:00', 'camera_moved', 'high', '设备姿态偏移 32.4°', 1)"
+                )
+                conn.execute(
+                    "INSERT INTO patrol_checks(ts, night, status, detail, alert_id, feishu, image_file) "
+                    "VALUES('2026-12-25T23:28:20+08:00', '2026-12-25', 'alert', '[六轴防搬动] 设备姿态偏移 32.4°', 1, 'sent', 'alert_1.jpg')"
+                )
+                conn.commit()
+
+            att = post("/tools/query_attendance", {"date": "2026-12-25"})
+            self.assertTrue(att["ok"])
+            self.assertEqual(att["clocked_in_count"], 1)
+            self.assertEqual(att["rejected_count"], 1)
+            self.assertIn("员工一", att["answer"])
+            self.assertIn("未录入人脸", att["answer"])
+            self.assertIn("考勤", self.state.voice_ticker)
+
+            pat = post("/tools/query_patrol_status", {"date": "2026-12-25"})
+            self.assertTrue(pat["ok"])
+            self.assertEqual(pat["alert_count"], 1)
+            self.assertEqual(pat["tamper_count"], 1)
+            self.assertEqual(pat["feishu_sent_count"], 1)
+            self.assertEqual(pat["photo_count"], 1)
+            self.assertIn("六轴防搬动1次", pat["answer"])
+            self.assertIn("23:28", pat["answer"])
+            self.assertIn("飞书已推送1次", pat["answer"])
+            self.assertIn("值守", self.state.voice_ticker)
+
+            # 无记录日期也返回优雅中文答复
+            att_empty = post("/tools/query_attendance", {"date": "2026-12-20"})
+            self.assertTrue(att_empty["ok"])
+            self.assertIn("暂无", att_empty["answer"])
+            pat_empty = post("/tools/query_patrol_status", {"date": "2026-12-20"})
+            self.assertTrue(pat_empty["ok"])
+            self.assertIn("暂无", pat_empty["answer"])
         finally:
             srv.shutdown()
             srv.server_close()
@@ -387,22 +445,261 @@ class PineaKeeperTests(unittest.TestCase):
         fake_vendor.mkdir()
         (fake_vendor / "config.example.json").write_text(
             json.dumps({
-                "foreground": {"mode": "video", "voice": "v1"},
+                "foreground": {"mode": "video", "voice": "builtin:zh-female-calm.wav"},
                 "foregroundMemory": {"enabled": True, "prewarm": True},
                 "background": {"enabled": True},
                 "video": {"enabled": True},
-                "audio": {"micGateWhilePlaying": False, "residualEchoGuard": False},
+                "audio": {
+                    "outputVolume": 64,
+                    "nearAgc": True,
+                    "micGateWhilePlaying": False,
+                    "micDuckWhilePlaying": 1.0,
+                    "residualEchoGuard": True,
+                    "gateTailMs": 200,
+                },
                 "tools": {"custom": {"http": []}},
             }),
             encoding="utf-8",
         )
         cfg = pineakeeper.build_headless_o5_config(port=8001, vendor_dir=fake_vendor)
+        self.assertEqual(cfg["foreground"]["voice"], "builtin:ref_minicpm_signature_fix.wav")
+        self.assertIn("不要重复调用工具", cfg["foreground"]["taskPrompt"])
+        self.assertTrue(cfg["audio"]["echoCancel"])
+        self.assertEqual(cfg["audio"]["outputVolume"], 40)
+        self.assertEqual(cfg["audio"]["inputVolume"], 85)
+        self.assertFalse(cfg["audio"]["nearAgc"])
         self.assertTrue(cfg["audio"]["micGateWhilePlaying"])
-        self.assertTrue(cfg["audio"]["residualEchoGuard"])
-        self.assertEqual(cfg["audio"]["gateTailMs"], 350)
+        self.assertEqual(cfg["audio"]["micDuckWhilePlaying"], 0.0)
+        self.assertFalse(cfg["audio"]["residualEchoGuard"])
+        self.assertEqual(cfg["audio"]["gateTailMs"], 800)
         tool_names = {t["name"] for t in cfg["tools"]["custom"]["http"]}
         self.assertIn("send_feishu_report", tool_names)
         self.assertIn("draft_sale_order", tool_names)
+        self.assertIn("query_store_stock", tool_names)
+        self.assertIn("query_attendance", tool_names)
+        self.assertIn("query_patrol_status", tool_names)
+        self.assertIn("sleep_voice", tool_names)
+        self.assertNotIn("query_inventory", tool_names)
+        self.assertIn("严禁", cfg["foreground"]["taskPrompt"])
+        self.assertIn("query_patrol_status", cfg["foreground"]["taskPrompt"])
+
+    def test_headless_voice_controller_manages_mic_analog_gain(self):
+        fake_vendor = self.root / "vendor_bin"
+        fake_vendor.mkdir()
+        fake_bin = fake_vendor / "o5-harness-rs"
+        fake_bin.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        cfg_file = self.root / "o5.json"
+        cfg_file.write_text("{}", encoding="utf-8")
+        log_file = self.root / "o5.log"
+        gains: list[int] = []
+        ctrl = pineakeeper.HeadlessVoiceController(
+            cfg_file,
+            log_file,
+            vendor_dir=fake_vendor,
+            gain_setter=lambda g: gains.append(int(g)) or True,
+        )
+        try:
+            self.assertEqual(ctrl.start(), "starting")
+            self.assertEqual(gains, [pineakeeper.O5_MIC_ANA_GAIN_ACTIVE])
+        finally:
+            self.assertEqual(ctrl.stop(), "paused")
+        self.assertEqual(gains, [pineakeeper.O5_MIC_ANA_GAIN_ACTIVE, pineakeeper.O5_MIC_ANA_GAIN_DEFAULT])
+        # 重复 stop 不重复下发
+        ctrl.stop()
+        self.assertEqual(gains, [pineakeeper.O5_MIC_ANA_GAIN_ACTIVE, pineakeeper.O5_MIC_ANA_GAIN_DEFAULT])
+
+        # set_mic_analog_gain 命令构造校验
+        calls: list[list[str]] = []
+
+        class _FakeRes:
+            returncode = 0
+
+        ok = pineakeeper.set_mic_analog_gain(36, card=0, runner=lambda cmd, **kw: calls.append(cmd) or _FakeRes())
+        self.assertTrue(ok)
+        self.assertEqual(
+            calls,
+            [
+                ["amixer", "-c", "0", "cset", "name=RX LEFT ANA GAIN", "36"],
+                ["amixer", "-c", "0", "cset", "name=RX RIGHT ANA GAIN", "36"],
+            ],
+        )
+
+    def test_voice_ticker_single_marquee_and_full_modal(self):
+        from board import pineakeeper_render
+
+        # 1. 验证单次平滑滚动曲线：开头停顿 -> 匀速滚动 -> 末尾停顿 -> 回到开头静止（不无限循环）
+        off0, sc0 = pineakeeper_render.compute_single_marquee_offset(900, 492, 0.3)
+        self.assertEqual(off0, 0.0)
+        self.assertTrue(sc0)
+        off1, sc1 = pineakeeper_render.compute_single_marquee_offset(900, 492, 2.7)
+        self.assertGreater(off1, 100.0)
+        self.assertTrue(sc1)
+        off_tail, sc_tail = pineakeeper_render.compute_single_marquee_offset(900, 492, 7.2)
+        self.assertAlmostEqual(off_tail, 900 - 492 + 14.0)
+        self.assertTrue(sc_tail)
+        off_done, sc_done = pineakeeper_render.compute_single_marquee_offset(900, 492, 12.0)
+        self.assertEqual(off_done, 0.0)
+        self.assertFalse(sc_done)
+
+        # 2. 长句语音触发字幕更新 + 单次滚动渲染 + 点击主页语音条弹出完整内容弹窗
+        long_tool = "门店当前现货：迁西板栗(大标)剩500斤，冰板栗账面缺100斤(待补录取货)，勾七板栗(小标)账面缺150斤(待补录取货)。"
+        long_speech = "目前迁西板栗大标红袋还剩五百斤，冰板栗缺一百斤，勾七板栗小标黄袋缺一百五十斤，都需要尽快去冻库补货。"
+        self.state.on_voice_event("/tools/query_store_stock", long_tool)
+        self.state.on_voice_speech(long_speech)
+        renderer = pineakeeper_render.ModernRenderer()
+
+        # 滚动中帧渲染
+        self.clock.advance(2.5)
+        im_scroll = renderer.render(self.state)
+        self.assertEqual(im_scroll.size, (640, 480))
+
+        # 点击语音条打开弹窗
+        open_res = self.state.tap(300, 214)
+        self.assertEqual(open_res["event"], "voice_modal_opened")
+        self.assertTrue(self.state.voice_modal_open)
+        im_modal = renderer.render(self.state)
+        self.assertEqual(im_modal.size, (640, 480))
+
+        # 弹窗打开时点底部原「实时打卡」位置（弹窗内非关闭区）不会误跳打卡页
+        self.clock.advance(0.5)
+        self.state.tap(120, 300)
+        self.assertEqual(self.state.page, "home")
+        self.assertTrue(self.state.voice_modal_open)
+
+        # 点底部「关闭弹窗」按钮关闭弹窗
+        self.clock.advance(0.5)
+        close_res = self.state.tap(320, 372)
+        self.assertEqual(close_res["event"], "voice_modal_closed")
+        self.assertFalse(self.state.voice_modal_open)
+
+        # 再次打开后点外部暗色遮罩空白处也可关闭
+        self.clock.advance(0.5)
+        self.assertEqual(self.state.tap(300, 214)["event"], "voice_modal_opened")
+        self.clock.advance(0.5)
+        bg_close = self.state.tap(10, 460)
+        self.assertEqual(bg_close["event"], "voice_modal_closed")
+        self.assertFalse(self.state.voice_modal_open)
+
+        # 3. 验证 HeadlessVoiceController 增量监听日志 [口播回合] 触发 on_speech_text
+        fake_vendor = self.root / "vendor_speech"
+        fake_vendor.mkdir()
+        fake_bin = fake_vendor / "o5-harness-rs"
+        fake_bin.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        cfg_file = self.root / "o5_sp.json"
+        cfg_file.write_text("{}", encoding="utf-8")
+        log_file = self.root / "o5_sp.log"
+        spoken_seen: list[str] = []
+        ctrl = pineakeeper.HeadlessVoiceController(
+            cfg_file,
+            log_file,
+            vendor_dir=fake_vendor,
+            on_speech_text=spoken_seen.append,
+            gain_setter=lambda g: True,
+        )
+        try:
+            ctrl.start()
+            log_file.write_text(
+                "10:56:01 INFO o5.session: session.created: id=abc\n"
+                "10:56:03 INFO o5.main: [口播回合] 今天已确认销售额二百四十元，门店值守触发一次防搬动告警。\n",
+                encoding="utf-8",
+            )
+            for _ in range(25):
+                if spoken_seen:
+                    break
+                time.sleep(0.05)
+        finally:
+            ctrl.stop()
+        self.assertEqual(spoken_seen, ["今天已确认销售额二百四十元，门店值守触发一次防搬动告警。"])
+
+    def test_top_bar_touch_edges_hit_zero_deadzone(self):
+        # 方案 A：顶栏按钮热区向上贴死 y=0、向下延至 y=68、最右贴死 x=640，零盲区
+        self.assertEqual(self.state.hit_test(300, 0).id, "go_web")
+        self.assertEqual(self.state.hit_test(300, 65).id, "go_web")
+        self.assertEqual(self.state.hit_test(430, 0).id, "toggle_voice")
+        self.assertEqual(self.state.hit_test(639, 0).id, "exit_app")
+        self.assertEqual(self.state.hit_test(580, 65).id, "exit_app")
+        # 左上角 LOGO 区域仍为 miss 不误触
+        self.assertIsNone(self.state.hit_test(5, 5))
+
+        # 子页顶栏按钮同样贴顶零盲区，且不与右侧 y=72 起的内容按钮冲突
+        for page, left_id in (("attendance", "att_face_action"), ("receipt", "rcp_light"), ("patrol", "pat_clone_voice")):
+            self.state.page = page
+            self.assertEqual(self.state.hit_test(310, 0).id, left_id)
+            self.assertEqual(self.state.hit_test(430, 2).id, "toggle_voice")
+            self.assertEqual(self.state.hit_test(639, 0).id, "go_home")
+        self.state.page = "attendance"
+        self.assertEqual(self.state.hit_test(500, 74).id, "att_next_staff")
+
+    def test_confirm_or_cancel_last_draft_returns_home_without_opening_camera(self):
+        from src import chestnut_ops
+
+        left_events: list[str] = []
+        self.state.callbacks["on_leave_receipt"] = lambda: left_events.append("leave_receipt")
+
+        # 1. 建两笔草稿并跳到核对卡页
+        d1 = chestnut_ops.create_draft(
+            self.db_path,
+            kind="sale",
+            source="voice",
+            customer="老王",
+            lines=[{"variety": "迁西板栗", "grade": "大标", "qty": 2, "unit": "袋", "bag_weight_jin": 50, "amount": 300}],
+            now_fn=lambda: self.fixed_now,
+        )
+        d2 = chestnut_ops.create_draft(
+            self.db_path,
+            kind="sale",
+            source="voice",
+            customer="老李",
+            lines=[{"variety": "迁西板栗", "grade": "中标", "qty": 1, "unit": "袋", "bag_weight_jin": 50, "amount": 140}],
+            now_fn=lambda: self.fixed_now,
+        )
+        self.state.receipt_preview_mode = False
+        self.state.on_voice_event("/tools/draft_sale_order", "已生成草稿", auto_page="receipt")
+        self.assertEqual(self.state.page, "receipt")
+
+        # 2. 触屏确认第 1 笔后仍剩 1 笔待核 → 留在核对页继续展示第 2 笔
+        cx, cy = _btn_center(self.state, "rcp_confirm")
+        r1 = self.state.tap(cx, cy)
+        self.assertEqual(r1["event"], "stall_draft_confirmed")
+        self.assertEqual(self.state.page, "receipt")
+        self.assertEqual(left_events, [])
+
+        # 3. 语音确认最后 1 笔 → 自动返回主页，绝不留在拍单页误开摄像头
+        rem = self.state.current_stall_draft()
+        self.assertIsNotNone(rem)
+        chestnut_ops.confirm_draft(self.db_path, rem["draft_id"], confirmed_by="voice_2step", now_fn=lambda: self.fixed_now)
+        self.state.on_voice_event("/tools/confirm_draft", "已入账")
+        self.assertTrue(self.state.return_home_if_receipt_empty())
+        self.assertEqual(self.state.page, "home")
+        self.assertEqual(left_events, ["leave_receipt"])
+        self.assertNotEqual(d1["draft_id"], d2["draft_id"])
+
+        # 4. 仅 1 笔草稿被触屏取消 → 同样自动返回主页
+        chestnut_ops.create_draft(
+            self.db_path,
+            kind="sale",
+            source="voice",
+            customer="老张",
+            lines=[{"variety": "迁西板栗", "grade": "小标", "qty": 1, "unit": "袋", "bag_weight_jin": 50, "amount": 120}],
+            now_fn=lambda: self.fixed_now,
+        )
+        self.state.on_voice_event("/tools/draft_sale_order", "已生成草稿", auto_page="receipt")
+        self.assertEqual(self.state.page, "receipt")
+        self.clock.advance(0.5)
+        kx, ky = _btn_center(self.state, "rcp_cancel")
+        r_can = self.state.tap(kx, ky)
+        self.assertEqual(r_can["event"], "stall_draft_cancelled")
+        self.assertEqual(self.state.page, "home")
+        self.assertEqual(len(left_events), 2)
+
+        # 5. 无草稿时用户手动点【拍单/核账】仍正常留在拍单页取景
+        self.clock.advance(0.5)
+        gx, gy = _btn_center(self.state, "go_receipt")
+        self.state.tap(gx, gy)
+        self.assertEqual(self.state.page, "receipt")
+        self.assertEqual(d1["draft_id"] > 0, True)
 
     def test_readonly_screen_mirror_server(self):
         import urllib.error

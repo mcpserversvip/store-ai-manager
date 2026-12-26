@@ -62,6 +62,7 @@ PACKAGE_FILES = (
     "src/reservations.py",
     "src/stock.py",
     "src/store_tools.py",
+    "src/wake_word.py",
     "src/work_db.py",
     "LICENSE",
 )

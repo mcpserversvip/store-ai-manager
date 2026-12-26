@@ -3,6 +3,7 @@
 *.key
 *.pem
 feishu.json
+wake_word.json
 faces.bin
 boss_voice_ref.wav
 tts_cache/

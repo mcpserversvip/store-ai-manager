@@ -79,6 +79,7 @@ class Button:
     sublabel: str = ""
     enabled: bool = True
     tone: str = "tap"
+    hit_rect: Optional[Rect] = None
 
 
 @dataclass
@@ -377,7 +378,8 @@ class PineaKeeperState:
         self.running: bool = True
 
         # 语音状态与实时动态回执
-        self.voice_state: str = "starting"  # starting | online | paused | error | off
+        self.voice_state: str = "starting"  # starting | online | standby | paused | error | off
+        self.wake_primary_phrase: str = "你好松果"
         # 局域网网页工作台状态（默认关闭，由本机屏幕显式开关）
         self.web_status: dict = {
             "running": False,
@@ -407,6 +409,10 @@ class PineaKeeperState:
             "low": False,
         }
         self.voice_ticker: str = "松果掌柜已就绪，点击下方入口或直接开口问账"
+        self.voice_ticker_updated_at: float = -100.0
+        self.voice_ticker_time_str: str = ""
+        self.voice_last_tool_detail: str = ""
+        self.voice_modal_open: bool = False
         self.voice_highlight_until: float = 0.0
 
         # 视觉触控反馈（按压高亮保持 + 触点涟漪 + 顶部 Toast）
@@ -474,17 +480,39 @@ class PineaKeeperState:
             self.toast_color = color
             self.toast_until = self._clock() + duration
 
+    def _set_voice_ticker_locked(self, text: str, *, now: Optional[float] = None, highlight_sec: float = 8.0) -> None:
+        t = self._clock() if now is None else now
+        clean = " ".join(str(text or "").split()).strip()
+        if not clean:
+            return
+        self.voice_ticker = clean
+        self.voice_ticker_updated_at = t
+        self.voice_ticker_time_str = self.now_dt().strftime("%H:%M:%S")
+        # 预留充足高亮时长以覆盖长句单次滚动
+        est_scroll_sec = max(highlight_sec, min(22.0, 2.5 + len(clean) * 0.28))
+        self.voice_highlight_until = t + est_scroll_sec
+
     def on_voice_event(self, route: str, summary: str, *, auto_page: Optional[str] = None) -> None:
         """本地 HTTP 工具被 O5 调用时实时推送到屏幕主看板。"""
         with self._lock:
             now = self._clock()
-            self.voice_ticker = f"语音：{summary}"
-            self.voice_highlight_until = now + 4.0
-            self.set_toast(f"语音联动：{summary}", C_GREEN, duration=3.5)
+            clean = " ".join(str(summary or "").split()).strip()
+            self.voice_last_tool_detail = clean
+            self._set_voice_ticker_locked(f"语音：{clean}", now=now, highlight_sec=8.0)
+            self.set_toast(f"语音联动：{clean}", C_GREEN, duration=3.5)
             self._reload_pending_receipts()
             self.refresh_metrics()
             if auto_page in self.PAGES:
                 self.page = auto_page
+                self.voice_modal_open = False
+
+    def on_voice_speech(self, text: str) -> None:
+        """收到 O5 实时口播回合文本时同步更新主页语音字幕并触发单次滚动。"""
+        clean = " ".join(str(text or "").split()).strip()
+        if not clean:
+            return
+        with self._lock:
+            self._set_voice_ticker_locked(f"播报：{clean}", highlight_sec=9.0)
 
     def active_staff(self) -> dict:
         if not self.roster:
@@ -531,29 +559,66 @@ class PineaKeeperState:
         voice_lbl = {
             "online": "语音:开",
             "starting": "语音:连",
+            "standby": "待唤醒",
             "paused": "语音:关",
             "off": "语音:关",
             "error": "语音:重连",
         }.get(self.voice_state, "语音:关")
-        voice_col = C_GREEN if self.voice_state == "online" else (C_AMBER if self.voice_state == "starting" else C_SLATE)
-        voice_hi = C_GREEN_HI if self.voice_state == "online" else (C_AMBER_HI if self.voice_state == "starting" else C_SLATE_HI)
+        voice_col = (
+            C_GREEN
+            if self.voice_state == "online"
+            else (C_AMBER if self.voice_state == "starting" else (C_BLUE if self.voice_state == "standby" else C_SLATE))
+        )
+        voice_hi = (
+            C_GREEN_HI
+            if self.voice_state == "online"
+            else (C_AMBER_HI if self.voice_state == "starting" else (C_BLUE_HI if self.voice_state == "standby" else C_SLATE_HI))
+        )
 
+        # 顶栏公共按钮（视觉 y=10..56 高 46px；触控热区贴顶扩展至 y=0..68，无缝隙且贴右边缘，彻底消除顶边盲区）
         btns: list[Button] = [
-            Button("toggle_voice", voice_lbl, Rect(374, 8, 134, 42), voice_col, voice_hi, tone="tap"),
+            Button(
+                "toggle_voice",
+                voice_lbl,
+                Rect(374, 10, 134, 46),
+                voice_col,
+                voice_hi,
+                tone="tap",
+                hit_rect=Rect(370, 0, 142, 68),
+            ),
         ]
         if self.page == "home":
+            # 主页完整语音弹窗打开时，独占全部触控热区，防止误触底层按钮
+            if self.voice_modal_open:
+                return [
+                    Button("close_voice_modal_x", "关闭", Rect(546, 84, 38, 38), C_SLATE, C_SLATE_HI, tone="tap"),
+                    Button("close_voice_modal", "关闭弹窗", Rect(200, 348, 240, 48), C_BLUE, C_BLUE_HI, tone="tap"),
+                ]
             web_on = bool(self.web_status.get("running"))
             btns.append(
                 Button(
                     "go_web",
                     "网页:开" if web_on else "网页:关",
-                    Rect(254, 8, 112, 42),
+                    Rect(254, 10, 112, 46),
                     C_BLUE if web_on else C_SLATE,
                     C_BLUE_HI if web_on else C_SLATE_HI,
                     tone="tap",
+                    hit_rect=Rect(248, 0, 122, 68),
                 )
             )
-            btns.append(Button("exit_app", "退出", Rect(516, 8, 108, 42), C_RED, C_RED_HI, tone="tap"))
+            btns.append(
+                Button(
+                    "exit_app",
+                    "退出",
+                    Rect(516, 10, 108, 46),
+                    C_RED,
+                    C_RED_HI,
+                    tone="tap",
+                    hit_rect=Rect(512, 0, 128, 68),
+                )
+            )
+            # 实时语音字幕条点击热区（点击弹窗查看完整语音文字）
+            btns.append(Button("open_voice_modal", "", Rect(16, 190, 608, 48), C_CARD, C_GREEN_HI, tone="tap"))
             # 底部 2x2 大按钮网格（每块 298x98px，2.8寸小屏极易点击）
             btns.extend([
                 Button("go_attendance", "实时打卡", Rect(16, 250, 298, 98), C_BLUE, C_BLUE_HI, "端侧NPU人脸识别签到", tone="tap"),
@@ -563,8 +628,18 @@ class PineaKeeperState:
             ])
             return btns
 
-        # 子页右上角统一返回主页按钮
-        btns.append(Button("go_home", "返回", Rect(516, 8, 108, 42), C_SLATE, C_SLATE_HI, tone="tap"))
+        # 子页右上角统一返回主页按钮（贴顶贴右零盲区热区）
+        btns.append(
+            Button(
+                "go_home",
+                "返回",
+                Rect(516, 10, 108, 46),
+                C_SLATE,
+                C_SLATE_HI,
+                tone="tap",
+                hit_rect=Rect(512, 0, 128, 68),
+            )
+        )
 
         if self.page == "attendance":
             sim_lbl = {"real": "真实时刻", "sim_in": "模拟05:15", "sim_out": "模拟17:00"}[self.attendance_sim_mode]
@@ -576,14 +651,15 @@ class PineaKeeperState:
                 Button(
                     "att_face_action",
                     "清除人脸" if is_enrolled else "录入人脸",
-                    Rect(268, 8, 98, 42),
+                    Rect(268, 10, 98, 46),
                     C_RED if is_enrolled else C_BLUE,
                     C_RED_HI if is_enrolled else C_BLUE_HI,
                     tone="tap" if is_enrolled else "shutter",
+                    hit_rect=Rect(260, 0, 110, 68),
                 )
             )
             btns.extend([
-                Button("att_next_staff", f"{staff['id']} {staff['name']}", Rect(428, 70, 198, 74), C_CARD, C_BLUE_HI,
+                Button("att_next_staff", f"{staff['id']} {staff['name']}", Rect(428, 72, 198, 72), C_CARD, C_BLUE_HI,
                        "已录人脸 · 点此切换" if is_enrolled else "未录人脸 · 点此切换", tone="tap"),
                 Button("att_toggle_sim", sim_lbl, Rect(428, 156, 198, 66), sim_col, sim_hi, "点击切换时段", tone="tap"),
                 Button("att_punch_in", "确认签到", Rect(428, 236, 198, 104), C_GREEN, C_GREEN_HI, "本人到岗", tone="confirm"),
@@ -594,7 +670,15 @@ class PineaKeeperState:
             light_col = C_SLATE if self.fill_light_mode == "off" else C_AMBER
             light_hi = C_SLATE_HI if self.fill_light_mode == "off" else C_AMBER_HI
             btns.append(
-                Button("rcp_light", light_lbl, Rect(268, 8, 98, 42), light_col, light_hi, tone="tap")
+                Button(
+                    "rcp_light",
+                    light_lbl,
+                    Rect(268, 10, 98, 46),
+                    light_col,
+                    light_hi,
+                    tone="tap",
+                    hit_rect=Rect(260, 0, 110, 68),
+                )
             )
             total_pending = len(self.stall_drafts_list) + len(self.receipt_pending_list)
             has_pending = total_pending > 0
@@ -603,7 +687,7 @@ class PineaKeeperState:
             cap_sub = "识别进行中" if self.receipt_busy else ("回到取景框再拍" if showing_card else "对准单据直接拍")
             next_lbl = f"看草稿({total_pending})" if (has_pending and self.receipt_preview_mode) else f"换单({total_pending})"
             btns.extend([
-                Button("rcp_capture", cap_lbl, Rect(428, 70, 198, 86),
+                Button("rcp_capture", cap_lbl, Rect(428, 72, 198, 84),
                        C_BLUE if not self.receipt_busy else C_SLATE, C_BLUE_HI, cap_sub,
                        enabled=not self.receipt_busy, tone="tap" if showing_card else "shutter"),
                 Button("rcp_confirm", "整单确认", Rect(428, 168, 198, 86),
@@ -623,11 +707,12 @@ class PineaKeeperState:
                 Button(
                     "pat_clone_voice",
                     clone_lbl,
-                    Rect(268, 8, 98, 42),
+                    Rect(268, 10, 98, 46),
                     C_GREEN if self.boss_voice_cloned else C_BLUE,
                     C_GREEN_HI if self.boss_voice_cloned else C_BLUE_HI,
                     enabled=not self.boss_voice_busy,
                     tone="tap",
+                    hit_rect=Rect(260, 0, 110, 68),
                 )
             )
             sim_lbl = "模拟闭店:开" if self.patrol_sim_night else "真实时段"
@@ -698,7 +783,8 @@ class PineaKeeperState:
 
     def hit_test(self, x: int, y: int) -> Optional[Button]:
         for btn in self.current_buttons():
-            if btn.rect.contains(x, y):
+            zone = btn.hit_rect if btn.hit_rect is not None else btn.rect
+            if zone.contains(x, y):
                 return btn
         return None
 
@@ -745,6 +831,13 @@ class PineaKeeperState:
 
             btn = self.hit_test(x, y)
             if btn is None:
+                # 语音完整内容弹窗打开时，点击弹窗外部暗色遮罩区域可直接关闭弹窗
+                if self.page == "home" and self.voice_modal_open and not Rect(44, 72, 552, 340).contains(x, y):
+                    self.voice_modal_open = False
+                    self._emit_feedback(x, y, btn=None, ok=True)
+                    if self.audio is not None:
+                        self.audio.play("tap")
+                    return {"event": "voice_modal_closed", "via": "backdrop"}
                 self._emit_feedback(x, y, btn=None, ok=False)
                 return {"event": "miss", "x": x, "y": y}
 
@@ -833,6 +926,16 @@ class PineaKeeperState:
 
     def _dispatch_button(self, btn: Button, x: int, y: int) -> dict:
         bid = btn.id
+        if bid == "open_voice_modal":
+            self.voice_modal_open = True
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            return {"event": "voice_modal_opened"}
+
+        if bid in ("close_voice_modal", "close_voice_modal_x"):
+            self.voice_modal_open = False
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            return {"event": "voice_modal_closed", "via": bid}
+
         # 1. 页面导航与公共开关
         if bid == "exit_app":
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
@@ -929,8 +1032,16 @@ class PineaKeeperState:
                 self.voice_state = str(new_state)
             else:
                 self.voice_state = "paused" if self.voice_state == "online" else "online"
-            tip = "O5 语音已开启（可随时说话）" if self.voice_state in ("online", "starting") else "O5 语音已暂停（本地触控音已启用）"
-            self.set_toast(tip, C_GREEN if self.voice_state == "online" else C_SLATE, duration=2.5)
+            if self.voice_state in ("online", "starting"):
+                tip = "O5 实时语音已开启（可连续对话）"
+                tcol = C_GREEN
+            elif self.voice_state == "standby":
+                tip = f"已切回省流待唤醒（喊「{self.wake_primary_phrase}」即醒）"
+                tcol = C_BLUE
+            else:
+                tip = "O5 语音已暂停（本地触控音已启用）"
+                tcol = C_SLATE
+            self.set_toast(tip, tcol, duration=2.6)
             return {"event": "toggle_voice", "voice_state": self.voice_state}
 
         # 2. 实时考勤动作
@@ -1208,6 +1319,25 @@ class PineaKeeperState:
             return None
         return self.receipt_pending_list[self.receipt_idx % len(self.receipt_pending_list)]
 
+    def return_home_if_receipt_empty(self) -> bool:
+        """核对页草稿全部确认/取消清空后自动返回主页，避免误弹拍照取景框。"""
+        with self._lock:
+            if (
+                self.page == "receipt"
+                and not self.receipt_preview_mode
+                and self.current_stall_draft() is None
+                and self.current_pending_receipt() is None
+            ):
+                self.page = "home"
+                cb = self.callbacks.get("on_leave_receipt")
+                if cb:
+                    try:
+                        cb()
+                    except Exception:
+                        pass
+                return True
+            return False
+
     def _do_receipt_confirm(self, btn: Button, x: int, y: int) -> dict:
         from src import chestnut_ops, receipt_flow
 
@@ -1246,6 +1376,7 @@ class PineaKeeperState:
                 msg = f"整单已入账 #{draft['draft_id']} · 今日销售 ¥{self.metrics['confirmed_sales_yuan']:.2f}"
                 self.set_toast(msg, C_GREEN, duration=3.5)
             self.receipt_last_msg = msg
+            self.return_home_if_receipt_empty()
             return {
                 "event": "stall_draft_confirmed",
                 "draft_id": draft["draft_id"],
@@ -1272,6 +1403,7 @@ class PineaKeeperState:
         msg = f"已入账 {row.get('doc_no') or '#'+str(row['id'])} · 今日销售 ¥{self.metrics['confirmed_sales_yuan']:.2f}"
         self.receipt_last_msg = msg
         self.set_toast(msg, C_GREEN, duration=3.5)
+        self.return_home_if_receipt_empty()
         return {"event": "receipt_confirmed", "id": row["id"], "sales": self.metrics["confirmed_sales_yuan"]}
 
     def _do_receipt_cancel(self, btn: Button, x: int, y: int) -> dict:
@@ -1291,6 +1423,7 @@ class PineaKeeperState:
             msg = f"已撤销草稿 #{draft['draft_id']}（未影响账本与库存）"
             self.receipt_last_msg = msg
             self.set_toast(msg, C_AMBER, duration=3.0)
+            self.return_home_if_receipt_empty()
             return {"event": "stall_draft_cancelled", "draft_id": draft["draft_id"]}
 
         row = self.current_pending_receipt()
@@ -1309,4 +1442,5 @@ class PineaKeeperState:
         msg = f"已取消草稿 {row.get('doc_no') or '#'+str(row['id'])}（未计入销售）"
         self.receipt_last_msg = msg
         self.set_toast(msg, C_AMBER, duration=3.0)
+        self.return_home_if_receipt_empty()
         return {"event": "receipt_cancelled", "id": row["id"]}

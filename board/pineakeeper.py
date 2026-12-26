@@ -41,7 +41,7 @@ from board.pineakeeper_ui import (
     TactileAudio,
 )
 from board.pineakeeper_web import DEFAULT_WEB_PORT, WebConsoleController
-from src import board_hw, chestnut_ops, face_id, feishu_notify, imu_guard, offline_tts
+from src import board_hw, chestnut_ops, face_id, feishu_notify, imu_guard, offline_tts, wake_word
 from src import db as legacy_db
 from src import jobs, lab_tools, receipt_flow, work_db
 
@@ -50,6 +50,33 @@ BUSY_FILE = Path(os.environ.get("MODELBEST_BUSY_FILE", "/maixapp/modelbest/run/b
 FONT_PATH = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
 YOLO_MODEL = "/root/models/yolo11n.mud"
 DEFAULT_DB = Path("/root/pineakeeper-data/store.db")
+# 官方紧凑默认音色（避免慢速音色 zh-female-calm 拖过 turn_eos+1s 的 reason=listen 截断线）
+O5_VOICE_DEFAULT = "builtin:ref_minicpm_signature_fix.wav"
+# O5 外放期板载麦克风模拟增益降为 36 防止麦削顶（退出 O5 / 进入闭店录店长原声时自动还原满档 54）
+O5_MIC_ANA_GAIN_ACTIVE = 36
+O5_MIC_ANA_GAIN_DEFAULT = 54
+O5_OUTPUT_VOLUME = 40
+
+
+def set_mic_analog_gain(gain: int, *, card: int = 0, runner=None) -> bool:
+    """设置松果 CAM 板载 ALSA 麦克风左右模拟增益（0~54）；非板端或无 amixer 时静默返回 False。"""
+    val = max(0, min(54, int(gain)))
+    run = runner or subprocess.run
+    ok = True
+    for ch in ("RX LEFT ANA GAIN", "RX RIGHT ANA GAIN"):
+        try:
+            res = run(
+                ["amixer", "-c", str(int(card)), "cset", f"name={ch}", str(val)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            if getattr(res, "returncode", 0) != 0:
+                ok = False
+        except Exception:
+            ok = False
+    return ok
 
 
 def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
@@ -58,10 +85,12 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
     return (
         "你是松果掌柜（PineaKeeper），板栗批发档口的实时语音助手。"
         + cat_snippet
-        + "【查账与查库存】回答数字前必须调用本地工具："
-        "问待确认单据调用 query_pending_reviews；"
-        "问今天销售额调用 query_ledger（问今天时务必省略 date 参数，不要编造旧日期）；"
-        "问店里还剩多少板栗或某品种库存调用 query_store_stock。"
+        + "【门店实时查询（严禁联网搜索）】回答本店经营、库存、考勤、值守数字前必须调用对应的本地工具，绝不调用 web_search 联网搜索："
+        "1. 查待确认单据调用 query_pending_reviews；"
+        "2. 查销售额/今天卖了多少钱调用 query_ledger（问今天时省略 date 参数，不要编造旧日期）；"
+        "3. 查门店库存/板栗还剩多少/缺多少货调用 query_store_stock；"
+        "4. 查员工打卡/考勤/谁签到了/有没有代签拦截调用 query_attendance（问今天省略参数，问昨天传 days_ago=1）；"
+        "5. 查门店值守/闭店巡检/夜间异常/告警/设备防搬动调用 query_patrol_status（听到「闭店/B店/值班/值守/巡检/告警/搬动/昨晚异常」一律调用 query_patrol_status，问昨晚或昨天传 days_ago=1）。"
         "【两阶段语音录单与库房取货】"
         "1. 店长口述卖货或发货（如「今天老王要了300斤迁西板栗大标900块」或「6袋50斤装」），先调用 draft_sale_order 生成待核草稿；"
         "2. 店长口述从冻库/库房取货（如「去冻库取800斤迁西板栗」或「8袋100斤装」），先调用 draft_warehouse_pickup 生成库房入库草稿；"
@@ -71,7 +100,9 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "如果店长说「取消」「不对」「作废」，调用 cancel_draft。闲聊、询价、旁人插话绝不建草稿也不确认！"
         "【拍单】店长说拍手写单或打印单时调用 request_capture(kind='receipt')，告知屏幕已切入拍单框。"
         "【飞书日报】店长说把今天经营日报或账单汇总发到飞书群时，调用 send_feishu_report（问今天时省略 date 参数）。"
-        "回复自然简洁，每次一到两句中文。"
+        "【休眠省流】店长说「先休息」「退下」「休眠」「没事了挂吧」时，调用 sleep_voice，简短告别即可。"
+        "【工具调用与口播节奏】仅在需要查新数据或执行新操作时调用工具；普通打招呼、闲聊、复述确认或刚查过的数据不要重复调用工具，避免播报中途停顿。"
+        "回复自然简洁，每次控制在一到两句简短中文内，说完即止。"
     )
 
 
@@ -156,20 +187,26 @@ def build_headless_o5_config(
     base["foreground"]["mode"] = "audio"
     base["foreground"]["autoStartSession"] = True
     base["foreground"]["apiKey"] = ""
-    base["foreground"]["voice"] = ours["foreground"].get("voice", base["foreground"].get("voice", ""))
+    # 强制使用官方紧凑默认音色，避免慢速音色撞上 turn_eos+1.0s 的 reason=listen 截尾
+    base["foreground"]["voice"] = O5_VOICE_DEFAULT
     base["foreground"]["taskPrompt"] = build_pineakeeper_task_prompt()
     base["foregroundMemory"].update(enabled=False, prewarm=False)
     base["background"]["enabled"] = False
     base["video"]["enabled"] = False
-    # 防残余回声触发自打断（方案 B：播报期间硬件级闭麦 + 350ms 尾音保护 + 残余回声防护，彻底杜绝长句吞尾）
+    # 全链路 AEC + 防切尾配置（配合 amixer RX ANA GAIN 36<->54，防麦削顶＋彻底杜绝残余回声自打断）
     audio_cfg = base.setdefault("audio", {})
-    audio_cfg["residualEchoGuard"] = True
+    audio_cfg["echoCancel"] = True
+    audio_cfg["outputVolume"] = O5_OUTPUT_VOLUME
+    audio_cfg["inputVolume"] = 85
+    audio_cfg["nearAgc"] = False
     audio_cfg["micGateWhilePlaying"] = True
-    audio_cfg["micDuckWhilePlaying"] = 0.25
-    audio_cfg["gateTailMs"] = 350
+    audio_cfg["micDuckWhilePlaying"] = 0.0
+    audio_cfg["residualEchoGuard"] = False
+    audio_cfg["gateTailMs"] = 800
 
     http_tools = []
-    stock_tool_names = {"draft_reservation", "stock_status"}
+    # 未启用视觉箱数扩展时，隐藏旧货架盘点工具 query_inventory，避免与门店板栗库存 query_store_stock 冲突
+    stock_tool_names = {"draft_reservation", "stock_status", "query_inventory"}
     for tool in ours["tools"]["custom"]["http"]:
         if not enable_stock and tool.get("name") in stock_tool_names:
             continue
@@ -251,12 +288,41 @@ def build_headless_o5_config(
         },
         {
             "name": "query_store_stock",
-            "description": "查询门店各板栗品种（及大/中/小标）当前现货剩余斤数、今日取货量、今日销量与待补录提醒。",
+            "description": "查询门店各板栗品种（及大/中/小标）当前现货剩余斤数、今日取货量、今日销量与2A欠库提醒。",
             "url": f"{base_url}/tools/query_store_stock",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "variety": {"type": "string", "description": "品种名或含规格，如迁西板栗大标，省略则查全部"},
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "query_attendance",
+            "description": "查询本店员工考勤打卡情况（签到/签退人数、员工姓名与时间、端侧人脸识别防代签拦截次数与原因）。支持查今天、昨天或指定日期。",
+            "url": f"{base_url}/tools/query_attendance",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": "日期 YYYY-MM-DD（也可传 today/yesterday），问今天可省略"},
+                    "days_ago": {"type": "integer", "description": "几天前：0=今天，1=昨天，2=前天，问今天可省略"},
+                    "staff": {"type": "string", "description": "员工工号或姓名（如 S001 或员工一），省略查全员"},
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "query_patrol_status",
+            "description": "查询本店闭店值守与夜间巡检情况（巡检次数、入口是否正常、闭店入侵与六轴防搬动告警次数、最近告警时间与详情、高清抓拍与飞书推送状态）。支持查今天、昨天/昨晚或指定日期。",
+            "url": f"{base_url}/tools/query_patrol_status",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": "日期 YYYY-MM-DD（也可传 today/yesterday/昨晚），问今天可省略"},
+                    "days_ago": {"type": "integer", "description": "几天前：0=今天，1=昨天/昨晚，2=前天，问今天可省略"},
                 },
             },
             "foreground": True,
@@ -272,6 +338,14 @@ def build_headless_o5_config(
                     "date": {"type": "string", "description": "营业日期 YYYY-MM-DD，发今天日报时务必省略"},
                 },
             },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "sleep_voice",
+            "description": "当店长说先休息、退下、休眠、没事了挂吧时调用，回复告别语后自动断连进入离线省流待唤醒模式。",
+            "url": f"{base_url}/tools/sleep_voice",
+            "parameters": {"type": "object", "properties": {}},
             "foreground": True,
             "background": False,
         },
@@ -291,16 +365,34 @@ class HeadlessVoiceController:
         *,
         vendor_dir: Path = VENDOR_O5_APP,
         on_state_change=None,
+        on_speech_text=None,
+        gain_setter=set_mic_analog_gain,
     ):
         self.config_path = Path(config_path)
         self.log_path = Path(log_path)
         self.vendor_dir = Path(vendor_dir)
         self.on_state_change = on_state_change
+        self.on_speech_text = on_speech_text
+        self._gain_setter = gain_setter
+        self._gain_lowered: bool = False
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
         self.state: str = "off"
         self._monitor_stop = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
+
+    def _set_mic_gain_for_o5(self, active: bool) -> None:
+        if not self._gain_setter:
+            return
+        try:
+            if active:
+                self._gain_setter(O5_MIC_ANA_GAIN_ACTIVE)
+                self._gain_lowered = True
+            elif self._gain_lowered:
+                self._gain_setter(O5_MIC_ANA_GAIN_DEFAULT)
+                self._gain_lowered = False
+        except Exception:
+            pass
 
     def _set_state(self, new_state: str) -> None:
         self.state = new_state
@@ -326,23 +418,29 @@ class HeadlessVoiceController:
                     pass
             env = os.environ.copy()
             env["O5_HARNESS_CONFIG"] = str(self.config_path)
-            self._proc = subprocess.Popen(
-                [
-                    str(binary),
-                    "--config",
-                    str(self.config_path),
-                    "--mode",
-                    "audio",
-                    "--headless",
-                    "--log-file",
-                    str(self.log_path),
-                ],
-                cwd=str(self.vendor_dir),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            self._set_mic_gain_for_o5(True)
+            try:
+                self._proc = subprocess.Popen(
+                    [
+                        str(binary),
+                        "--config",
+                        str(self.config_path),
+                        "--mode",
+                        "audio",
+                        "--headless",
+                        "--log-file",
+                        str(self.log_path),
+                    ],
+                    cwd=str(self.vendor_dir),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                self._set_mic_gain_for_o5(False)
+                self._set_state("error")
+                return "error"
             self._set_state("starting")
             self._monitor_stop.clear()
             self._monitor_thread = threading.Thread(
@@ -353,17 +451,41 @@ class HeadlessVoiceController:
 
     def _watch_proc(self, proc: subprocess.Popen) -> None:
         connected = False
+        read_offset = 0
+        line_buf = ""
+        speech_marker = "[口播回合]"
         while not self._monitor_stop.is_set():
             if proc.poll() is not None:
+                with self._lock:
+                    if self._proc is proc:
+                        self._set_mic_gain_for_o5(False)
                 if self.state not in ("paused", "off"):
                     self._set_state("error")
                 return
-            if not connected and self.log_path.is_file():
+            if self.log_path.is_file():
                 try:
-                    txt = self.log_path.read_text(encoding="utf-8", errors="ignore")
-                    if "session.created" in txt:
-                        connected = True
-                        self._set_state("online")
+                    with open(self.log_path, "rb") as fp:
+                        fp.seek(read_offset)
+                        chunk = fp.read()
+                        read_offset = fp.tell()
+                    if chunk:
+                        text = line_buf + chunk.decode("utf-8", errors="ignore")
+                        lines = text.splitlines(keepends=True)
+                        if lines and not lines[-1].endswith(("\n", "\r")):
+                            line_buf = lines.pop()
+                        else:
+                            line_buf = ""
+                        for raw_line in lines:
+                            if not connected and "session.created" in raw_line:
+                                connected = True
+                                self._set_state("online")
+                            if self.on_speech_text is not None and speech_marker in raw_line:
+                                spoken = raw_line.split(speech_marker, 1)[1].strip()
+                                if spoken:
+                                    try:
+                                        self.on_speech_text(spoken)
+                                    except Exception:
+                                        pass
                 except OSError:
                     pass
             time.sleep(0.2)
@@ -382,7 +504,8 @@ class HeadlessVoiceController:
                     proc.wait(timeout=2)
                 except OSError:
                     pass
-            # 兜底确保无孤儿音频助手进程残留
+            # 退出 O5 后立即还原板载麦克风模拟增益至默认 54（保障闭店录店长原声清晰度）
+            self._set_mic_gain_for_o5(False)
             self._set_state("paused")
             return "paused"
 
@@ -398,7 +521,10 @@ CHESTNUT_ROUTES = {
     "/tools/confirm_draft",
     "/tools/cancel_draft",
     "/tools/query_store_stock",
+    "/tools/query_attendance",
+    "/tools/query_patrol_status",
     "/tools/send_feishu_report",
+    "/tools/sleep_voice",
 }
 
 
@@ -526,6 +652,21 @@ def make_observable_lab_server(
                     return {"ok": True, "date": rep["date"], "answer": rep["summary"] + "。"}
                 except RuntimeError as exc:
                     return {"ok": False, "answer": str(exc)}
+            if path == "/tools/sleep_voice":
+                return {"ok": True, "sleep": True, "answer": "好的，我先进入省流待命，有事随时喊我。"}
+            if path == "/tools/query_attendance":
+                return chestnut_ops.query_attendance_summary(
+                    db_target,
+                    date=args.get("date"),
+                    days_ago=args.get("days_ago"),
+                    staff=args.get("staff"),
+                )
+            if path == "/tools/query_patrol_status":
+                return chestnut_ops.query_patrol_summary(
+                    db_target,
+                    date=args.get("date"),
+                    days_ago=args.get("days_ago"),
+                )
             # /tools/query_store_stock
             return chestnut_ops.query_stock_summary(db_target, variety_query=args.get("variety"))
 
@@ -828,6 +969,7 @@ def run_app(
     yolo = None
     audio = None
     voice = None
+    wake_ctrl = None
     server = None
     server_thread = None
     mirror_buf = ScreenMirrorBuffer()
@@ -856,24 +998,146 @@ def run_app(
         os.chmod(o5_cfg_path, 0o600)
         o5_log_path = tmp_dir / "o5_pineakeeper.log"
 
-        # 先初始化状态机、音频触控反馈和 O5 无头语音控制器
+        # 先初始化状态机、音频触控反馈和 O5 无头语音 + 端侧 NPU 离线唤醒控制器（路线 C）
         voice_holder: dict[str, Optional[HeadlessVoiceController]] = {"ctrl": None}
+        voice_mode_lock = threading.RLock()
+        wake_cfg_box: dict[str, dict] = {"cfg": wake_word.load_config(target_db)}
+        voice_activity_at: list[float] = [time.monotonic()]
+        sleep_requested_at: list[float] = [0.0]
+
         audio = TactileAudio(
             tmp_dir / "tones",
             is_voice_active=lambda: bool(voice_holder["ctrl"] and voice_holder["ctrl"].is_active()),
         )
         state = PineaKeeperState(target_db, enable_stock=enable_stock, audio=audio)
+        state.wake_primary_phrase = wake_word.primary_phrase(wake_cfg_box["cfg"])
+
+        def _touch_voice_activity() -> None:
+            voice_activity_at[0] = time.monotonic()
+
+        def _on_voice_state_change(st: str) -> None:
+            if st == "online":
+                _touch_voice_activity()
+            if st in ("paused", "off") and wake_ctrl is not None and wake_ctrl.is_active():
+                state.voice_state = "standby"
+            else:
+                state.voice_state = st
+
+        def _on_voice_speech(txt: str) -> None:
+            _touch_voice_activity()
+            state.on_voice_speech(txt)
 
         voice = HeadlessVoiceController(
             o5_cfg_path,
             o5_log_path,
-            on_state_change=lambda st: setattr(state, "voice_state", st),
+            on_state_change=_on_voice_state_change,
+            on_speech_text=_on_voice_speech,
         )
         voice_holder["ctrl"] = voice
 
+        def _can_run_wake() -> bool:
+            return (
+                bool(start_voice)
+                and bool(wake_cfg_box["cfg"].get("enabled"))
+                and wake_ctrl is not None
+                and wake_ctrl.available
+                and state.page not in ("patrol", "attendance")
+            )
+
+        def _enter_standby_locked(*, update_ticker: bool = False) -> str:
+            sleep_requested_at[0] = 0.0
+            if _can_run_wake():
+                wst = wake_ctrl.start(wake_cfg_box["cfg"])
+                state.voice_state = "standby" if wst == "listening" else "wake_loading"
+                if update_ticker:
+                    if wst == "listening":
+                        state.voice_ticker = f"喊「{state.wake_primary_phrase}」唤醒对话，或点顶栏直接开启"
+                    else:
+                        state.voice_ticker = f"正在加载离线唤醒引擎（约 10 秒）…也可点顶栏直接开启"
+                return state.voice_state
+            if wake_ctrl is not None:
+                wake_ctrl.pause()
+            state.voice_state = "paused"
+            return "paused"
+
+        def _activate_o5_locked(*, from_wake: bool = False, phrase: str = "") -> str:
+            sleep_requested_at[0] = 0.0
+            if wake_ctrl is not None:
+                # 热暂停：仅释麦不杀模型进程，下次切回待唤醒仅需 50ms！
+                wake_ctrl.pause()
+            # 兜底确保切入 O5 前数字增益回归默认 15，保障外放 AEC 零削顶
+            wake_word.set_mic_digital_gain(15)
+            if from_wake:
+                # 路线 C 核心：并行播放本地预合成短应答（“在呢，请说。”），利用 O5 WSS 建连窗口掩盖 1.5s 延迟
+                wake_word.play_wake_ack_async(target_db, wake_cfg_box["cfg"].get("reply_text", wake_word.DEFAULT_REPLY_TEXT))
+                p_lbl = phrase or state.wake_primary_phrase
+                state.set_toast(f"已唤醒「{p_lbl}」，正在接通语音…", C_GREEN, duration=2.8)
+                state._set_voice_ticker_locked(f"已唤醒「{p_lbl}」：正在接通实时语音…", highlight_sec=4.0)
+            _touch_voice_activity()
+            return voice.start()
+
+        def _on_wake_triggered(phrase: str, score: float) -> None:
+            with voice_mode_lock:
+                if not state.running or stop_event.is_set() or state.page in ("patrol", "attendance"):
+                    return
+                if voice.is_active():
+                    return
+                _activate_o5_locked(from_wake=True, phrase=phrase)
+
+        def _on_wake_state_change(wst: str) -> None:
+            if not voice.is_active():
+                if wst == "listening":
+                    state.voice_state = "standby"
+                    if "加载离线唤醒" in state.voice_ticker:
+                        state.voice_ticker = f"喊「{state.wake_primary_phrase}」唤醒对话，或点顶栏直接开启"
+                elif wst == "loading":
+                    state.voice_state = "wake_loading"
+
+        wake_ctrl = wake_word.WakeWordController(
+            on_wake=_on_wake_triggered,
+            on_state_change=_on_wake_state_change,
+            gain_setter=set_mic_analog_gain,
+        )
+
+        def _toggle_voice_mode() -> str:
+            with voice_mode_lock:
+                if voice.is_active():
+                    voice.stop()
+                    return _enter_standby_locked(update_ticker=True)
+                return _activate_o5_locked(from_wake=False)
+
+        def _reload_wake_config() -> None:
+            new_cfg = wake_word.load_config(target_db)
+            with voice_mode_lock:
+                wake_cfg_box["cfg"] = new_cfg
+                state.wake_primary_phrase = wake_word.primary_phrase(new_cfg)
+                # 后台刷新应答音频缓存（若用户改了应答文案）
+                threading.Thread(
+                    target=wake_word.ensure_wake_ack_wav,
+                    args=(target_db, new_cfg.get("reply_text", wake_word.DEFAULT_REPLY_TEXT)),
+                    name="pineakeeper-wake-ack-prewarm",
+                    daemon=True,
+                ).start()
+                if not voice.is_active() and state.page not in ("patrol", "attendance"):
+                    if new_cfg.get("enabled") and wake_ctrl.available:
+                        wake_ctrl.reload(new_cfg)
+                        state.voice_state = "standby"
+                        state.voice_ticker = f"喊「{state.wake_primary_phrase}」唤醒对话，或点顶栏直接开启"
+                    else:
+                        wake_ctrl.stop()
+                        if not new_cfg.get("enabled") and start_voice:
+                            _activate_o5_locked(from_wake=False)
+                        else:
+                            state.voice_state = "paused"
+
         # 挂载本地 HTTP 工具服务（实时推送 O5 工具结果到屏幕看板与核对卡）
         def _on_tool_call(route: str, payload: dict) -> None:
+            _touch_voice_activity()
             ans = str(payload.get("answer") or "")
+            if route == "/tools/sleep_voice":
+                sleep_requested_at[0] = time.monotonic() + 3.4
+                state.on_voice_event(route, ans or "即将进入省流待唤醒")
+                return
             if route in ("/tools/draft_sale_order", "/tools/draft_warehouse_pickup"):
                 if payload.get("ok"):
                     state.receipt_preview_mode = False
@@ -881,11 +1145,19 @@ def run_app(
                 else:
                     state.on_voice_event(route, ans or "请补充每袋斤数或金额")
             elif route in ("/tools/confirm_draft", "/tools/cancel_draft"):
+                if payload.get("ok"):
+                    state.receipt_preview_mode = False
                 state.on_voice_event(route, ans)
+                if payload.get("ok"):
+                    state.return_home_if_receipt_empty()
                 if payload.get("shortages"):
                     state.set_toast(ans[:34], C_AMBER, duration=4.2)
             elif route == "/tools/query_store_stock":
                 state.on_voice_event(route, ans or "已查询门店板栗库存")
+            elif route == "/tools/query_attendance":
+                state.on_voice_event(route, ans or "已查询门店考勤打卡")
+            elif route == "/tools/query_patrol_status":
+                state.on_voice_event(route, ans or "已查询门店闭店值守状态")
             elif route == "/tools/send_feishu_report":
                 state.on_voice_event(route, ans or "已推送经营日报到飞书群")
             elif route == "/tools/pending":
@@ -909,14 +1181,19 @@ def run_app(
         def _on_web_data_change(reason: str) -> None:
             if reason == "catalog_updated" and _RENDERER is not None:
                 _RENDERER.invalidate_catalog()
+            if reason == "wake_config_updated":
+                _reload_wake_config()
             state._reload_pending_receipts()
             state.refresh_metrics()
+            if reason in ("web_confirm", "web_cancel", "demo_reset"):
+                state.return_home_if_receipt_empty()
             tip_map = {
                 "web_confirm": "网页端已确认入账，数据已同步",
                 "web_draft": "网页端新建了一笔待核草稿",
                 "web_update": "网页端已更新待核草稿",
                 "web_cancel": "网页端已取消待核草稿",
                 "catalog_updated": "网页端已更新板栗品种词典",
+                "wake_config_updated": "网页端已更新离线唤醒词配置",
                 "demo_reset": "网页端已清空演示数据",
             }
             state.set_toast(tip_map.get(reason, "网页端数据已同步"), C_BLUE, duration=2.6)
@@ -946,6 +1223,11 @@ def run_app(
         )
 
         def _on_enter_attendance():
+            with voice_mode_lock:
+                if wake_ctrl is not None and wake_ctrl.is_active():
+                    wake_ctrl.pause()
+                    if not voice.is_active():
+                        state.voice_state = "paused"
             if face_rec.available:
                 face_rec.open()
                 state.enrolled_staff_ids = face_rec.enrolled_ids
@@ -954,6 +1236,9 @@ def run_app(
             face_enroll_req["staff_id"] = None
             if face_rec is not None:
                 face_rec.close()
+            with voice_mode_lock:
+                if not voice.is_active() and _can_run_wake():
+                    _enter_standby_locked()
 
         def _req_face_enroll(staff_id: str):
             face_enroll_req["staff_id"] = staff_id
@@ -1264,7 +1549,7 @@ def run_app(
 
             threading.Thread(target=_job, name="pineakeeper-vox-clone", daemon=True).start()
 
-        state.callbacks["toggle_voice"] = voice.toggle
+        state.callbacks["toggle_voice"] = _toggle_voice_mode
         state.callbacks["capture_receipt"] = _capture_receipt_async
         state.callbacks["patrol_once"] = _run_patrol_once
         state.callbacks["patrol_toggle_auto"] = _toggle_patrol_auto
@@ -1280,7 +1565,10 @@ def run_app(
             state.imu_patrol_status = f"{imu_reader.chip_name} 物理防搬动就绪"
 
         def _on_enter_patrol():
-            voice.stop()
+            with voice_mode_lock:
+                if wake_ctrl is not None:
+                    wake_ctrl.pause()
+                voice.stop()
             if imu_reader.available:
                 # 不立刻抓手拿点屏时的歪角度，待放稳静置 1.5s 后自动锁定静置基准
                 tamper_guard.arm(None)
@@ -1296,7 +1584,11 @@ def run_app(
             if imu_reader.available:
                 state.imu_patrol_status = f"{imu_reader.chip_name} 物理防搬动待命"
             if start_voice:
-                voice.start()
+                with voice_mode_lock:
+                    if wake_cfg_box["cfg"].get("enabled") and wake_ctrl is not None and wake_ctrl.available:
+                        _enter_standby_locked(update_ticker=True)
+                    else:
+                        _activate_o5_locked(from_wake=False)
 
         def _on_leave_receipt():
             if fill_light is not None:
@@ -1342,24 +1634,42 @@ def run_app(
         state.callbacks["on_leave_patrol"] = _on_leave_patrol
         state.callbacks["on_leave_receipt"] = _on_leave_receipt
 
-        # 先画第一帧让用户瞬间看到「松果掌柜」，再异步拉起 O5 纯语音
+        # 后台预合成唤醒短应答音（“在呢，请说！”），绝不阻塞首屏启动
+        threading.Thread(
+            target=wake_word.ensure_wake_ack_wav,
+            args=(target_db, wake_cfg_box["cfg"].get("reply_text", wake_word.DEFAULT_REPLY_TEXT)),
+            name="pineakeeper-wake-ack-init",
+            daemon=True,
+        ).start()
+
+        # 先画第一帧让用户瞬间看到「松果掌柜」，再按省流设置进入离线待唤醒或直连 O5
+        if start_voice and wake_cfg_box["cfg"].get("enabled") and wake_ctrl.available:
+            state.voice_state = "standby"
+            state.voice_ticker = f"喊「{state.wake_primary_phrase}」唤醒对话，或点顶栏直接开启"
         disp.show(render_frame(state, image, mirror_buf=mirror_buf))
         if start_voice:
-            voice.start()
+            with voice_mode_lock:
+                if wake_cfg_box["cfg"].get("enabled") and wake_ctrl.available:
+                    _enter_standby_locked(update_ticker=True)
+                else:
+                    _activate_o5_locked(from_wake=False)
         else:
             state.voice_state = "off"
 
         last_metrics_at = time.monotonic()
         last_imu_at = 0.0
+        last_render_at = 0.0
         low_bat_warned = False
         while state.running and not stop_event.is_set():
             # 1. 读取触屏与机身实体按键，即时处理声光反馈
             tx, ty, pressed = ts.read()
-            state.handle_touch_event(int(tx), int(ty), bool(pressed))
+            t_ev = state.handle_touch_event(int(tx), int(ty), bool(pressed))
+            had_input = bool(pressed) or (t_ev.get("event") not in ("idle", "hold"))
             if key_watcher is not None and key_watcher.available:
                 kev = key_watcher.poll()
                 if kev is not None:
                     state.handle_physical_key(kev)
+                    had_input = True
 
             # 2. 按需刷新数据库指标、网页连接状态与板载电量（每秒一次，电量内部 10s 缓存）
             now = time.monotonic()
@@ -1377,6 +1687,34 @@ def run_app(
                     elif not bat.get("low"):
                         low_bat_warned = False
                 last_metrics_at = now
+
+                # 2.2 语音省流自动休眠检查（口令休眠 或 静默超时自动回离线待唤醒，有待核草稿时绝不误断）
+                if voice.is_active():
+                    req_at = sleep_requested_at[0]
+                    idle_limit = int(wake_cfg_box["cfg"].get("idle_sleep_sec") or 0)
+                    wake_on = bool(wake_cfg_box["cfg"].get("enabled"))
+                    if req_at > 0 and now >= req_at:
+                        with voice_mode_lock:
+                            if voice.is_active():
+                                voice.stop()
+                                _enter_standby_locked(update_ticker=True)
+                                state.set_toast(f"已进入省流待命（喊「{state.wake_primary_phrase}」即醒）", C_BLUE, duration=2.6)
+                    elif (
+                        wake_on
+                        and idle_limit > 0
+                        and state.voice_state == "online"
+                        and not state.stall_drafts_list
+                        and (now - voice_activity_at[0]) >= idle_limit
+                    ):
+                        with voice_mode_lock:
+                            if voice.is_active():
+                                voice.stop()
+                                _enter_standby_locked(update_ticker=True)
+                                state.set_toast(
+                                    f"静默 {idle_limit} 秒已自动省流休眠，喊「{state.wake_primary_phrase}」即醒",
+                                    C_BLUE,
+                                    duration=3.0,
+                                )
 
             # 2.5 六轴 IMU 轮询（~10Hz）：俯拍切拍单 / 稳拍提示 / 闭店防搬动触发 MiniCPM-V
             if imu_reader.available and (now - last_imu_at) >= 0.10:
@@ -1491,16 +1829,36 @@ def run_app(
                 else:
                     _close_preview_cam()
 
-            # 4. 渲染并推屏（同时更新零开销只读镜像缓冲）
-            frame_img = render_frame(
-                state, image, camera_frame=cam_frame, yolo_boxes=yolo_boxes, mirror_buf=mirror_buf
+            # 4. 智能自适应帧率渲染并推屏（动效/取景/触控 25~40FPS；纯静止待唤醒页降为 ~3FPS，释放整颗 CPU 给离线唤醒）
+            now_r = time.monotonic()
+            has_anim = (
+                need_preview
+                or had_input
+                or bool(state.ripples)
+                or now_r < state.pressed_until
+                or now_r < state.voice_highlight_until
+                or now_r < state.toast_until
+                or state.voice_state in ("online", "starting")
+                or state.receipt_busy
+                or state.boss_voice_busy
             )
-            disp.show(frame_img)
-            time.sleep(0.025 if need_preview else 0.04)
+            min_render_interval = (0.025 if need_preview else 0.05) if has_anim else 0.35
+            if (now_r - last_render_at) >= min_render_interval:
+                frame_img = render_frame(
+                    state, image, camera_frame=cam_frame, yolo_boxes=yolo_boxes, mirror_buf=mirror_buf
+                )
+                disp.show(frame_img)
+                last_render_at = now_r
+            time.sleep(0.025)
 
         return 0
     finally:
         stop_event.set()
+        if wake_ctrl is not None:
+            try:
+                wake_ctrl.stop()
+            except Exception:
+                pass
         if voice is not None:
             voice.stop()
         if web_ctrl is not None:

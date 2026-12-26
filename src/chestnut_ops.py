@@ -945,6 +945,270 @@ def query_stock_summary(
     }
 
 
+_ATTENDANCE_REASON_ZH = {
+    "face_unregistered": "未录入人脸",
+    "face_mismatch": "人脸与工号不符",
+    "no_person": "镜头无人",
+    "multi_person": "多人同框",
+    "outside_window": "非打卡时段",
+    "duplicate": "重复打卡",
+    "not_confirmed": "未确认",
+}
+
+_ATTENDANCE_STATUS_ZH = {
+    "normal": "正常",
+    "late": "迟到",
+    "early_leave": "早退",
+    "pending": "待复核",
+    "abnormal": "异常",
+}
+
+
+def _resolve_query_date(
+    date_str: Optional[str] = None,
+    days_ago: Optional[int] = None,
+    *,
+    now_fn: Optional[Callable[[], datetime]] = None,
+) -> tuple[str, str]:
+    """解析语音/工具传入的自然日期（支持省略、YYYY-MM-DD、today/yesterday/今天/昨天/昨晚、days_ago）。"""
+    today = (now_fn() if now_fn else datetime.now(SHANGHAI)).date()
+    if days_ago is not None and not isinstance(days_ago, bool):
+        try:
+            delta = int(days_ago)
+        except (TypeError, ValueError):
+            raise ValueError("days_ago 须为整数")
+        if not 0 <= delta <= 365:
+            raise ValueError("days_ago 须在 0 到 365 之间")
+        target = today - timedelta(days=delta)
+        label = "今天" if delta == 0 else ("昨天" if delta == 1 else ("前天" if delta == 2 else target.isoformat()))
+        return target.isoformat(), label
+
+    raw = str(date_str or "").strip()
+    if not raw or raw.lower() in ("today", "now") or raw in ("今天", "今日", "当天", "今晚"):
+        return today.isoformat(), "今天"
+    if raw.lower() in ("yesterday", "last_night") or raw in ("昨天", "昨日", "昨晚", "昨夜"):
+        target = today - timedelta(days=1)
+        return target.isoformat(), "昨天"
+    if raw in ("前天", "前日", "前晚"):
+        target = today - timedelta(days=2)
+        return target.isoformat(), "前天"
+
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        raise ValueError(f"日期格式无效：{raw}（应为 YYYY-MM-DD）")
+    try:
+        target = datetime.strptime(raw, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise ValueError(f"日期不存在：{raw}") from exc
+    diff = (today - target).days
+    label = "今天" if diff == 0 else ("昨天" if diff == 1 else target.isoformat())
+    return target.isoformat(), label
+
+
+def query_attendance_summary(
+    db_path: Path,
+    *,
+    date: Optional[str] = None,
+    days_ago: Optional[int] = None,
+    staff: Optional[str] = None,
+    now_fn: Optional[Callable[[], datetime]] = None,
+) -> dict:
+    """只读查询门店员工考勤打卡与防代签拦截摘要，供 O5 实时语音播报。"""
+    day, label = _resolve_query_date(date, days_ago, now_fn=now_fn)
+    staff_q = str(staff or "").strip()
+    records: list[dict] = []
+    attempts: list[dict] = []
+
+    with closing(_open_conn(db_path)) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "attendance" in tables:
+            sql = (
+                "SELECT id, date, staff_id, staff_name, direction, clock_time, status, confidence "
+                "FROM attendance WHERE date=?"
+            )
+            params: list[Any] = [day]
+            if staff_q:
+                sql += " AND (staff_id LIKE ? OR COALESCE(staff_name,'') LIKE ?)"
+                params.extend([f"%{staff_q}%", f"%{staff_q}%"])
+            sql += " ORDER BY id ASC"
+            records = [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+        if "attendance_attempts" in tables:
+            sql_a = (
+                "SELECT id, date, clock_time, staff_id, direction, status, reason, confidence "
+                "FROM attendance_attempts WHERE date=?"
+            )
+            params_a: list[Any] = [day]
+            if staff_q:
+                sql_a += " AND staff_id LIKE ?"
+                params_a.append(f"%{staff_q}%")
+            sql_a += " ORDER BY id DESC"
+            attempts = [dict(r) for r in conn.execute(sql_a, params_a).fetchall()]
+
+    in_records = [r for r in records if r.get("direction") == "in"]
+    out_records = [r for r in records if r.get("direction") == "out"]
+    rejected = [a for a in attempts if a.get("status") != "normal"]
+
+    reason_counts: dict[str, int] = {}
+    for a in rejected:
+        key = _ATTENDANCE_REASON_ZH.get(str(a.get("reason") or ""), str(a.get("reason") or "异常"))
+        reason_counts[key] = reason_counts.get(key, 0) + 1
+    top_reasons = sorted(reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+    who_prefix = f"{label}({day})" if label in ("今天", "昨天", "前天") else day
+    if staff_q:
+        who_prefix += f"{staff_q}"
+
+    if not records and not rejected:
+        answer = f"{who_prefix}暂无员工打卡和异常拦截记录。"
+    else:
+        parts: list[str] = []
+        if records:
+            brief_list = []
+            for r in records[:4]:
+                name = r.get("staff_name") or r.get("staff_id") or "员工"
+                t_hm = str(r.get("clock_time") or "")[:5]
+                dir_zh = "签到" if r.get("direction") == "in" else "签退"
+                st_zh = _ATTENDANCE_STATUS_ZH.get(str(r.get("status") or ""), "")
+                brief_list.append(f"{name}{t_hm}{st_zh}{dir_zh}")
+            more = f"等{len(records)}条" if len(records) > 4 else ""
+            parts.append(f"签到{len(in_records)}人次、签退{len(out_records)}人次（{'、'.join(brief_list)}{more}）")
+        else:
+            parts.append("暂无正式打卡记录")
+        if rejected:
+            reason_txt = "、".join(f"{k}{v}次" for k, v in top_reasons[:2])
+            parts.append(f"另有{len(rejected)}次异常尝试被拦截（{reason_txt}）")
+        answer = f"{who_prefix}考勤：" + "；".join(parts) + "。"
+
+    return {
+        "ok": True,
+        "date": day,
+        "clocked_in_count": len(in_records),
+        "clocked_out_count": len(out_records),
+        "rejected_count": len(rejected),
+        "records": records,
+        "rejected_reasons": dict(top_reasons),
+        "answer": answer,
+    }
+
+
+def query_patrol_summary(
+    db_path: Path,
+    *,
+    date: Optional[str] = None,
+    days_ago: Optional[int] = None,
+    now_fn: Optional[Callable[[], datetime]] = None,
+) -> dict:
+    """只读查询门店闭店值守巡检、入侵/六轴防搬动告警与飞书送达摘要，供 O5 实时语音播报。"""
+    day, label = _resolve_query_date(date, days_ago, now_fn=now_fn)
+    checks: list[dict] = []
+    alerts: list[dict] = []
+
+    with closing(_open_conn(db_path)) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "patrol_checks" in tables:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(patrol_checks)").fetchall()}
+            sel_img = ", image_file" if "image_file" in cols else ", NULL AS image_file"
+            checks = [
+                dict(r)
+                for r in conn.execute(
+                    f"SELECT id, ts, night, status, detail, alert_id, feishu{sel_img} "
+                    "FROM patrol_checks WHERE night=? OR ts LIKE ? ORDER BY id DESC",
+                    (day, f"{day}%"),
+                ).fetchall()
+            ]
+        if "alerts" in tables:
+            alerts = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, ts, type, level, detail, notified FROM alerts WHERE ts LIKE ? ORDER BY id DESC",
+                    (f"{day}%",),
+                ).fetchall()
+            ]
+
+    clear_count = sum(1 for c in checks if c.get("status") == "clear")
+    unknown_count = sum(1 for c in checks if c.get("status") == "unknown")
+    alert_checks = [c for c in checks if c.get("status") == "alert"]
+    alert_count = max(len(alert_checks), len(alerts))
+
+    tamper_count = sum(
+        1
+        for a in alerts
+        if a.get("type") == "camera_moved" or "防搬动" in str(a.get("detail") or "")
+    )
+    if tamper_count == 0 and alert_checks:
+        tamper_count = sum(1 for c in alert_checks if "防搬动" in str(c.get("detail") or ""))
+    intrusion_count = max(0, alert_count - tamper_count)
+
+    feishu_sent_count = sum(1 for c in alert_checks if c.get("feishu") == "sent")
+    if feishu_sent_count == 0 and alerts:
+        feishu_sent_count = sum(1 for a in alerts if int(a.get("notified") or 0) == 1)
+    photo_count = sum(1 for c in alert_checks if c.get("image_file"))
+
+    latest_alert = None
+    if alert_checks:
+        c0 = alert_checks[0]
+        latest_alert = {
+            "ts": c0.get("ts"),
+            "detail": c0.get("detail") or "",
+            "feishu": c0.get("feishu") or "off",
+            "has_photo": bool(c0.get("image_file")),
+        }
+    elif alerts:
+        a0 = alerts[0]
+        latest_alert = {
+            "ts": a0.get("ts"),
+            "detail": a0.get("detail") or "",
+            "feishu": "sent" if int(a0.get("notified") or 0) == 1 else "off",
+            "has_photo": False,
+        }
+
+    day_tag = f"{label}({day})" if label in ("今天", "昨天", "前天") else day
+    if not checks and not alerts:
+        answer = f"{day_tag}暂无门店闭店值守巡检或告警记录。"
+    elif alert_count == 0:
+        extra = f"，另有{unknown_count}次复核待确认" if unknown_count else ""
+        answer = f"{day_tag}门店闭店值守共巡检{len(checks)}次，入口无人一切正常，无告警{extra}。"
+    else:
+        kind_parts = []
+        if tamper_count:
+            kind_parts.append(f"六轴防搬动{tamper_count}次")
+        if intrusion_count:
+            kind_parts.append(f"闭店入侵{intrusion_count}次")
+        kind_txt = "、".join(kind_parts) if kind_parts else f"异常{alert_count}次"
+
+        latest_txt = ""
+        if latest_alert:
+            ts_raw = str(latest_alert.get("ts") or "")
+            m_hm = re.search(r"(\d{2}:\d{2})", ts_raw)
+            hm = m_hm.group(1) if m_hm else ts_raw[-8:-3]
+            det = re.sub(r"^\[[^\]]+\]\s*", "", str(latest_alert.get("detail") or "")).strip()
+            det = det[:26]
+            latest_txt = f"，最近一次在{hm}：{det}" if hm else f"，最近一次：{det}"
+
+        status_bits = []
+        if photo_count:
+            status_bits.append(f"高清抓拍{photo_count}张")
+        if feishu_sent_count:
+            status_bits.append(f"飞书已推送{feishu_sent_count}次")
+        tail = "（" + "、".join(status_bits) + "）" if status_bits else ""
+        answer = f"{day_tag}门店值守共触发{alert_count}次告警（{kind_txt}）{latest_txt}{tail}。"
+
+    return {
+        "ok": True,
+        "date": day,
+        "check_count": len(checks),
+        "clear_count": clear_count,
+        "unknown_count": unknown_count,
+        "alert_count": alert_count,
+        "tamper_count": tamper_count,
+        "intrusion_count": intrusion_count,
+        "feishu_sent_count": feishu_sent_count,
+        "photo_count": photo_count,
+        "latest_alert": latest_alert,
+        "answer": answer,
+    }
+
+
 def build_catalog_prompt_snippet(catalog: Optional[dict] = None) -> str:
     """生成注入 O5 taskPrompt 的动态板栗品种/规格/袋色与袋规说明。"""
     cat = catalog or load_catalog()

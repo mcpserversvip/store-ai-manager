@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
-from src import chestnut_ops, feishu_notify
+from src import chestnut_ops, feishu_notify, wake_word
 
 SHANGHAI = timezone(timedelta(hours=8))
 DEFAULT_WEB_PORT = 8088
@@ -983,6 +983,46 @@ _APP_HTML = r"""<!doctype html>
     </div>
     <div class="card">
       <div class="card-head">
+        <h2>离线语音唤醒与省流设置（sherpa-onnx 3.3M · 0 Token 待机）</h2>
+        <span id="wk-status-pill" class="pill pill-green">省流待唤醒</span>
+      </div>
+      <p style="font-size:12.5px;color:var(--sub);margin-bottom:12px;">待机时仅由本机离线监听自定义唤醒词（不耗云端 O5 Token）；命中后并行播报 O5 同款应答语并拉起实时对话，聊完说「先休息」或静默超时自动回待机。触发门限建议 0.20~0.35（越低越灵敏），输入任意中文即可自动转拼音，保存立即热生效。</p>
+      <div class="grid-form" style="margin-bottom:12px;">
+        <div class="field">
+          <label for="wk-reply">唤醒瞬时应答语（建议 3~6 字）</label>
+          <input id="wk-reply" maxlength="20" placeholder="在呢，请说。">
+        </div>
+        <div class="field">
+          <label for="wk-idle">对话静默自动休眠（省 Token）</label>
+          <select id="wk-idle">
+            <option value="30">静默 30 秒自动休眠</option>
+            <option value="60">静默 60 秒自动休眠（推荐）</option>
+            <option value="90">静默 90 秒自动休眠</option>
+            <option value="120">静默 120 秒自动休眠</option>
+            <option value="0">不自动休眠（需手动或口令「先休息」）</option>
+          </select>
+        </div>
+      </div>
+      <div class="head-tools" style="margin:0 0 12px;gap:14px;">
+        <label style="font-size:13px;display:flex;align-items:center;gap:6px;"><input id="wk-enabled" type="checkbox" checked> 启用离线语音唤醒省流模式（取消勾选则切为常开实时对话）</label>
+      </div>
+      <div class="table-wrapper" style="margin-bottom:10px;">
+        <table>
+          <thead><tr><th>自定义唤醒词（中文）</th><th>NPU 识别拼音（自动生成，可微调）</th><th style="width:110px;">触发门限</th><th style="width:76px;">操作</th></tr></thead>
+          <tbody id="wk-tbody"></tbody>
+        </table>
+      </div>
+      <div class="head-tools" style="gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <input id="wk-new-phrase" placeholder="输入新唤醒词（2~8个汉字，如：小栗子、老板查账）" style="flex:1;min-width:220px;padding:8px 11px;border:1px solid var(--border);border-radius:10px;font-size:13.5px;">
+        <button type="button" class="btn-sm" id="wk-add-btn">＋ 自动转拼音并添加</button>
+      </div>
+      <div class="draft-actions">
+        <button type="button" class="btn-primary btn-sm" id="wk-save-btn">保存唤醒设置并热生效</button>
+        <button type="button" class="btn-sm" id="wk-reset-btn">恢复默认（你好松果 / 松果掌柜）</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
         <h2>飞书群机器人推送设置（单向推送 · 不回写账本）</h2>
         <span id="fs-status-pill" class="pill pill-amber">未配置</span>
       </div>
@@ -1087,7 +1127,7 @@ const BAG_COLORS = {
   "黄袋":["#FEF3C7","#CA8A04"],"橙袋":["#FFEDD5","#EA580C"],"紫袋":["#F3E8FF","#9333EA"],
   "白袋":["#F3F4F6","#6B7280"],"黑袋":["#E5E7EB","#1F2937"]
 };
-let state = { catalog: null, drafts: [], currentView: 'overview' };
+let state = { catalog: null, drafts: [], wake: null, currentView: 'overview' };
 
 function todayISO(){
   const d = new Date();
@@ -1412,6 +1452,44 @@ async function loadFeishuStatus(){
   }catch(_e){}
 }
 
+function renderWakeTable(){
+  const wk = state.wake || { enabled: true, idle_sleep_sec: 60, reply_text: '在呢，请说。', keywords: [] };
+  const pill = document.getElementById('wk-status-pill');
+  pill.textContent = wk.enabled ? `省流待唤醒 · ${wk.keywords.length} 个词` : '常开演示模式';
+  pill.className = 'pill ' + (wk.enabled ? 'pill-green' : 'pill-amber');
+  document.getElementById('wk-enabled').checked = wk.enabled !== false;
+  document.getElementById('wk-reply').value = wk.reply_text || '在呢，请说。';
+  const idleSel = document.getElementById('wk-idle');
+  const iv = String(wk.idle_sleep_sec ?? 60);
+  if (!Array.from(idleSel.options).some(o => o.value === iv)){
+    const opt = document.createElement('option');
+    opt.value = iv; opt.textContent = `静默 ${iv} 秒自动休眠`;
+    idleSel.appendChild(opt);
+  }
+  idleSel.value = iv;
+
+  const tb = document.getElementById('wk-tbody');
+  tb.innerHTML = (wk.keywords || []).map((k, i) => `<tr>
+    <th scope="row"><input class="wk-phrase" data-i="${i}" value="${esc(k.phrase)}" style="width:130px;"></th>
+    <td data-label="NPU 识别拼音"><input class="wk-pinyin" data-i="${i}" value="${esc(k.pinyin)}" style="width:210px;font-family:monospace;"></td>
+    <td data-label="触发门限"><input class="wk-gate" data-i="${i}" type="number" step="0.005" min="0.005" max="0.8" value="${esc(k.gate)}" style="width:88px;"></td>
+    <td data-label="操作"><button type="button" class="btn-danger btn-sm wk-del" data-i="${i}">删除</button></td>
+  </tr>`).join('');
+  tb.querySelectorAll('.wk-del').forEach(b => b.addEventListener('click', () => {
+    if ((state.wake.keywords || []).length <= 1) return toast('至少保留 1 个唤醒词');
+    state.wake.keywords.splice(Number(b.dataset.i), 1);
+    renderWakeTable();
+  }));
+}
+
+async function loadWakeConfig(){
+  try{
+    const res = await api('/api/wake');
+    state.wake = res.wake;
+    renderWakeTable();
+  }catch(_e){}
+}
+
 function loadCurrentView(){
   updateExportLinks();
   if (state.currentView === 'overview') loadOverview();
@@ -1419,7 +1497,7 @@ function loadCurrentView(){
   else if (state.currentView === 'drafts') loadDrafts();
   else if (state.currentView === 'catalog') loadCatalog();
   else if (state.currentView === 'logs') loadLogs();
-  else if (state.currentView === 'device') loadFeishuStatus();
+  else if (state.currentView === 'device'){ loadWakeConfig(); loadFeishuStatus(); }
 }
 
 function syncManualKind(){
@@ -1575,6 +1653,51 @@ document.getElementById('save-cat-btn').addEventListener('click', async () => {
     await api('/api/catalog', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({catalog: payload})});
     toast('板栗品种词典已保存并同步！');
     loadCatalog();
+  }catch(err){ toast(err.message); }
+});
+
+document.getElementById('wk-add-btn').addEventListener('click', async () => {
+  const inp = document.getElementById('wk-new-phrase');
+  const phrase = inp.value.trim();
+  if (!phrase) return toast('请先输入自定义唤醒词');
+  if (!state.wake) state.wake = { enabled: true, idle_sleep_sec: 60, reply_text: '在呢，请说。', keywords: [] };
+  if (state.wake.keywords.length >= 6) return toast('最多支持 6 个自定义唤醒词');
+  try{
+    const res = await api('/api/wake/pinyin', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({phrase})});
+    state.wake.keywords.push({ phrase, pinyin: res.pinyin, gate: res.default_gate });
+    inp.value = '';
+    renderWakeTable();
+    toast(`已转拼音「${res.pinyin}」，请点保存生效`);
+  }catch(err){ toast(err.message); }
+});
+document.getElementById('wk-save-btn').addEventListener('click', async () => {
+  const phrases = document.querySelectorAll('.wk-phrase');
+  const pinyins = document.querySelectorAll('.wk-pinyin');
+  const gates = document.querySelectorAll('.wk-gate');
+  const keywords = Array.from(phrases).map((el, i) => ({
+    phrase: el.value.trim(),
+    pinyin: pinyins[i].value.trim(),
+    gate: Number(gates[i].value),
+  }));
+  const payload = {
+    enabled: document.getElementById('wk-enabled').checked,
+    idle_sleep_sec: Number(document.getElementById('wk-idle').value),
+    reply_text: document.getElementById('wk-reply').value.trim() || '在呢，请说。',
+    keywords,
+  };
+  try{
+    const res = await api('/api/wake', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    state.wake = res.wake;
+    renderWakeTable();
+    toast('离线唤醒词已保存并在松果 CAM 热生效！');
+  }catch(err){ toast(err.message); }
+});
+document.getElementById('wk-reset-btn').addEventListener('click', async () => {
+  try{
+    const res = await api('/api/wake', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({reset: true})});
+    state.wake = res.wake;
+    renderWakeTable();
+    toast('已恢复默认唤醒词（你好松果 / 松果掌柜）');
   }catch(err){ toast(err.message); }
 });
 
@@ -1811,6 +1934,10 @@ def make_web_console_server(
                 self._send_json(200, {"ok": True, "feishu": feishu_notify.public_config_status(db_path)})
                 return
 
+            if path == "/api/wake":
+                self._send_json(200, {"ok": True, "wake": wake_word.load_config(db_path)})
+                return
+
             if path.startswith("/api/evidence/"):
                 fname = path[len("/api/evidence/"):]
                 ev = feishu_notify.safe_evidence_path(db_path, fname)
@@ -1972,6 +2099,21 @@ def make_web_console_server(
                     if on_data_change:
                         on_data_change("catalog_updated")
                     self._send_json(200, {"ok": True, "catalog": saved})
+                    return
+
+                if path == "/api/wake":
+                    raw_cfg = wake_word.DEFAULT_CONFIG if body.get("reset") else body
+                    saved_wk = wake_word.save_config(db_path, raw_cfg)
+                    if on_data_change:
+                        on_data_change("wake_config_updated")
+                    self._send_json(200, {"ok": True, "wake": saved_wk})
+                    return
+
+                if path == "/api/wake/pinyin":
+                    phrase = str(body.get("phrase") or "").strip()
+                    py = wake_word.chinese_to_pinyin(phrase)
+                    gate = wake_word._default_gate_for_phrase(phrase, len(py.split()))
+                    self._send_json(200, {"ok": True, "phrase": phrase, "pinyin": py, "default_gate": gate})
                     return
 
                 if path == "/api/feishu/config":
