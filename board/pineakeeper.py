@@ -103,7 +103,7 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "2. 店长口述从冻库/库房取货（同样支持一次报多笔品种放入 lines），先调用 draft_warehouse_pickup 生成库房入库草稿；"
         "如果店长说「把欠库的货补齐」「一键补齐欠库」「把今天缺的货从冻库补平」，调用 draft_shortage_restock 自动生成全部欠库的1B冻库取货草稿并复述，等店长确认后再调用 confirm_draft 一次性补平；"
         "3. 如果店长只说几袋没说每袋多少斤（30/50/100斤），或没说品种/金额，必须按工具提示先追问清楚，绝不瞎猜；"
-        "4. 草稿生成后，完整简短复述笔数、每笔编号要点（有地区务必报出地区＋客户、品种、斤数、金额）和总账，请店长核对；若工具返回 has_duplicates=true，务必第一时间清晰播报具体哪几条今天已经录入过（如「注意第1条内江老王勾七800元、第3条唐山老王迁西900元今天已录过」），并提醒店长可说「删掉重复的」（调用 edit_draft_line(action='remove_duplicates') 一键剔除重复项只留新账）或明确说「确认重复入账」；若店长指出某一条需要修正（如「把第2条金额改成950」「第1条地区改成承德」「第3条客户改成老李」「删掉第4条」「再加一条绵阳老周50斤冰板栗500块」），立即调用 edit_draft_line 按编号实时修正并复述更新后的明细与总账；"
+        "4. 草稿生成后，完整简短复述笔数、每笔编号要点（有地区务必报出地区＋客户、品种、斤数、金额）和总账，请店长核对；若工具返回 has_duplicates=true，务必第一时间清晰播报具体哪几条今天已经录入过（如「注意第1条内江老王勾七800元、第3条唐山老王迁西900元今天已录过」），并提醒店长可说「删掉重复的」（调用 edit_draft_line(action='remove_duplicates') 一键剔除重复项只留新账）或明确说「确认重复入账」；若工具提示某条「单价除不尽」（如约2.67元/斤），也务必顺口提醒店长核对确认，核对无误可直接说「确认入账」；若店长指出某一条需要修正（如「把第2条金额改成950」「第1条地区改成承德」「第3条客户改成老李」「删掉第4条」「再加一条绵阳老周50斤冰板栗500块」），立即调用 edit_draft_line 按编号实时修正并复述更新后的明细与总账；"
         "5. 只有店长明确说出确认（如「确认」「确认入账」「没问题记上」）后，才调用 confirm_draft 完成正式入账与库存更新；若草稿包含今日重复提醒，必须等店长明确说出「确认重复入账」「没关系都记上」时才传 allow_duplicates=true 调用 confirm_draft；"
         "如果店长说「取消」「不对」「作废」，调用 cancel_draft。闲聊、询价、旁人插话绝不建草稿也不确认！"
         "【拍单】店长说拍手写单或打印单时调用 request_capture(kind='receipt')，告知屏幕已切入拍单框。"
@@ -929,10 +929,16 @@ def make_observable_lab_server(
                     doc_no=args.get("doc_no"),
                     ttl_seconds=180 if len(extracted) > 1 else chestnut_ops.DEFAULT_DRAFT_TTL_SECONDS,
                 )
+                has_hard = any(ln.get("problem") for ln in (draft.get("lines") or []))
+                non_dup_warns = [w for w in (draft.get("warnings") or []) if "疑似重复" not in w]
                 if draft.get("has_duplicates"):
                     warn_part = draft["duplicate_voice_alert"]
+                    if non_dup_warns:
+                        warn_part += "另提醒：" + "；".join(non_dup_warns) + "。"
+                elif has_hard:
+                    warn_part = "注意存在算术异常禁止入账：" + "；".join(draft["warnings"]) + "，请核对后说修改第几条或取消。"
                 elif draft["warnings"]:
-                    warn_part = "注意：" + "；".join(draft["warnings"]) + "，可说修改第几条或点屏核对。"
+                    warn_part = "提醒：" + "；".join(draft["warnings"]) + "。如核对无误可直接说「确认入账」，或说修改第几条。"
                 else:
                     warn_part = "屏幕已切到核对卡，可按编号语音修正，核对无误请说「确认入账」或点屏确认。"
                 return {
@@ -972,11 +978,18 @@ def make_observable_lab_server(
                     "add": f"已追加第{updated['edited_line_no']}条",
                     "remove_duplicates": f"已一键剔除{updated.get('removed_dup_count', 0)}条重复账目，保留{len(updated.get('lines') or [])}条新账",
                 }.get(updated["edit_action"], "已更新草稿")
-                dup_tail = (
-                    updated["duplicate_voice_alert"]
-                    if updated.get("has_duplicates")
-                    else "核对无误请说「确认入账」。"
-                )
+                has_hard = any(ln.get("problem") for ln in (updated.get("lines") or []))
+                non_dup_warns = [w for w in (updated.get("warnings") or []) if "疑似重复" not in w]
+                if updated.get("has_duplicates"):
+                    dup_tail = updated["duplicate_voice_alert"]
+                    if non_dup_warns:
+                        dup_tail += "另提醒：" + "；".join(non_dup_warns) + "。"
+                elif has_hard:
+                    dup_tail = "注意存在算术异常禁止入账：" + "；".join(updated["warnings"]) + "，请修改或取消。"
+                elif non_dup_warns:
+                    dup_tail = "提醒：" + "；".join(non_dup_warns) + "。如核对无误可直接说「确认入账」。"
+                else:
+                    dup_tail = "核对无误请说「确认入账」。"
                 return {
                     "ok": True,
                     "draft_id": updated["draft_id"],

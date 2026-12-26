@@ -1315,7 +1315,12 @@ class ModernRenderer:
                     )
                     draw.text((vx + 22, vy + vh - 34), _truncate(draw, tip, self.fonts.get(12), vw - 44), font=self.fonts.get(12), fill=ROSE)
                 elif has_soft_warn:
-                    draw.text((vx + 22, vy + vh - 34), "提示：Jev 偏低，核对无误可直接点【整单确认】", font=self.fonts.get(12), fill=AMBER)
+                    w_list = [str(w).strip() for w in (draft.get("warnings") or []) if str(w or "").strip()]
+                    if w_list and "Jev" not in w_list[0]:
+                        soft_tip = f"⚠ {w_list[0]} · 无误可点确认"
+                    else:
+                        soft_tip = "提示：Jev 偏低，核对无误可直接点【整单确认】"
+                    draw.text((vx + 22, vy + vh - 34), _truncate(draw, soft_tip, self.fonts.get(12), vw - 44), font=self.fonts.get(12), fill=AMBER)
                 else:
                     draw.text((vx + 22, vy + vh - 34), "可直接说「确认入账」或点右侧【整单确认】", font=self.fonts.get(12), fill=CHESTNUT)
 

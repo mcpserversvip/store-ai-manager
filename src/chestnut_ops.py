@@ -329,6 +329,7 @@ def normalize_line(raw_line: dict, *, kind: str, catalog: Optional[dict] = None)
         pack_desc = f"{qty:g}箱"
 
     problem: Optional[str] = None
+    soft_warning: Optional[str] = None
     unit_price = raw_line.get("unit_price")
     if unit_price is None:
         unit_price = raw_line.get("price")
@@ -348,14 +349,37 @@ def normalize_line(raw_line: dict, *, kind: str, catalog: Optional[dict] = None)
             if amount_cents <= 0:
                 problem = "销售金额必须大于 0"
 
-        # 双口径校验：按基准单位（元/斤或元/箱）或按袋（元/袋）
+        # 双口径校验：按基准单位（元/斤或元/箱）或按袋（元/袋）；除不尽导致的 2 位小数舍入差转为软告警提醒确认，不硬拦截
         if has_price and has_amount:
             by_base = int(round(base_qty * unit_price * 100))
             by_pack = int(round(qty * unit_price * 100))
+            base_round_ok = (
+                amount_cents > 0
+                and base_qty > 0
+                and round(unit_price, 2) == round((amount_cents / 100.0) / base_qty, 2)
+                and abs(by_base - amount_cents) <= int(round(base_qty * 0.5)) + 1
+            )
+            pack_round_ok = (
+                unit == "袋"
+                and amount_cents > 0
+                and qty > 0
+                and round(unit_price, 2) == round((amount_cents / 100.0) / qty, 2)
+                and abs(by_pack - amount_cents) <= int(round(qty * 0.5)) + 1
+            )
             if abs(by_base - amount_cents) <= 1:
                 price_basis = f"元/{base_unit}"
             elif unit == "袋" and abs(by_pack - amount_cents) <= 1:
                 price_basis = "元/袋"
+            elif base_round_ok:
+                price_basis = f"元/{base_unit}"
+                soft_warning = (
+                    f"单价除不尽（约 {unit_price:.2f} 元/{base_unit}，按实填 {amount_cents/100:.2f} 元计，请核对）"
+                )
+            elif pack_round_ok:
+                price_basis = "元/袋"
+                soft_warning = (
+                    f"单价除不尽（约 {unit_price:.2f} 元/袋，按实填 {amount_cents/100:.2f} 元计，请核对）"
+                )
             else:
                 problem = f"金额与数量×单价不符（算得 {by_base/100:.2f} 元，实填 {amount_cents/100:.2f} 元）"
         elif has_price and not has_amount:
@@ -367,6 +391,10 @@ def normalize_line(raw_line: dict, *, kind: str, catalog: Optional[dict] = None)
         elif has_amount and not has_price:
             unit_price = round((amount_cents / 100.0) / base_qty, 2)
             price_basis = f"元/{base_unit}"
+            if amount_cents > 0 and abs(int(round(base_qty * unit_price * 100)) - amount_cents) > 1:
+                soft_warning = (
+                    f"单价除不尽（约 {unit_price:.2f} 元/{base_unit}，按总价 {amount_cents/100:.2f} 元计，请核对）"
+                )
     else:
         # 1B 库房取货不计销售额
         unit_price = None
@@ -393,6 +421,7 @@ def normalize_line(raw_line: dict, *, kind: str, catalog: Optional[dict] = None)
         "price_basis": price_basis,
         "amount_cents": amount_cents,
         "problem": problem,
+        "soft_warning": soft_warning,
     }
 
 
@@ -617,6 +646,7 @@ def create_draft(
     total_cents = sum(ln["amount_cents"] for ln in normalized_lines)
     total_base = round(sum(ln["base_qty"] for ln in normalized_lines), 3)
     warnings = [f"第{i+1}行：{ln['problem']}" for i, ln in enumerate(normalized_lines) if ln.get("problem")]
+    warnings.extend(f"第{i+1}条：{ln['soft_warning']}" for i, ln in enumerate(normalized_lines) if ln.get("soft_warning"))
     if extra_warnings:
         warnings.extend(str(w).strip() for w in extra_warnings if str(w or "").strip())
 
@@ -1316,6 +1346,7 @@ def update_draft(
             total_cents = sum(ln["amount_cents"] for ln in normalized_lines)
             total_base = round(sum(ln["base_qty"] for ln in normalized_lines), 3)
             warnings = [f"第{i+1}行：{ln['problem']}" for i, ln in enumerate(normalized_lines) if ln.get("problem")]
+            warnings.extend(f"第{i+1}条：{ln['soft_warning']}" for i, ln in enumerate(normalized_lines) if ln.get("soft_warning"))
             doc_clean = str(doc_no).strip() if doc_no and str(doc_no).strip() else None
 
             cust_clean, reg_clean, summary = _summarize_parties_and_draft(

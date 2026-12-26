@@ -578,7 +578,7 @@ class ChestnutOpsTests(unittest.TestCase):
         )
         chestnut_ops.confirm_draft(self.db, d0["draft_id"], now_fn=lambda: self.now)
 
-        # 口述 3 笔，其中第 3 笔为 150 斤 400 元（400/150=2.6666... -> 展示均价 2.67）
+        # 口述 3 笔，其中第 3 笔为 150 斤 400 元（400/150=2.6666... -> 展示均价 2.67，属于除不尽软告警）
         d1 = chestnut_ops.create_draft(
             self.db,
             kind="sale",
@@ -590,22 +590,44 @@ class ChestnutOpsTests(unittest.TestCase):
             now_fn=lambda: self.now,
         )
         self.assertTrue(d1["has_duplicates"])
-        self.assertEqual(d1["warnings"], [d1["warnings"][0]])  # 仅有重复警告，无算术警告
+        self.assertIsNone(d1["lines"][2]["problem"])
+        self.assertTrue(any("单价除不尽" in w for w in d1["warnings"]))
 
-        # 删掉重复项后，宜宾廖大姐 150斤 400元 不应产生 400.50!=400.00 假算术拦截
+        # 删掉重复项后，宜宾廖大姐 150斤 400元 仍为软告警提醒、绝不触发假算术拦截
         after = chestnut_ops.edit_draft_line(
             self.db, d1["draft_id"], action="remove_duplicates", now_fn=lambda: self.now
         )
         self.assertEqual(len(after["lines"]), 2)
         self.assertIsNone(after["lines"][1]["problem"])
+        self.assertTrue(any("单价除不尽" in w for w in after["warnings"]))
         self.assertEqual(after["lines"][1]["amount_cents"], 40000)
 
-        # 确认入账应直接成功
+        # 确认入账应直接成功（不报 400）
         res = chestnut_ops.confirm_draft(
             self.db, d1["draft_id"], confirmed_by="voice_2step", allow_duplicates=False, now_fn=lambda: self.now
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["draft"]["total_amount_cents"], 105000)
+
+        # 纸单/语音同时给出 2 位四舍五入单价 2.67 与总价 400 元（150×2.67=400.50）：转为软告警提醒确认而非硬拦截
+        d_round = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            lines=[{"region": "宜宾", "customer": "廖大姐", "variety": "勾八板栗", "qty": 150, "unit": "斤", "unit_price": 2.67, "amount": 400}],
+            now_fn=lambda: self.now,
+        )
+        self.assertIsNone(d_round["lines"][0]["problem"])
+        self.assertTrue(any("单价除不尽" in w for w in d_round["warnings"]))
+        self.assertTrue(chestnut_ops.confirm_draft(self.db, d_round["draft_id"], now_fn=lambda: self.now)["ok"])
+
+        # 除得尽的账单（100斤 650元 = 6.50元/斤）不产生任何告警噪音
+        d_exact = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            lines=[{"region": "绵阳", "customer": "周老板", "variety": "老树板栗", "qty": 100, "unit": "斤", "amount": 650}],
+            now_fn=lambda: self.now,
+        )
+        self.assertEqual(d_exact["warnings"], [])
 
         # 同时验证：真正有算术错误的草稿经其他行修改后仍严格拦截，绝不被洗白
         bad_d = chestnut_ops.create_draft(
