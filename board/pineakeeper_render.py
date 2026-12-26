@@ -83,6 +83,7 @@ BUTTON_THEMES = {
     "pat_cancel_verify": ("card", SLATE, SLATE_SOFT, "close"),
     "go_catalog": ("card", VIOLET, VIOLET_SOFT, "catalog"),
     "stk_count": ("solid", SKY, SKY_SOFT, "camera"),
+    "stk_restock_shortage": ("solid", EMERALD, EMERALD_SOFT, "check"),
     "stk_next": ("card", SLATE, SLATE_SOFT, "swap"),
     "stk_refresh": ("solid", CHESTNUT, CHESTNUT_SOFT, "refresh"),
     "cat_next": ("solid", SKY, SKY_SOFT, "swap"),

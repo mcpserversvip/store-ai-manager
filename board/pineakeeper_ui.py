@@ -1172,7 +1172,20 @@ class PineaKeeperState:
                            "不改系统时钟", tone="tap"),
                 ])
         elif self.page == "stock":
+            short_n = int(self.metrics.get("shortage_count", 0))
             if self.enable_stock:
+                btns.append(
+                    Button(
+                        "stk_restock_shortage",
+                        f"补欠库({short_n})" if short_n > 0 else "无欠库",
+                        Rect(268, 10, 98, 46),
+                        C_GREEN if short_n > 0 else C_SLATE,
+                        C_GREEN_HI if short_n > 0 else C_SLATE_HI,
+                        enabled=short_n > 0,
+                        tone="confirm",
+                        hit_rect=Rect(260, 0, 110, 68),
+                    )
+                )
                 btns.extend([
                     Button("stk_count", "实拍盘点", Rect(20, 356, 142, 102), C_BLUE, C_BLUE_HI, "视觉核箱数", tone="shutter"),
                     Button("go_catalog", "品种预设", Rect(174, 356, 142, 102), C_PURPLE, C_PURPLE_HI, "词典与袋规", tone="tap"),
@@ -1181,9 +1194,19 @@ class PineaKeeperState:
                 ])
             else:
                 btns.extend([
-                    Button("go_catalog", "品种预设", Rect(24, 356, 190, 102), C_PURPLE, C_PURPLE_HI, "品种/大中小标/袋色", tone="tap"),
-                    Button("stk_next", "翻页查看", Rect(226, 356, 190, 102), C_SLATE, C_SLATE_HI, "切换库存列表", tone="tap"),
-                    Button("stk_refresh", "刷新库存", Rect(428, 356, 190, 102), C_AMBER, C_AMBER_HI, "重读最新结存", tone="tap"),
+                    Button(
+                        "stk_restock_shortage",
+                        "一键补欠库" if short_n > 0 else "暂无欠库",
+                        Rect(20, 356, 142, 102),
+                        C_GREEN if short_n > 0 else C_SLATE,
+                        C_GREEN_HI if short_n > 0 else C_SLATE_HI,
+                        f"补平 {short_n} 项欠库" if short_n > 0 else "当前现货充足",
+                        enabled=short_n > 0,
+                        tone="confirm",
+                    ),
+                    Button("go_catalog", "品种预设", Rect(174, 356, 142, 102), C_PURPLE, C_PURPLE_HI, "词典与袋规", tone="tap"),
+                    Button("stk_next", "翻页查看", Rect(328, 356, 142, 102), C_SLATE, C_SLATE_HI, "切换列表", tone="tap"),
+                    Button("stk_refresh", "刷新库存", Rect(482, 356, 142, 102), C_AMBER, C_AMBER_HI, "重读结存", tone="tap"),
                 ])
         elif self.page == "catalog":
             btns.extend([
@@ -1853,6 +1876,29 @@ class PineaKeeperState:
             return {"event": "patrol_auto", "running": self.patrol_auto_running}
 
         # 5. 门店库存与品种预设页动作
+        if bid == "stk_restock_shortage":
+            from src import chestnut_ops
+
+            res = chestnut_ops.draft_shortage_restock(
+                self.db_path, source="touch", now_fn=self._now_fn
+            )
+            if not res.get("has_shortage"):
+                self._emit_feedback(x, y, btn=btn, ok=False, tone="tap")
+                self.refresh_metrics()
+                self.set_toast("当前所有品种现货充足，无需补欠库", C_GREEN, duration=2.4)
+                return {"event": "stk_restock_empty", "result": res}
+            self.page = "receipt"
+            self.receipt_preview_mode = False
+            self.receipt_idle_modal_open = False
+            self._reload_pending_receipts()
+            self.refresh_metrics()
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="confirm")
+            cnt = int(res.get("shortage_count", 0))
+            msg = f"已生成 {cnt} 项欠库 1B 补录草稿，点【整单确认】一次补平"
+            self.receipt_last_msg = msg
+            self.set_toast(msg, C_GREEN, duration=3.6)
+            return {"event": "stk_restock_drafted", "page": "receipt", "draft": res["draft"], "shortage_count": cnt}
+
         if bid == "stk_next":
             items = self.metrics.get("stock_items", [])
             if len(items) > 4:

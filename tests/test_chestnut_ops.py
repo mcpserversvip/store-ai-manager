@@ -316,6 +316,46 @@ class ChestnutOpsTests(unittest.TestCase):
         self.assertEqual({r["customer"] for r in rows}, {"李三哥", "老王", "张姐"})
         self.assertAlmostEqual(sum(r["amount_yuan"] for r in rows), 3700.0)
 
+    def test_draft_shortage_restock_voice_and_touch_clears_all_shortages_atomically(self):
+        """验证一键补欠库：先制造 2 项欠库 -> 自动生成 1B 库房取货草稿 -> 确认后欠库归零且不计销售额。"""
+        # 1. 无欠库时返回 has_shortage=False，不建空草稿
+        empty = chestnut_ops.draft_shortage_restock(self.db, source="voice", now_fn=lambda: self.now)
+        self.assertTrue(empty["ok"])
+        self.assertFalse(empty["has_shortage"])
+        self.assertIsNone(empty["draft"])
+
+        # 2. 卖 200 斤勾七板栗 + 100 斤云南板栗(小标)，造成 2 项 2A 欠库
+        sale_d = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            lines=[
+                {"variety": "勾七板栗", "qty": 200, "unit": "斤", "amount": 1600},
+                {"variety": "云南板栗", "grade": "小标", "qty": 100, "unit": "斤", "amount": 800},
+            ],
+            now_fn=lambda: self.now,
+        )
+        chestnut_ops.confirm_draft(self.db, sale_d["draft_id"], now_fn=lambda: self.now)
+        day = self.now.date().isoformat()
+        self.assertEqual(chestnut_ops.query_stock_summary(self.db, biz_date=day)["shortage_count"], 2)
+
+        # 3. 语音/触屏一键生成全部欠库的 1B 取货草稿
+        restock = chestnut_ops.draft_shortage_restock(self.db, source="voice", now_fn=lambda: self.now)
+        self.assertTrue(restock["ok"])
+        self.assertTrue(restock["has_shortage"])
+        self.assertEqual(restock["shortage_count"], 2)
+        d_pick = restock["draft"]
+        self.assertEqual(d_pick["kind"], "pickup")
+        self.assertEqual(d_pick["total_amount_yuan"], 0.0)
+        self.assertEqual(len(d_pick["lines"]), 2)
+
+        # 4. 整单确认后全部欠库清零，销售额仍为原 2400 元
+        c_res = chestnut_ops.confirm_draft(self.db, d_pick["draft_id"], confirmed_by="voice_2step", now_fn=lambda: self.now)
+        self.assertTrue(c_res["ok"])
+        after = chestnut_ops.query_stock_summary(self.db, biz_date=day)
+        self.assertEqual(after["shortage_count"], 0)
+        for it in after["items"]:
+            self.assertAlmostEqual(it["balance"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

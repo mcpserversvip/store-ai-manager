@@ -987,6 +987,63 @@ def query_stock_summary(
     }
 
 
+def draft_shortage_restock(
+    db_path: Path,
+    *,
+    variety_query: Optional[str] = None,
+    source: str = "voice",
+    ttl_seconds: int = 180,
+    now_fn: Optional[Callable[[], datetime]] = None,
+    catalog: Optional[dict] = None,
+) -> dict:
+    """将当前全部（或指定品种的）账面欠库一次性生成 1B 库房取货待核草稿，经确认后统一补平。"""
+    cat = catalog or load_catalog()
+    day = now_fn().date().isoformat() if now_fn else None
+    stock = query_stock_summary(db_path, biz_date=day, variety_query=variety_query, catalog=cat)
+    shortages = [it for it in stock["items"] if it.get("shortage_warning") and float(it.get("need_pickup") or 0) > 0]
+    if not shortages:
+        who = f"「{variety_query}」" if variety_query and str(variety_query).strip() else "所有品种"
+        return {
+            "ok": True,
+            "has_shortage": False,
+            "shortage_count": 0,
+            "draft": None,
+            "answer": f"当前门店{who}现货充足，没有欠库需要补录。",
+        }
+
+    lines = [
+        {
+            "variety": it["variety_name"],
+            "grade": it.get("grade"),
+            "bag_color": it.get("bag_color"),
+            "qty": float(it["need_pickup"]),
+            "unit": it.get("base_unit") or "斤",
+        }
+        for it in shortages
+    ]
+    draft = create_draft(
+        db_path,
+        kind="pickup",
+        lines=lines,
+        source=source,
+        ttl_seconds=ttl_seconds,
+        now_fn=now_fn,
+        catalog=cat,
+    )
+    brief_parts = []
+    for it in shortages[:4]:
+        tag = it["variety_name"] + (f"({it['grade']})" if it.get("grade") else "")
+        brief_parts.append(f"{tag}{it['need_pickup']:g}{it['base_unit']}")
+    more = f"等共{len(shortages)}项" if len(shortages) > 4 else f"共{len(shortages)}项"
+    return {
+        "ok": True,
+        "has_shortage": True,
+        "shortage_count": len(shortages),
+        "draft": draft,
+        "answer": f"已为您生成全部欠库的冻库取货草稿（{'、'.join(brief_parts)}{more}），请说「确认入账」或在屏上点【整单确认】一次性补平。",
+    }
+
+
 _ATTENDANCE_REASON_ZH = {
     "face_unregistered": "未录入人脸",
     "face_mismatch": "人脸与工号不符",

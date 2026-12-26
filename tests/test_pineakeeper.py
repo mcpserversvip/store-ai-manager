@@ -1137,8 +1137,52 @@ class PineaKeeperTests(unittest.TestCase):
         names = {t["name"] for t in cfg["tools"]["custom"]["http"]}
         self.assertIn("set_store_location", names)
         self.assertIn("query_weather", names)
+        self.assertIn("draft_shortage_restock", names)
         self.assertIn("query_weather", cfg["foreground"]["taskPrompt"])
         self.assertIn("set_store_location", cfg["foreground"]["taskPrompt"])
+        self.assertIn("draft_shortage_restock", cfg["foreground"]["taskPrompt"])
+
+    def test_stock_page_one_tap_restock_shortage_button_and_confirm(self):
+        from board import pineakeeper_render
+        from src import chestnut_ops
+
+        # 1. 无欠库时门店库存页按钮禁用显示「暂无欠库」
+        self.state.page = "stock"
+        self.state.refresh_metrics()
+        b_empty = next(b for b in self.state.current_buttons() if b.id == "stk_restock_shortage")
+        self.assertFalse(b_empty.enabled)
+
+        # 2. 制造 2 项欠库 -> 刷新后按钮亮绿可用，点按自动生成 1B 补录草稿并跳核对页
+        sd = chestnut_ops.create_draft(
+            self.db_path,
+            kind="sale",
+            lines=[
+                {"variety": "勾七板栗", "qty": 200, "unit": "斤", "amount": 1600},
+                {"variety": "冰板栗", "qty": 100, "unit": "斤", "amount": 1000},
+            ],
+            now_fn=self.state.now_dt,
+        )
+        chestnut_ops.confirm_draft(self.db_path, sd["draft_id"], now_fn=self.state.now_dt)
+        self.state.refresh_metrics()
+        self.assertEqual(self.state.metrics["shortage_count"], 2)
+
+        b_ready = next(b for b in self.state.current_buttons() if b.id == "stk_restock_shortage")
+        self.assertTrue(b_ready.enabled)
+        self.assertEqual(pineakeeper_render.ModernRenderer().render(self.state).size, (640, 480))
+
+        bx, by = _btn_center(self.state, "stk_restock_shortage")
+        self.clock.advance(0.5)
+        res = self.state.tap(bx, by)
+        self.assertEqual(res["event"], "stk_restock_drafted")
+        self.assertEqual(self.state.page, "receipt")
+        self.assertEqual(res["shortage_count"], 2)
+
+        # 3. 点右侧【整单确认】一次补平全部 2 项欠库并自动返主页
+        cx, cy = _btn_center(self.state, "rcp_confirm")
+        self.clock.advance(0.5)
+        self.state.tap(cx, cy)
+        self.assertEqual(self.state.metrics["shortage_count"], 0)
+        self.assertEqual(self.state.page, "home")
 
 
 if __name__ == "__main__":

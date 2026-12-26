@@ -101,6 +101,7 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "【两阶段语音录单与库房取货】"
         "1. 店长口述卖货或发货（如「今天老王要了300斤迁西板栗大标900块」或「6袋50斤装」），先调用 draft_sale_order 生成待核草稿；"
         "2. 店长口述从冻库/库房取货（如「去冻库取800斤迁西板栗」或「8袋100斤装」），先调用 draft_warehouse_pickup 生成库房入库草稿；"
+        "如果店长说「把欠库的货补齐」「一键补齐欠库」「把今天缺的货从冻库补平」，调用 draft_shortage_restock 自动生成全部欠库的1B冻库取货草稿并复述，等店长确认后再调用 confirm_draft 一次性补平；"
         "3. 如果店长只说几袋没说每袋多少斤（30/50/100斤），或没说品种/金额，必须按工具提示先追问清楚，绝不瞎猜；"
         "4. 草稿生成后，完整简短复述客户、品种、规格（大/中/小标）、袋色、换算后的总斤数和金额，请店长说「确认入账」或点屏确认；"
         "5. 只有店长明确说出确认（如「确认」「确认入账」「没问题记上」）后，才调用 confirm_draft 完成正式入账与库存更新；"
@@ -300,6 +301,19 @@ def build_headless_o5_config(
                     "unit": {"type": "string", "description": "斤、公斤、袋或箱"},
                     "bag_weight_jin": {"type": "number", "description": "按袋取货时每袋斤数（如30/50/100）"},
                     "lines": {"type": "array", "description": "多品种取货明细，可省略", "items": {"type": "object"}},
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "draft_shortage_restock",
+            "description": "将门店当前全部（或指定品种）2A 账面欠库一次性生成 1B 冻库取货待核草稿（不计销售额），经店长确认后一次补平欠库。",
+            "url": f"{base_url}/tools/draft_shortage_restock",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "variety": {"type": "string", "description": "可选，仅补指定品种时填写；补齐全部欠库务必省略"},
                 },
             },
             "foreground": True,
@@ -751,6 +765,7 @@ class HeadlessVoiceController:
 CHESTNUT_ROUTES = {
     "/tools/draft_sale_order",
     "/tools/draft_warehouse_pickup",
+    "/tools/draft_shortage_restock",
     "/tools/confirm_draft",
     "/tools/cancel_draft",
     "/tools/query_store_stock",
@@ -863,6 +878,16 @@ def make_observable_lab_server(
                     "draft": draft,
                     "answer": f"草稿#{draft['draft_id']}：{draft['summary']}。{warn_part}",
                 }
+            if path == "/tools/draft_shortage_restock":
+                res = chestnut_ops.draft_shortage_restock(
+                    db_target,
+                    variety_query=args.get("variety"),
+                    source="voice",
+                )
+                if res.get("draft"):
+                    res["draft_id"] = res["draft"]["draft_id"]
+                    res["version"] = res["draft"]["version"]
+                return res
             if path == "/tools/confirm_draft":
                 did = self._resolve_draft_id(args)
                 ver = args.get("version")
@@ -1499,8 +1524,8 @@ def run_app(
                 sleep_requested_at[0] = time.monotonic() + 3.4
                 state.on_voice_event(route, ans or "即将进入省流待唤醒")
                 return
-            if route in ("/tools/draft_sale_order", "/tools/draft_warehouse_pickup"):
-                if payload.get("ok"):
+            if route in ("/tools/draft_sale_order", "/tools/draft_warehouse_pickup", "/tools/draft_shortage_restock"):
+                if payload.get("ok") and (route != "/tools/draft_shortage_restock" or payload.get("has_shortage")):
                     state.receipt_preview_mode = False
                     auto_p = None if state.page == "patrol" else "receipt"
                     state.on_voice_event(route, ans, auto_page=auto_p)
