@@ -460,6 +460,10 @@ class PineaKeeperState:
         self.attendance_matched_staff_id: Optional[str] = None
         self.attendance_matched_score: float = 0.0
         self.attendance_face_updated_at: float = 0.0
+        self.attendance_voice_session: bool = False
+        self.attendance_voice_direction: str = "in"
+        self.attendance_last_punched_id: Optional[str] = None
+        self.attendance_voice_auto_return_at: float = 0.0
         self.attendance_last_msg: str = "请正对镜头（支持端侧人脸识别）后点击确认"
 
         self.receipt_busy: bool = False
@@ -775,6 +779,30 @@ class PineaKeeperState:
         if self.attendance_sim_mode == "sim_out":
             return now.replace(hour=17, minute=0, second=0, microsecond=0), True
         return now, False
+
+    def has_staff_punched_today(self, staff_id: str, direction: str = "in") -> bool:
+        """检查指定员工在当前生效营业日是否已完成该方向打卡（避免重复询问已签到员工）。"""
+        sid = str(staff_id or "").strip()
+        if not sid:
+            return False
+        moment, _ = self.attendance_effective_time()
+        day = moment.date().isoformat()
+        try:
+            uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=1)) as c:
+                row = c.execute(
+                    "SELECT 1 FROM attendance WHERE date=? AND staff_id=? AND direction=? LIMIT 1",
+                    (day, sid, direction),
+                ).fetchone()
+                return row is not None
+        except sqlite3.Error:
+            return False
+
+    def reset_attendance_voice_session(self) -> None:
+        with self._lock:
+            self.attendance_voice_session = False
+            self.attendance_last_punched_id = None
+            self.attendance_voice_auto_return_at = 0.0
 
     def current_buttons(self) -> list[Button]:
         """按当前页面生成 640x480 大热区按钮清单。"""

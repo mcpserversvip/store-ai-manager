@@ -763,18 +763,29 @@ class PineaKeeperTests(unittest.TestCase):
         )
         cfg = pineakeeper.build_headless_o5_config(port=8123, vendor_dir=fake_vendor)
         tool_names = {t["name"] for t in cfg["tools"]["custom"]["http"]}
-        for name in ("set_web_service", "set_patrol_mode", "open_attendance", "confirm_attendance", "go_home"):
+        for name in (
+            "set_web_service",
+            "set_patrol_mode",
+            "open_attendance",
+            "check_attendance_face",
+            "confirm_attendance",
+            "finish_attendance",
+            "go_home",
+        ):
             self.assertIn(name, tool_names)
         prompt = cfg["foreground"]["taskPrompt"]
         self.assertIn("set_web_service", prompt)
         self.assertIn("set_patrol_mode", prompt)
         self.assertIn("open_attendance", prompt)
+        self.assertIn("check_attendance_face", prompt)
         self.assertIn("confirm_attendance", prompt)
+        self.assertIn("finish_attendance", prompt)
         self.assertIn("go_home", prompt)
 
-        # 2. 通过本地 HTTP 工具服务验证网页开关、闭店值守刷脸关闭、语音开启与确认人脸打卡全链路
+        # 2. 通过本地 HTTP 工具服务验证网页开关、闭店值守刷脸关闭、多人语音连续人脸签到全链路
         web_running = [False]
-        self.state.enrolled_staff_ids = {"S001"}
+        self.state.roster = [{"id": "S001", "name": "员工一"}, {"id": "S002", "name": "员工二"}]
+        self.state.enrolled_staff_ids = {"S001", "S002"}
 
         def hook_web(args: dict) -> dict:
             act = str(args.get("action") or "status").lower()
@@ -804,15 +815,34 @@ class PineaKeeperTests(unittest.TestCase):
 
         def hook_open_att(args: dict) -> dict:
             self.state.page = "attendance"
-            return {"ok": True, "page": "attendance", "answer": "已打开人脸打卡"}
+            self.state.attendance_voice_session = True
+            mid = self.state.attendance_matched_staff_id
+            if mid:
+                sname = self.state.staff_name_by_id(mid)
+                return {"ok": True, "page": "attendance", "matched_staff_id": mid, "needs_confirm": True, "answer": f"已检测到{sname}，请问是否确认签到？"}
+            return {"ok": True, "page": "attendance", "matched_staff_id": None, "answer": "已打开实时签到"}
+
+        def hook_check_att(args: dict) -> dict:
+            mid = self.state.attendance_matched_staff_id
+            if mid and self.state.has_staff_punched_today(mid, "in"):
+                return {"ok": True, "already_punched": True, "answer": "请下一位同事正对摄像头"}
+            if mid:
+                sname = self.state.staff_name_by_id(mid)
+                return {"ok": True, "matched_staff_id": mid, "needs_confirm": True, "answer": f"已检测到{sname}，请问是否确认签到？"}
+            return {"ok": True, "matched_staff_id": None, "answer": "请下一位同事正对摄像头"}
 
         def hook_confirm_att(args: dict) -> dict:
             d = "out" if args.get("direction") == "out" else "in"
             out = self.state.execute_attendance_punch(direction=d, via="voice")
             if out["result"].get("recorded"):
-                self.state.page = "home"
-                return {"ok": True, "recorded": True, "answer": out["message"]}
+                self.state.attendance_last_punched_id = out["staff"]["id"]
+                return {"ok": True, "recorded": True, "stay_on_attendance": True, "answer": f"{out['message']}。请问还有其他人要签到吗？"}
             return {"ok": False, "recorded": False, "reason": out["result"].get("reason"), "answer": out["message"]}
+
+        def hook_finish_att(args: dict) -> dict:
+            self.state.reset_attendance_voice_session()
+            self.state.page = "home"
+            return {"ok": True, "page": "home", "answer": "打卡结束，已返回主页。"}
 
         def hook_go_home(args: dict) -> dict:
             if self.state.page == "patrol" and self.state.has_any_enrolled_faces():
@@ -828,7 +858,9 @@ class PineaKeeperTests(unittest.TestCase):
                 "set_web_service": hook_web,
                 "set_patrol_mode": hook_patrol,
                 "open_attendance": hook_open_att,
+                "check_attendance_face": hook_check_att,
                 "confirm_attendance": hook_confirm_att,
+                "finish_attendance": hook_finish_att,
                 "go_home": hook_go_home,
             },
         )
@@ -868,9 +900,11 @@ class PineaKeeperTests(unittest.TestCase):
             self.assertTrue(p_ok["ok"] and p_ok["verified"])
             self.assertEqual(self.state.page, "home")
 
-            # 语音开启并确认人脸打卡（先拦截陌生人，再放行本人并自动回主页）
+            # 多人语音连续人脸签到：
+            # 1) 打开实时签到即检测到 S001 询问是否签到 -> 拦截陌生人 -> S001 确认签到后留在打卡页询问是否还有人
+            self.state.update_attendance_faces([{"box": (10, 10, 90, 90), "staff_id": "S001", "score": 0.93, "known": True}])
             a_open = post("/tools/open_attendance", {"direction": "in"})
-            self.assertTrue(a_open["ok"])
+            self.assertTrue(a_open["ok"] and a_open["needs_confirm"])
             self.assertEqual(self.state.page, "attendance")
             self.state.update_attendance_faces([{"box": (10, 10, 90, 90), "staff_id": None, "score": 0.31, "known": False}])
             a_deny = post("/tools/confirm_attendance", {"direction": "in"})
@@ -878,9 +912,25 @@ class PineaKeeperTests(unittest.TestCase):
             self.assertEqual(a_deny["reason"], "face_unregistered")
             self.assertEqual(self.state.metrics["clocked_in"], 0)
             self.state.update_attendance_faces([{"box": (10, 10, 90, 90), "staff_id": "S001", "score": 0.93, "known": True}])
-            a_ok = post("/tools/confirm_attendance", {"direction": "in"})
-            self.assertTrue(a_ok["ok"] and a_ok["recorded"])
+            a_ok1 = post("/tools/confirm_attendance", {"direction": "in"})
+            self.assertTrue(a_ok1["ok"] and a_ok1["recorded"] and a_ok1["stay_on_attendance"])
             self.assertEqual(self.state.metrics["clocked_in"], 1)
+            self.assertEqual(self.state.page, "attendance")
+            self.assertTrue(self.state.has_staff_punched_today("S001", "in"))
+
+            # 2) 检查下一位：仍是已签的 S001 -> 提示换人；换成 S002 -> 询问确认 -> S002 签到成功(在岗 2 人)
+            chk_same = post("/tools/check_attendance_face", {})
+            self.assertTrue(chk_same["already_punched"])
+            self.state.update_attendance_faces([{"box": (10, 10, 90, 90), "staff_id": "S002", "score": 0.91, "known": True}])
+            chk_s2 = post("/tools/check_attendance_face", {})
+            self.assertTrue(chk_s2["needs_confirm"] and chk_s2["matched_staff_id"] == "S002")
+            a_ok2 = post("/tools/confirm_attendance", {"direction": "in"})
+            self.assertTrue(a_ok2["ok"] and a_ok2["recorded"])
+            self.assertEqual(self.state.metrics["clocked_in"], 2)
+
+            # 3) 用户说「没有了」-> finish_attendance 自动结束打卡并返回主页
+            a_fin = post("/tools/finish_attendance", {})
+            self.assertTrue(a_fin["ok"])
             self.assertEqual(self.state.page, "home")
 
             # 语音返回主页：普通子页直接回主页；闭店值守下仍强制刷脸验证

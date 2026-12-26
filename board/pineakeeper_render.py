@@ -958,7 +958,7 @@ class ModernRenderer:
         if matched_id:
             sname = state.staff_name_by_id(matched_id)
             pct = int(round(state.attendance_matched_score * 100))
-            pill_txt = f"已识别 {matched_id} {sname} ({pct}%) · 可点确认"
+            pill_txt = f"已识别 {matched_id} {sname} ({pct}%) · 说「确认」或点右侧"
             dot_c = EMERALD
         elif has_enrolled and p_cnt == 1:
             pill_txt = "未录入人脸 · 禁止代打卡（可点顶栏录入）"
