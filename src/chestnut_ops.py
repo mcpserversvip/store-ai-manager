@@ -663,10 +663,12 @@ def confirm_draft(
                             ),
                         )
                         lid = int(cur_l.lastrowid)
-                        doc_key = row["doc_no"] or f"PK-{draft_id}"
+                        # doc_key 绑定 draft_id，杜绝同一天两笔相同手写/机打单号触发 INSERT OR REPLACE 顶掉旧账！
+                        doc_key = f"{row['doc_no']}-D{draft_id}" if row["doc_no"] else f"PK-{draft_id}"
                         orig_json = json.dumps(
                             {
                                 "draft_id": int(draft_id),
+                                "doc_no": row["doc_no"],
                                 "customer": line_cust or None,
                                 "variety": ln["variety_name"],
                                 "grade": grade or None,
@@ -708,6 +710,358 @@ def confirm_draft(
         "shortages": shortages,
         "stock_items": stock_after["items"],
     }
+
+
+def _find_legacy_ledger_row(
+    conn: sqlite3.Connection,
+    *,
+    draft_id: int,
+    line_no: int,
+    biz_date: str,
+    variety_name: str,
+    grade: str,
+    amount_cents: int,
+) -> Optional[int]:
+    """在旧 ledger 表中定位与某条 stall_stock_ledger 对应的行 ID（兼容曾因同单号丢失 ledger_meta 的旧行）。"""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if "ledger" not in tables:
+        return None
+    src = f"stall_draft:{int(draft_id)}"
+    if "ledger_meta" in tables:
+        r = conn.execute(
+            """SELECT l.id FROM ledger l
+               JOIN ledger_meta m ON m.ledger_id=l.id
+               WHERE l.source_image=? AND m.line_no=? LIMIT 1""",
+            (src, int(line_no)),
+        ).fetchone()
+        if r is not None:
+            return int(r[0])
+    # 兜底：无 ledger_meta 时按 source_image + 日期 + 品名 + 金额匹配
+    item_label = variety_name + (f"({grade})" if grade else "")
+    amt = round(int(amount_cents) / 100.0, 2)
+    r2 = conn.execute(
+        """SELECT id FROM ledger
+           WHERE source_image=? AND date=? AND item=? AND ABS(COALESCE(amount,0)-?)<0.01
+           ORDER BY id ASC LIMIT 1""",
+        (src, biz_date, item_label, amt),
+    ).fetchone()
+    if r2 is not None:
+        return int(r2[0])
+    r3 = conn.execute(
+        "SELECT id FROM ledger WHERE source_image=? ORDER BY id ASC LIMIT 1",
+        (src,),
+    ).fetchone()
+    return int(r3[0]) if r3 is not None else None
+
+
+def repair_legacy_ledger_sync(db_path: Path) -> int:
+    """幂等修复历史上因同单号 INSERT OR REPLACE 丢失 ledger_meta 导致的旧 ledger/主页金额差异。"""
+    repaired = 0
+    with closing(_open_conn(db_path)) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if not {"stall_stock_ledger", "ledger", "ledger_meta"}.issubset(tables):
+            return 0
+        orphans = conn.execute(
+            """SELECT l.id, l.date, l.source_image, l.item, l.amount
+               FROM ledger l
+               LEFT JOIN ledger_meta m ON m.ledger_id=l.id
+               WHERE l.source_image LIKE 'stall_draft:%' AND l.needs_review=0 AND m.ledger_id IS NULL"""
+        ).fetchall()
+        if not orphans:
+            return 0
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for o in orphans:
+                src = str(o["source_image"] or "")
+                try:
+                    did = int(src.split(":", 1)[1])
+                except (IndexError, ValueError):
+                    continue
+                srow = conn.execute(
+                    """SELECT move_id, line_no, biz_date, variety_name, grade, bag_color, pack_desc,
+                              customer, confirmed_by, weather_summary, created_at
+                       FROM stall_stock_ledger
+                       WHERE draft_id=? AND kind='sale'
+                       ORDER BY line_no ASC LIMIT 1""",
+                    (did,),
+                ).fetchone()
+                if srow is None:
+                    continue
+                doc_key = f"PK-{did}-R{o['id']}"
+                orig_json = json.dumps(
+                    {
+                        "draft_id": did,
+                        "customer": srow["customer"],
+                        "variety": srow["variety_name"],
+                        "grade": srow["grade"] or None,
+                        "bag_color": srow["bag_color"] or None,
+                        "pack_desc": srow["pack_desc"],
+                        "confirmed_by": srow["confirmed_by"],
+                        "weather": srow["weather_summary"] or None,
+                        "repaired": True,
+                    },
+                    ensure_ascii=False,
+                )
+                conn.execute(
+                    """INSERT OR IGNORE INTO ledger_meta
+                       (ledger_id, store_id, business_date, direction, doc_no, line_no, original_json, reviewed_at)
+                       VALUES (?, 'default', ?, 'sale', ?, ?, ?, ?)""",
+                    (int(o["id"]), srow["biz_date"], doc_key, int(srow["line_no"]), orig_json, srow["created_at"]),
+                )
+                repaired += 1
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return repaired
+
+
+def add_ledger_entry(
+    db_path: Path,
+    *,
+    kind: str = "sale",
+    biz_date: Optional[str] = None,
+    variety: str,
+    grade: Optional[str] = None,
+    bag_color: Optional[str] = None,
+    qty: float,
+    unit: str = "斤",
+    bag_weight_jin: Optional[float] = None,
+    unit_price: Optional[float] = None,
+    amount: Optional[float] = None,
+    customer: Optional[str] = None,
+    weather_summary: Optional[str] = None,
+    confirmed_by: str = "web",
+    now_fn: Optional[Callable[[], datetime]] = None,
+    catalog: Optional[dict] = None,
+) -> dict:
+    """在 Web 流水账本中直接新增一条正式流水（同步创建已确认草稿、库存变动与兼容 ledger）。"""
+    draft = create_draft(
+        db_path,
+        kind=kind,
+        lines=[
+            {
+                "customer": customer,
+                "variety": variety,
+                "grade": grade,
+                "bag_color": bag_color,
+                "qty": qty,
+                "unit": unit,
+                "bag_weight_jin": bag_weight_jin,
+                "unit_price": unit_price,
+                "amount": amount,
+            }
+        ],
+        source="touch",
+        customer=customer,
+        biz_date=biz_date,
+        now_fn=now_fn,
+        catalog=catalog,
+    )
+    res = confirm_draft(db_path, draft["draft_id"], version=draft["version"], confirmed_by=confirmed_by, now_fn=now_fn)
+    with closing(_open_conn(db_path)) as conn:
+        row = conn.execute(
+            "SELECT * FROM stall_stock_ledger WHERE draft_id=? ORDER BY move_id DESC LIMIT 1",
+            (int(draft["draft_id"]),),
+        ).fetchone()
+        if row is not None and weather_summary is not None and str(weather_summary).strip():
+            conn.execute(
+                "UPDATE stall_stock_ledger SET weather_summary=? WHERE move_id=?",
+                (str(weather_summary).strip(), int(row["move_id"])),
+            )
+            row = conn.execute("SELECT * FROM stall_stock_ledger WHERE move_id=?", (int(row["move_id"]),)).fetchone()
+    out = dict(row) if row is not None else {}
+    if out:
+        out["amount_yuan"] = round(int(out.get("amount_cents") or 0) / 100.0, 2)
+    return {"ok": True, "entry": out, "shortages": res.get("shortages") or []}
+
+
+def update_ledger_entry(
+    db_path: Path,
+    move_id: int,
+    *,
+    kind: Optional[str] = None,
+    biz_date: Optional[str] = None,
+    variety: Optional[str] = None,
+    grade: Optional[str] = None,
+    bag_color: Optional[str] = None,
+    qty: Optional[float] = None,
+    unit: Optional[str] = None,
+    bag_weight_jin: Optional[float] = None,
+    unit_price: Optional[float] = None,
+    amount: Optional[float] = None,
+    customer: Optional[str] = None,
+    weather_summary: Optional[str] = None,
+    catalog: Optional[dict] = None,
+) -> dict:
+    """原子修改一条正式流水记录（同步重算库存变动与兼容 ledger 表，确保双端金额完全一致）。"""
+    cat = catalog or load_catalog()
+    with closing(_open_conn(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            old = conn.execute("SELECT * FROM stall_stock_ledger WHERE move_id=?", (int(move_id),)).fetchone()
+            if old is None:
+                raise StallOpError(f"流水记录 #{move_id} 不存在")
+            new_kind = str(kind or old["kind"]).strip()
+            if new_kind not in ("sale", "pickup"):
+                raise StallOpError("流水类型仅支持 sale 或 pickup")
+            new_date = str(biz_date or old["biz_date"]).strip()
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", new_date):
+                raise StallOpError("业务日期格式应为 YYYY-MM-DD")
+
+            old_qty = abs(float(old["delta_base_qty"] or 0.0))
+            new_variety = str(variety).strip() if (variety is not None and str(variety).strip()) else old["variety_name"]
+            new_grade = (str(grade).strip() or None) if grade is not None else (old["grade"] or None)
+            new_color = (str(bag_color).strip() or None) if bag_color is not None else (old["bag_color"] or None)
+            new_unit = str(unit).strip() if (unit is not None and str(unit).strip()) else old["base_unit"]
+            new_qty = float(qty) if qty is not None else old_qty
+            new_amt = amount
+            if new_kind == "sale" and new_amt is None and unit_price is None:
+                new_amt = round(int(old["amount_cents"] or 0) / 100.0, 2)
+
+            norm = normalize_line(
+                {
+                    "variety": new_variety,
+                    "grade": new_grade,
+                    "bag_color": new_color,
+                    "qty": new_qty,
+                    "unit": new_unit,
+                    "bag_weight_jin": bag_weight_jin,
+                    "unit_price": unit_price,
+                    "amount": new_amt,
+                },
+                kind=new_kind,
+                catalog=cat,
+            )
+            if norm.get("problem"):
+                raise StallOpError(f"修改失败：{norm['problem']}")
+
+            g_str = norm["grade"] or ""
+            c_str = norm["bag_color"] or ""
+            pack_desc = (
+                f"{norm['pack_qty']:g}袋×{norm['bag_weight_jin']:g}斤={norm['base_qty']:g}斤"
+                if norm["pack_unit"] == "袋" and norm["bag_weight_jin"]
+                else f"{norm['base_qty']:g}{norm['base_unit']}"
+            )
+            new_delta = float(norm["base_qty"]) if new_kind == "pickup" else -float(norm["base_qty"])
+            new_cust = (str(customer).strip() or None) if customer is not None else old["customer"]
+            new_wx = str(weather_summary).strip() if weather_summary is not None else str(old["weather_summary"] or "")
+
+            conn.execute(
+                """UPDATE stall_stock_ledger
+                   SET biz_date=?, kind=?, variety_name=?, grade=?, bag_color=?,
+                       delta_base_qty=?, base_unit=?, pack_desc=?, amount_cents=?,
+                       customer=?, weather_summary=?
+                   WHERE move_id=?""",
+                (
+                    new_date, new_kind, norm["variety_name"], g_str, c_str,
+                    new_delta, norm["base_unit"], pack_desc, int(norm["amount_cents"]),
+                    new_cust, new_wx, int(move_id),
+                ),
+            )
+
+            # 同步更新/删补兼容 ledger 与 ledger_meta，保证 O5 /tools/ledger 与大屏 100% 一致
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "ledger" in tables:
+                lid = _find_legacy_ledger_row(
+                    conn,
+                    draft_id=int(old["draft_id"]),
+                    line_no=int(old["line_no"]),
+                    biz_date=str(old["biz_date"]),
+                    variety_name=str(old["variety_name"]),
+                    grade=str(old["grade"] or ""),
+                    amount_cents=int(old["amount_cents"] or 0),
+                )
+                item_label = norm["variety_name"] + (f"({g_str})" if g_str else "")
+                spec_parts = [p for p in (g_str, c_str, pack_desc) if p]
+                if new_kind == "pickup":
+                    if lid is not None:
+                        if "ledger_meta" in tables:
+                            conn.execute("DELETE FROM ledger_meta WHERE ledger_id=?", (lid,))
+                        conn.execute("DELETE FROM ledger WHERE id=?", (lid,))
+                else:
+                    amt_y = round(int(norm["amount_cents"]) / 100.0, 2)
+                    if lid is not None:
+                        conn.execute(
+                            """UPDATE ledger
+                               SET date=?, item=?, spec=?, qty=?, unit=?, price=?, amount=?, raw_text=?
+                               WHERE id=?""",
+                            (
+                                new_date, item_label, " ".join(spec_parts),
+                                float(norm["base_qty"]), norm["base_unit"],
+                                norm["unit_price_yuan"], amt_y, new_cust or "", lid,
+                            ),
+                        )
+                        if "ledger_meta" in tables:
+                            conn.execute(
+                                "UPDATE ledger_meta SET business_date=? WHERE ledger_id=?",
+                                (new_date, lid),
+                            )
+                    else:
+                        cur_l = conn.execute(
+                            """INSERT INTO ledger
+                               (date, source_image, item, spec, qty, unit, price, amount, ocr_score, needs_review, raw_text)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1.0, 0, ?)""",
+                            (
+                                new_date, f"stall_draft:{int(old['draft_id'])}", item_label,
+                                " ".join(spec_parts), float(norm["base_qty"]), norm["base_unit"],
+                                norm["unit_price_yuan"], amt_y, new_cust or "",
+                            ),
+                        )
+                        new_lid = int(cur_l.lastrowid)
+                        if "ledger_meta" in tables:
+                            conn.execute(
+                                """INSERT OR REPLACE INTO ledger_meta
+                                   (ledger_id, store_id, business_date, direction, doc_no, line_no, original_json, reviewed_at)
+                                   VALUES (?, 'default', ?, 'sale', ?, ?, ?, ?)""",
+                                (
+                                    new_lid, new_date, f"PK-{int(old['draft_id'])}-M{int(move_id)}",
+                                    int(old["line_no"]),
+                                    json.dumps({"move_id": int(move_id), "edited_by": "web"}, ensure_ascii=False),
+                                    old["created_at"],
+                                ),
+                            )
+            conn.commit()
+            updated = dict(conn.execute("SELECT * FROM stall_stock_ledger WHERE move_id=?", (int(move_id),)).fetchone())
+        except Exception:
+            conn.rollback()
+            raise
+    updated["amount_yuan"] = round(int(updated.get("amount_cents") or 0) / 100.0, 2)
+    return {"ok": True, "entry": updated}
+
+
+def delete_ledger_entry(db_path: Path, move_id: int) -> dict:
+    """原子删除一条正式流水（同步回退对应库存变动，并删除兼容 ledger 行确保全端统计一致）。"""
+    with closing(_open_conn(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            old = conn.execute("SELECT * FROM stall_stock_ledger WHERE move_id=?", (int(move_id),)).fetchone()
+            if old is None:
+                raise StallOpError(f"流水记录 #{move_id} 不存在")
+            deleted = dict(old)
+            deleted["amount_yuan"] = round(int(deleted.get("amount_cents") or 0) / 100.0, 2)
+
+            conn.execute("DELETE FROM stall_stock_ledger WHERE move_id=?", (int(move_id),))
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "ledger" in tables and deleted["kind"] == "sale":
+                lid = _find_legacy_ledger_row(
+                    conn,
+                    draft_id=int(deleted["draft_id"]),
+                    line_no=int(deleted["line_no"]),
+                    biz_date=str(deleted["biz_date"]),
+                    variety_name=str(deleted["variety_name"]),
+                    grade=str(deleted["grade"] or ""),
+                    amount_cents=int(deleted["amount_cents"] or 0),
+                )
+                if lid is not None:
+                    if "ledger_meta" in tables:
+                        conn.execute("DELETE FROM ledger_meta WHERE ledger_id=?", (lid,))
+                    conn.execute("DELETE FROM ledger WHERE id=?", (lid,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return {"ok": True, "deleted": deleted}
 
 
 def cancel_draft(db_path: Path, draft_id: int) -> dict:

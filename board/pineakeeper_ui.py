@@ -263,6 +263,19 @@ def read_dashboard_metrics(db_path: Path, biz_date: Optional[str] = None) -> dic
             tables = {
                 r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             }
+            stall_cents = 0
+            stall_cnt = 0
+            if "stall_stock_ledger" in tables:
+                s_sale = c.execute(
+                    """SELECT COUNT(*) AS n, COALESCE(SUM(amount_cents), 0) AS cents
+                       FROM stall_stock_ledger
+                       WHERE biz_date=? AND kind='sale'""",
+                    (day,),
+                ).fetchone()
+                stall_cnt = int(s_sale["n"] or 0)
+                stall_cents = int(s_sale["cents"] or 0)
+            legacy_cents = 0
+            legacy_cnt = 0
             if "ledger" in tables:
                 has_meta = "ledger_meta" in tables
                 out["pending_receipts"] = int(
@@ -271,16 +284,20 @@ def read_dashboard_metrics(db_path: Path, biz_date: Optional[str] = None) -> dic
                     ).fetchone()[0]
                 )
                 if has_meta:
+                    # 仅叠加非 stall_draft 同步的独立旧表销售单，彻底消除与 stall_stock_ledger 的双源偏差
                     row = c.execute(
                         """SELECT COUNT(*) AS n,
                                   COALESCE(SUM(CASE WHEN m.direction='sale'
                                        THEN CAST(ROUND(l.amount*100) AS INTEGER) ELSE 0 END), 0) AS cents
                            FROM ledger l LEFT JOIN ledger_meta m ON m.ledger_id=l.id
-                           WHERE l.date=? AND l.needs_review=0""",
+                           WHERE l.date=? AND l.needs_review=0
+                             AND COALESCE(l.source_image, '') NOT LIKE 'stall_draft:%'""",
                         (day,),
                     ).fetchone()
-                    out["confirmed_count"] = int(row["n"] or 0)
-                    out["confirmed_sales_yuan"] = round(int(row["cents"] or 0) / 100.0, 2)
+                    legacy_cnt = int(row["n"] or 0)
+                    legacy_cents = int(row["cents"] or 0)
+            out["confirmed_count"] = stall_cnt + legacy_cnt
+            out["confirmed_sales_yuan"] = round((stall_cents + legacy_cents) / 100.0, 2)
             if "attendance" in tables:
                 out["clocked_in"] = int(
                     c.execute(

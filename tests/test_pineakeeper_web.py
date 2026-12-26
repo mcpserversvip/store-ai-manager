@@ -357,6 +357,169 @@ class PineaKeeperWebTests(unittest.TestCase):
         finally:
             ctrl.stop()
 
+    def test_web_attendance_staff_name_and_ledger_crud_fast_filters(self):
+        """验证 Web 考勤明细展示员工姓名、流水账本增删改查、日期/品种/规格快筛及主页/Web 销售口径一致。"""
+        import sqlite3
+        import urllib.parse
+        from datetime import date, timedelta
+        from src import staff_store
+
+        today = date.today().isoformat()
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+
+        # 将 S001 改名为肖玉宾，并写入一条考勤记录与一条打卡尝试记录
+        staff_store.update_staff(self.db_path, "S001", name="肖玉宾")
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS attendance_attempts(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date TEXT, clock_time TEXT, staff_id TEXT,
+                    direction TEXT, status TEXT, reason TEXT
+                )"""
+            )
+            conn.execute(
+                "INSERT INTO attendance(date, staff_id, staff_name, direction, clock_time, status, confidence) "
+                "VALUES (?, 'S001', '', 'in', ? || ' 05:10:00', 'normal', 0.92)",
+                (today, today),
+            )
+            conn.execute(
+                "INSERT INTO attendance_attempts(date, clock_time, staff_id, direction, status, reason) "
+                "VALUES (?, ? || ' 09:00:00', 'S001', 'in', 'blocked', 'outside_window')",
+                (today, today),
+            )
+            conn.commit()
+
+        changes: list[str] = []
+        ctrl = pineakeeper_web.WebConsoleController(
+            self.db_path,
+            port=0,
+            catalog_path=self.cat_path,
+            on_data_change=changes.append,
+        )
+        info = ctrl.start()
+        base = f"http://127.0.0.1:{info['port']}"
+        try:
+            jar = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), _NoRedirect())
+            token = info["qr_url"].split("token=", 1)[1]
+            try:
+                opener.open(f"{base}/?token={token}", timeout=3)
+            except urllib.error.HTTPError as redir:
+                self.assertEqual(redir.code, 302)
+            authed = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+            def post_json(path: str, payload: dict) -> dict:
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with authed.open(req, timeout=3) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            def get_json(path: str) -> dict:
+                with authed.open(f"{base}{path}", timeout=3) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            # 1. 页面包含姓名列与流水筛选/新增控件
+            with authed.open(f"{base}/", timeout=3) as r:
+                html = r.read().decode("utf-8")
+            self.assertIn("<th>姓名</th>", html)
+            self.assertIn("ledger-variety", html)
+            self.assertIn("ledger-grade", html)
+            self.assertIn("ledger-edit-dlg", html)
+            self.assertIn("ledger-del-dlg", html)
+
+            # 2. 考勤明细与打卡尝试均带员工姓名 肖玉宾
+            logs = get_json(f"/api/logs?date={today}")
+            self.assertEqual(logs["attendance"][0]["staff_id"], "S001")
+            self.assertEqual(logs["attendance"][0]["staff_name"], "肖玉宾")
+            self.assertEqual(logs["attendance_attempts"][0]["staff_name"], "肖玉宾")
+
+            # 3. 流水账本新增：今天取货 500 斤 + 今天两笔销售 + 昨天一笔销售
+            r_pick = post_json("/api/ledger", {
+                "biz_date": today, "kind": "pickup", "variety": "迁西板栗", "grade": "大标",
+                "qty": 5, "unit": "袋", "bag_weight_jin": 100, "amount": 0,
+            })
+            self.assertTrue(r_pick["ok"])
+            r_s1 = post_json("/api/ledger", {
+                "biz_date": today, "kind": "sale", "variety": "迁西板栗", "grade": "大标",
+                "qty": 2, "unit": "袋", "bag_weight_jin": 50, "amount": 600, "customer": "老王",
+            })
+            self.assertTrue(r_s1["ok"])
+            r_s2 = post_json("/api/ledger", {
+                "biz_date": today, "kind": "sale", "variety": "勾七板栗", "grade": "",
+                "qty": 100, "unit": "斤", "amount": 800, "customer": "李三哥",
+            })
+            self.assertTrue(r_s2["ok"])
+            r_yest = post_json("/api/ledger", {
+                "biz_date": yesterday, "kind": "sale", "variety": "迁西板栗", "grade": "小标",
+                "qty": 50, "unit": "斤", "amount": 350, "customer": "张姐",
+            })
+            self.assertTrue(r_yest["ok"])
+            self.assertIn("ledger_updated", changes)
+
+            # 4. 快速筛选：日期范围 / 品种 / 规格（含未分标 __NONE__）/ 导出 CSV
+            res_today = get_json(f"/api/ledger?date_from={today}&date_to={today}")
+            self.assertEqual(len(res_today["rows"]), 3)
+            self.assertIn("迁西板栗", res_today["varieties"])
+            self.assertIn("勾七板栗", res_today["varieties"])
+
+            q_var = urllib.parse.urlencode({"variety": "迁西板栗", "grade": "大标", "kind": "sale"})
+            res_vg = get_json(f"/api/ledger?{q_var}")
+            self.assertEqual(len(res_vg["rows"]), 1)
+            self.assertEqual(res_vg["rows"][0]["customer"], "老王")
+
+            q_none = urllib.parse.urlencode({"date_from": today, "date_to": today, "grade": "__NONE__"})
+            res_none = get_json(f"/api/ledger?{q_none}")
+            self.assertEqual(len(res_none["rows"]), 1)
+            self.assertEqual(res_none["rows"][0]["variety_name"], "勾七板栗")
+
+            q_yest = urllib.parse.urlencode({"date_from": yesterday, "date_to": yesterday})
+            res_yest = get_json(f"/api/ledger?{q_yest}")
+            self.assertEqual(len(res_yest["rows"]), 1)
+            self.assertAlmostEqual(res_yest["rows"][0]["amount_yuan"], 350.0)
+
+            with authed.open(f"{base}/api/export.csv?{q_var}", timeout=3) as r:
+                csv_txt = r.read().decode("utf-8-sig")
+            self.assertIn("老王", csv_txt)
+            self.assertNotIn("李三哥", csv_txt)
+
+            # 5. 编辑流水（将 r_s1 从 2袋50斤 600元 改为 3袋50斤 900元），验证库存与主页/Web 销售额同步
+            mid1 = r_s1["entry"]["move_id"]
+            r_upd = post_json(f"/api/ledger/{mid1}/update", {
+                "biz_date": today, "kind": "sale", "variety": "迁西板栗", "grade": "大标",
+                "qty": 3, "unit": "袋", "bag_weight_jin": 50, "amount": 900, "customer": "老王改",
+            })
+            self.assertTrue(r_upd["ok"])
+            self.assertAlmostEqual(r_upd["entry"]["amount_yuan"], 900.0)
+            self.assertAlmostEqual(abs(r_upd["entry"]["delta_base_qty"]), 150.0)
+
+            ov_after_upd = get_json("/api/overview")
+            home_after_upd = pineakeeper_ui.read_dashboard_metrics(self.db_path, today)
+            self.assertAlmostEqual(ov_after_upd["confirmed_sales_yuan"], 1700.0)
+            self.assertAlmostEqual(home_after_upd["confirmed_sales_yuan"], 1700.0)
+            qx = next(it for it in ov_after_upd["stock_items"] if it["variety_name"] == "迁西板栗" and it["grade"] == "大标")
+            self.assertAlmostEqual(qx["balance"], 350.0)  # 500 - 150
+
+            # 6. 删除流水 r_s2（800元），验证主页/Web 同步降为 900元 且勾七欠库消失（仅剩昨日小标 -50斤），再删昨日后欠库归零
+            mid2 = r_s2["entry"]["move_id"]
+            r_del = post_json(f"/api/ledger/{mid2}/delete", {})
+            self.assertTrue(r_del["ok"])
+            ov_after_del = get_json("/api/overview")
+            home_after_del = pineakeeper_ui.read_dashboard_metrics(self.db_path, today)
+            self.assertAlmostEqual(ov_after_del["confirmed_sales_yuan"], 900.0)
+            self.assertAlmostEqual(home_after_del["confirmed_sales_yuan"], 900.0)
+            self.assertFalse(any(it["variety_name"] == "勾七板栗" for it in ov_after_del["stock_items"]))
+            self.assertEqual(ov_after_del["shortage_count"], 1)
+
+            mid_y = r_yest["entry"]["move_id"]
+            self.assertTrue(post_json(f"/api/ledger/{mid_y}/delete", {})["ok"])
+            self.assertEqual(get_json("/api/overview")["shortage_count"], 0)
+        finally:
+            ctrl.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

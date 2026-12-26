@@ -482,7 +482,11 @@ def query_ledger_rows(
     db_path: Path,
     *,
     biz_date: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
     kind: Optional[str] = None,
+    variety: Optional[str] = None,
+    grade: Optional[str] = None,
     q: Optional[str] = None,
     limit: int = 300,
 ) -> list[dict]:
@@ -494,17 +498,34 @@ def query_ledger_rows(
         WHERE 1=1
     """
     params: list[Any] = []
-    if biz_date:
+    if date_from or date_to:
+        if date_from:
+            sql += " AND biz_date >= ?"
+            params.append(date_from)
+        if date_to:
+            sql += " AND biz_date <= ?"
+            params.append(date_to)
+    elif biz_date:
         sql += " AND biz_date = ?"
         params.append(biz_date)
     if kind in ("sale", "pickup"):
         sql += " AND kind = ?"
         params.append(kind)
+    if variety and variety.strip():
+        sql += " AND variety_name = ?"
+        params.append(variety.strip())
+    if grade is not None and str(grade).strip() != "":
+        g_val = str(grade).strip()
+        if g_val == "__NONE__":
+            sql += " AND COALESCE(grade, '') = ''"
+        else:
+            sql += " AND grade = ?"
+            params.append(g_val)
     if q and q.strip():
         like = f"%{q.strip()}%"
         sql += " AND (variety_name LIKE ? OR COALESCE(customer,'') LIKE ? OR COALESCE(grade,'') LIKE ? OR COALESCE(bag_color,'') LIKE ? OR COALESCE(weather_summary,'') LIKE ?)"
         params.extend([like, like, like, like, like])
-    sql += " ORDER BY move_id DESC LIMIT ?"
+    sql += " ORDER BY biz_date DESC, move_id DESC LIMIT ?"
     params.append(int(limit))
     with closing(_open_ro_conn(db_path)) as conn:
         rows = conn.execute(sql, params).fetchall()
@@ -557,26 +578,34 @@ def query_readonly_logs(db_path: Path, *, biz_date: Optional[str] = None) -> dic
     attempts: list[dict] = []
     patrols: list[dict] = []
     alerts: list[dict] = []
+    roster_map: dict[str, str] = {}
+    try:
+        for p in staff_store.list_staff(db_path):
+            roster_map[str(p["id"]).upper()] = str(p["name"] or "")
+    except Exception:
+        pass
     with closing(_open_ro_conn(db_path)) as conn:
         tables = {
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
         if "attendance" in tables:
-            attendance = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT id, date, staff_id, staff_name, direction, clock_time, status, confidence FROM attendance WHERE date=? ORDER BY id DESC LIMIT 100",
-                    (day,),
-                ).fetchall()
-            ]
+            for r in conn.execute(
+                "SELECT id, date, staff_id, staff_name, direction, clock_time, status, confidence FROM attendance WHERE date=? ORDER BY id DESC LIMIT 100",
+                (day,),
+            ).fetchall():
+                item = dict(r)
+                sid_u = str(item.get("staff_id") or "").upper()
+                item["staff_name"] = roster_map.get(sid_u) or str(item.get("staff_name") or "") or sid_u
+                attendance.append(item)
         if "attendance_attempts" in tables:
-            attempts = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT id, date, clock_time, staff_id, direction, status, reason FROM attendance_attempts ORDER BY id DESC LIMIT 50"
-                ).fetchall()
-            ]
+            for r in conn.execute(
+                "SELECT id, date, clock_time, staff_id, direction, status, reason FROM attendance_attempts ORDER BY id DESC LIMIT 50"
+            ).fetchall():
+                item = dict(r)
+                sid_u = str(item.get("staff_id") or "").upper()
+                item["staff_name"] = roster_map.get(sid_u, "")
+                attempts.append(item)
         if "patrol_checks" in tables:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(patrol_checks)").fetchall()}
             sel_img = ", image_file" if "image_file" in cols else ", NULL AS image_file"
@@ -921,27 +950,52 @@ _APP_HTML = r"""<!doctype html>
     </div>
   </section>
 
-  <!-- 2. 流水账本 -->
+  <!-- 2. 流水账本（完整增删改查 + 日期/品种/规格快速筛选） -->
   <section id="view-ledger" class="view" hidden>
     <div class="card">
       <div class="card-head">
-        <h2>销售与库房取货明细账本</h2>
+        <h2>销售与库房取货明细账本（支持增删改查）</h2>
         <div class="head-tools">
-          <select id="ledger-kind" aria-label="流水类型">
-            <option value="">全部类型</option>
-            <option value="sale">仅销售出货</option>
-            <option value="pickup">仅库房取货</option>
-          </select>
-          <input id="ledger-q" type="search" placeholder="搜品种/客户/袋色">
-          <label style="font-size:12.5px;display:flex;align-items:center;gap:4px;"><input id="ledger-all-dates" type="checkbox"> 查全部日期</label>
+          <button type="button" class="btn-green btn-sm" id="add-ledger-btn">+ 新增流水</button>
           <a id="ledger-export-btn" class="btn-link btn-primary btn-sm" href="/api/export.csv">导出当前 CSV</a>
         </div>
+      </div>
+      <div class="head-tools" style="margin-bottom:10px;gap:6px;flex-wrap:wrap;">
+        <span style="font-size:12.5px;color:var(--sub);">快捷日期：</span>
+        <button type="button" class="btn-sm l-date-preset" data-range="today">今天</button>
+        <button type="button" class="btn-sm l-date-preset" data-range="yesterday">昨天</button>
+        <button type="button" class="btn-sm l-date-preset" data-range="7d">近7天</button>
+        <button type="button" class="btn-sm l-date-preset" data-range="month">本月</button>
+        <button type="button" class="btn-sm l-date-preset" data-range="all">全部日期</button>
+        <input id="ledger-date-from" type="date" aria-label="起始日期" style="padding:5px 8px;border:1px solid var(--border);border-radius:8px;font-size:12.5px;">
+        <span style="font-size:12px;color:var(--sub);">至</span>
+        <input id="ledger-date-to" type="date" aria-label="截止日期" style="padding:5px 8px;border:1px solid var(--border);border-radius:8px;font-size:12.5px;">
+      </div>
+      <div class="head-tools" style="margin-bottom:12px;gap:8px;flex-wrap:wrap;">
+        <select id="ledger-kind" aria-label="流水类型">
+          <option value="">全部类型</option>
+          <option value="sale">仅销售出货</option>
+          <option value="pickup">仅库房取货</option>
+        </select>
+        <select id="ledger-variety" aria-label="按品种筛选">
+          <option value="">全部品种</option>
+        </select>
+        <select id="ledger-grade" aria-label="按规格筛选">
+          <option value="">全部规格</option>
+          <option value="大标">大标</option>
+          <option value="中标">中标</option>
+          <option value="小标">小标</option>
+          <option value="__NONE__">未分标</option>
+        </select>
+        <input id="ledger-q" type="search" placeholder="搜客户/品种/袋色/天气">
+        <button type="button" class="btn-sm" id="ledger-reset-filter-btn">重置筛选</button>
+        <span id="ledger-summary-pill" class="pill pill-brand" style="margin-left:auto;">共 0 条</span>
       </div>
       <div tabindex="0" role="region" aria-labelledby="ledger-cap" class="table-wrapper">
         <table>
           <caption id="ledger-cap" class="sr-only">板栗档口进销存流水明细</caption>
           <thead>
-            <tr><th>时间 / 单号</th><th>类型</th><th>客户</th><th>品种与规格</th><th>包装换算</th><th>库存变动</th><th>金额(元)</th><th>当时天气</th><th>确认方式</th></tr>
+            <tr><th>日期 / 单号</th><th>类型</th><th>客户</th><th>品种与规格</th><th>包装换算</th><th>库存变动</th><th>金额(元)</th><th>当时天气</th><th>确认方式</th><th>操作</th></tr>
           </thead>
           <tbody id="ledger-tbody"></tbody>
         </table>
@@ -1047,7 +1101,7 @@ _APP_HTML = r"""<!doctype html>
           <div tabindex="0" role="region" aria-labelledby="att-cap" class="table-wrapper">
             <table>
               <caption id="att-cap" class="sr-only">当日员工正式考勤表</caption>
-              <thead><tr><th>工号</th><th>日期</th><th>动作</th><th>时刻</th><th>状态</th></tr></thead>
+              <thead><tr><th>工号</th><th>姓名</th><th>日期</th><th>动作</th><th>时刻</th><th>状态</th></tr></thead>
               <tbody id="att-tbody"></tbody>
             </table>
           </div>
@@ -1055,7 +1109,7 @@ _APP_HTML = r"""<!doctype html>
           <div tabindex="0" role="region" aria-labelledby="att-try-cap" class="table-wrapper">
             <table>
               <caption id="att-try-cap" class="sr-only">打卡拦截记录</caption>
-              <thead><tr><th>时间</th><th>工号</th><th>动作</th><th>结果</th><th>原因</th></tr></thead>
+              <thead><tr><th>时间</th><th>工号</th><th>姓名</th><th>动作</th><th>结果</th><th>原因</th></tr></thead>
               <tbody id="att-try-tbody"></tbody>
             </table>
           </div>
@@ -1310,6 +1364,41 @@ _APP_HTML = r"""<!doctype html>
   </form>
 </dialog>
 
+<!-- Native Modal Dialog 6: 新增/编辑正式流水记录 -->
+<dialog id="ledger-edit-dlg" closedby="any" aria-labelledby="lg-dlg-title">
+  <h1 id="lg-dlg-title">新增流水记录</h1>
+  <form id="ledger-edit-form">
+    <input type="hidden" id="lg-move-id" value="">
+    <div class="grid-form">
+      <div class="field"><label for="lg-date">业务日期</label><input id="lg-date" type="date" required></div>
+      <div class="field"><label for="lg-kind">流水类型</label><select id="lg-kind"><option value="sale">销售出货</option><option value="pickup">库房取货 (1B)</option></select></div>
+      <div class="field"><label for="lg-customer">客户（选填）</label><input id="lg-customer" placeholder="如：李三哥 / 老王"></div>
+      <div class="field"><label for="lg-variety">品种名称</label><input id="lg-variety" list="lg-variety-dl" required placeholder="如：迁西板栗 / 勾七板栗"><datalist id="lg-variety-dl"></datalist></div>
+      <div class="field"><label for="lg-grade">规格等级</label><select id="lg-grade"><option value="">未分标</option><option value="大标">大标</option><option value="中标">中标</option><option value="小标">小标</option></select></div>
+      <div class="field"><label for="lg-color">口袋颜色</label><select id="lg-color"><option value="">自动匹配</option><option value="红袋">红袋</option><option value="蓝袋">蓝袋</option><option value="绿袋">绿袋</option><option value="黄袋">黄袋</option><option value="白袋">白袋</option><option value="橙袋">橙袋</option><option value="紫袋">紫袋</option><option value="黑袋">黑袋</option></select></div>
+      <div class="field"><label for="lg-qty">数量</label><input id="lg-qty" type="number" step="any" min="0.01" required placeholder="如：200"></div>
+      <div class="field"><label for="lg-unit">单位</label><select id="lg-unit"><option value="斤">斤</option><option value="袋">袋</option><option value="公斤">公斤</option><option value="箱">箱</option></select></div>
+      <div class="field" id="lg-bw-wrap" style="display:none;"><label for="lg-bw">每袋斤数</label><input id="lg-bw" type="number" step="any" min="1" value="50"></div>
+      <div class="field" id="lg-amt-wrap"><label for="lg-amount">总金额（元）</label><input id="lg-amount" type="number" step="any" min="0" placeholder="如：1600"></div>
+      <div class="field" style="grid-column:1 / -1;"><label for="lg-weather">当时天气（留空自动填当日天气）</label><input id="lg-weather" placeholder="如：迁西 · 晴 18℃"></div>
+    </div>
+    <div class="dlg-actions">
+      <button type="button" id="lg-cancel">取消</button>
+      <button type="submit" class="btn-primary">保存流水并同步库存</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Native Modal Dialog 7: 删除正式流水二次确认 -->
+<dialog id="ledger-del-dlg" aria-labelledby="lg-del-title">
+  <h1 id="lg-del-title" style="color:var(--rose);">确认删除该条流水？</h1>
+  <p id="lg-del-msg" style="font-size:13.5px;color:var(--mid);margin-bottom:12px;"></p>
+  <form method="dialog" class="dlg-actions">
+    <button value="cancel" autofocus>取消保留</button>
+    <button value="confirm" class="btn-danger">确认删除并回退库存</button>
+  </form>
+</dialog>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -1318,7 +1407,7 @@ const BAG_COLORS = {
   "黄袋":["#FEF3C7","#CA8A04"],"橙袋":["#FFEDD5","#EA580C"],"紫袋":["#F3E8FF","#9333EA"],
   "白袋":["#F3F4F6","#6B7280"],"黑袋":["#E5E7EB","#1F2937"]
 };
-let state = { catalog: null, drafts: [], wake: null, staff: [], currentView: 'overview' };
+let state = { catalog: null, drafts: [], wake: null, staff: [], ledgerRows: [], currentView: 'overview' };
 
 function todayISO(){
   const d = new Date();
@@ -1400,11 +1489,31 @@ document.querySelectorAll('[role="tab"]').forEach(tab => {
   });
 });
 
+function shiftDateISO(daysDelta){
+  const d = new Date();
+  d.setDate(d.getDate() + daysDelta);
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+function buildLedgerQuery(){
+  const df = document.getElementById('ledger-date-from')?.value || '';
+  const dt = document.getElementById('ledger-date-to')?.value || '';
+  const k = document.getElementById('ledger-kind')?.value || '';
+  const v = document.getElementById('ledger-variety')?.value || '';
+  const g = document.getElementById('ledger-grade')?.value || '';
+  const q = (document.getElementById('ledger-q')?.value || '').trim();
+  const p = new URLSearchParams();
+  if (df) p.set('date_from', df);
+  if (dt) p.set('date_to', dt);
+  if (k) p.set('kind', k);
+  if (v) p.set('variety', v);
+  if (g) p.set('grade', g);
+  if (q) p.set('q', q);
+  return p.toString();
+}
 function updateExportLinks(){
-  const d = document.getElementById('ledger-all-dates').checked ? '' : dateEl.value;
-  const k = document.getElementById('ledger-kind').value;
   document.getElementById('export-csv-btn').href = '/api/export.csv?date=' + encodeURIComponent(dateEl.value);
-  document.getElementById('ledger-export-btn').href = `/api/export.csv?date=${encodeURIComponent(d)}&kind=${encodeURIComponent(k)}`;
+  const qs = buildLedgerQuery();
+  document.getElementById('ledger-export-btn').href = '/api/export.csv' + (qs ? ('?' + qs) : '');
 }
 
 async function loadOverview(){
@@ -1480,18 +1589,33 @@ async function loadOverview(){
 
 async function loadLedger(){
   updateExportLinks();
-  const d = document.getElementById('ledger-all-dates').checked ? '' : dateEl.value;
-  const k = document.getElementById('ledger-kind').value;
-  const q = document.getElementById('ledger-q').value.trim();
-  const res = await api(`/api/ledger?date=${encodeURIComponent(d)}&kind=${encodeURIComponent(k)}&q=${encodeURIComponent(q)}`);
+  const qs = buildLedgerQuery();
+  const res = await api('/api/ledger' + (qs ? ('?' + qs) : ''));
+  state.ledgerRows = res.rows || [];
+
+  // 动态同步品种下拉列表（词典预设 + 历史流水中出现过的品种）
+  const vSel = document.getElementById('ledger-variety');
+  const vDl = document.getElementById('lg-variety-dl');
+  const prevV = vSel.value;
+  const vSet = new Set(((state.catalog && state.catalog.varieties) || []).map(x => x.name));
+  (res.varieties || []).forEach(v => { if (v) vSet.add(v); });
+  const vArr = Array.from(vSet);
+  vSel.innerHTML = '<option value="">全部品种</option>' + vArr.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
+  if (prevV && vSet.has(prevV)) vSel.value = prevV;
+  if (vDl) vDl.innerHTML = vArr.map(v => `<option value="${esc(v)}"></option>`).join('');
+
+  const saleSum = state.ledgerRows.filter(r => r.kind === 'sale').reduce((a, r) => a + Number(r.amount_yuan || 0), 0);
+  const pill = document.getElementById('ledger-summary-pill');
+  if (pill) pill.textContent = `共 ${state.ledgerRows.length} 条 · 销售 ¥${saleSum.toFixed(2)}`;
+
   const tb = document.getElementById('ledger-tbody');
-  if (!res.rows.length){
-    tb.innerHTML = '<tr><td colspan="9" class="empty">当前筛选条件下暂无流水记录</td></tr>';
+  if (!state.ledgerRows.length){
+    tb.innerHTML = '<tr><td colspan="10" class="empty">当前筛选条件下暂无流水记录</td></tr>';
     return;
   }
   const cmap = {voice_2step:'语音确认',touch:'触屏确认',web:'网页确认',cli:'命令行'};
-  tb.innerHTML = res.rows.map(r => `<tr>
-    <th scope="row">${esc((r.created_at||'').replace('T',' ').slice(0,16))} <small style="color:var(--sub)">#${r.draft_id}</small></th>
+  tb.innerHTML = state.ledgerRows.map(r => `<tr>
+    <th scope="row">${esc(r.biz_date || (r.created_at||'').slice(0,10))} <small style="color:var(--sub)">${esc((r.created_at||'').slice(11,16))} #${r.move_id}</small></th>
     <td data-label="类型"><span class="pill ${r.kind==='pickup'?'pill-sky':'pill-green'}">${r.kind==='pickup'?'库房取货':'销售出货'}</span></td>
     <td data-label="客户">${esc(r.customer||'—')}</td>
     <td data-label="品种规格">${esc(r.variety_name)}${r.grade?' ('+esc(r.grade)+')':''} ${bagPill(r.bag_color)}</td>
@@ -1500,7 +1624,41 @@ async function loadLedger(){
     <td data-label="金额">¥${Number(r.amount_yuan).toFixed(2)}</td>
     <td data-label="当时天气">${r.weather_summary ? `<span class="pill pill-sky">${esc(r.weather_summary)}</span>` : '—'}</td>
     <td data-label="确认方式">${esc(cmap[r.confirmed_by]||r.confirmed_by)}</td>
+    <td data-label="操作">
+      <div class="draft-actions">
+        <button type="button" class="btn-sm lg-edit-btn" data-id="${r.move_id}">编辑</button>
+        <button type="button" class="btn-danger btn-sm lg-del-btn" data-id="${r.move_id}">删除</button>
+      </div>
+    </td>
   </tr>`).join('');
+  tb.querySelectorAll('.lg-edit-btn').forEach(b => b.addEventListener('click', () => {
+    const row = state.ledgerRows.find(x => String(x.move_id) === b.dataset.id);
+    if (!row) return;
+    document.getElementById('lg-dlg-title').textContent = `编辑流水 #${row.move_id}`;
+    document.getElementById('lg-move-id').value = String(row.move_id);
+    document.getElementById('lg-date').value = row.biz_date || todayISO();
+    document.getElementById('lg-kind').value = row.kind || 'sale';
+    document.getElementById('lg-customer').value = row.customer || '';
+    document.getElementById('lg-variety').value = row.variety_name || '';
+    document.getElementById('lg-grade').value = row.grade || '';
+    document.getElementById('lg-color').value = row.bag_color || '';
+    document.getElementById('lg-qty').value = String(Math.abs(Number(row.delta_base_qty || 0)));
+    document.getElementById('lg-unit').value = row.base_unit || '斤';
+    document.getElementById('lg-amount').value = row.kind === 'sale' ? String(Number(row.amount_yuan || 0)) : '';
+    document.getElementById('lg-weather').value = row.weather_summary || '';
+    syncLedgerDlgFields();
+    document.getElementById('ledger-edit-dlg').showModal();
+  }));
+  tb.querySelectorAll('.lg-del-btn').forEach(b => b.addEventListener('click', () => {
+    const row = state.ledgerRows.find(x => String(x.move_id) === b.dataset.id);
+    if (!row) return;
+    const dlg = document.getElementById('ledger-del-dlg');
+    dlg.dataset.moveId = String(row.move_id);
+    const kTxt = row.kind === 'pickup' ? '库房取货' : '销售出货';
+    document.getElementById('lg-del-msg').textContent =
+      `即将删除 #${row.move_id}（${row.biz_date} · ${kTxt} · ${row.variety_name}${row.grade?'('+row.grade+')':''} · ¥${Number(row.amount_yuan).toFixed(2)}），对应库存结存和销售额将同步回退。`;
+    dlg.showModal();
+  }));
 }
 
 async function loadDrafts(){
@@ -1595,11 +1753,13 @@ async function loadLogs(){
   at.innerHTML = res.attendance.length ? res.attendance.map(r => {
     const faceTag = r.confidence ? ` · 人脸 ${Math.round(Number(r.confidence)*100)}%` : '';
     return `<tr>
-    <th scope="row">${esc(r.staff_id)}</th><td data-label="日期">${esc(r.date)}</td>
+    <th scope="row"><code>${esc(r.staff_id)}</code></th>
+    <td data-label="姓名"><strong>${esc(r.staff_name || '—')}</strong></td>
+    <td data-label="日期">${esc(r.date)}</td>
     <td data-label="动作">${r.direction==='in'?'签到':'签退'}</td><td data-label="时刻">${esc(r.clock_time)}</td>
     <td data-label="状态"><span class="pill ${r.status==='normal'?'pill-green':'pill-amber'}">${esc(r.status)}${esc(faceTag)}</span></td>
   </tr>`;
-  }).join('') : '<tr><td colspan="5" class="empty">当日暂无正式打卡记录</td></tr>';
+  }).join('') : '<tr><td colspan="6" class="empty">当日暂无正式打卡记录</td></tr>';
 
   const reasonMap = {
     face_unregistered: '未录入人脸（禁止代打卡）',
@@ -1613,9 +1773,10 @@ async function loadLogs(){
   const tr = document.getElementById('att-try-tbody');
   tr.innerHTML = res.attendance_attempts.length ? res.attendance_attempts.map(r => `<tr>
     <th scope="row">${esc((r.date||'')+' '+(r.clock_time||''))}</th><td data-label="工号">${esc(r.staff_id||'未知')}</td>
+    <td data-label="姓名">${esc(r.staff_name || '—')}</td>
     <td data-label="动作">${esc(r.direction||'—')}</td><td data-label="结果">${esc(r.status||'')}</td>
     <td data-label="原因">${esc(reasonMap[r.reason] || r.reason || '')}</td>
-  </tr>`).join('') : '<tr><td colspan="5" class="empty">暂无打卡拦截记录</td></tr>';
+  </tr>`).join('') : '<tr><td colspan="6" class="empty">暂无打卡拦截记录</td></tr>';
 
   const pt = document.getElementById('pat-tbody');
   const fsMap = {sent:['pill-green','已推飞书'],failed:['pill-rose','推送失败'],running:['pill-amber','发送中'],off:['pill-sky','未开启'],pending:['pill-amber','待发送']};
@@ -2111,9 +2272,118 @@ resetDlg.addEventListener('close', async () => {
   }
 });
 
-dateEl.addEventListener('change', loadCurrentView);
+function syncLedgerDlgFields(){
+  const isSale = document.getElementById('lg-kind').value === 'sale';
+  const isBag = document.getElementById('lg-unit').value === '袋';
+  document.getElementById('lg-amt-wrap').style.display = isSale ? '' : 'none';
+  document.getElementById('lg-bw-wrap').style.display = isBag ? '' : 'none';
+}
+document.getElementById('lg-kind').addEventListener('change', syncLedgerDlgFields);
+document.getElementById('lg-unit').addEventListener('change', syncLedgerDlgFields);
+document.getElementById('add-ledger-btn').addEventListener('click', () => {
+  document.getElementById('lg-dlg-title').textContent = '新增流水记录';
+  document.getElementById('lg-move-id').value = '';
+  document.getElementById('lg-date').value = document.getElementById('ledger-date-to').value || dateEl.value || todayISO();
+  document.getElementById('lg-kind').value = 'sale';
+  document.getElementById('lg-customer').value = '';
+  document.getElementById('lg-variety').value = '';
+  document.getElementById('lg-grade').value = '';
+  document.getElementById('lg-color').value = '';
+  document.getElementById('lg-qty').value = '';
+  document.getElementById('lg-unit').value = '斤';
+  document.getElementById('lg-bw').value = '50';
+  document.getElementById('lg-amount').value = '';
+  document.getElementById('lg-weather').value = '';
+  syncLedgerDlgFields();
+  document.getElementById('ledger-edit-dlg').showModal();
+});
+document.getElementById('lg-cancel').addEventListener('click', () => document.getElementById('ledger-edit-dlg').close());
+document.getElementById('ledger-edit-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const mid = document.getElementById('lg-move-id').value.trim();
+  const unit = document.getElementById('lg-unit').value;
+  const kind = document.getElementById('lg-kind').value;
+  const payload = {
+    biz_date: document.getElementById('lg-date').value,
+    kind,
+    customer: document.getElementById('lg-customer').value.trim(),
+    variety: document.getElementById('lg-variety').value.trim(),
+    grade: document.getElementById('lg-grade').value,
+    bag_color: document.getElementById('lg-color').value,
+    qty: Number(document.getElementById('lg-qty').value),
+    unit,
+    bag_weight_jin: unit === '袋' ? Number(document.getElementById('lg-bw').value || 50) : null,
+    amount: kind === 'sale' && document.getElementById('lg-amount').value !== '' ? Number(document.getElementById('lg-amount').value) : null,
+    weather_summary: document.getElementById('lg-weather').value.trim(),
+  };
+  try{
+    if (mid){
+      await api(`/api/ledger/${encodeURIComponent(mid)}/update`, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+      });
+      toast(`已更新流水 #${mid} 并同步库存与销售额`);
+    } else {
+      await api('/api/ledger', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+      });
+      toast('已新增流水记录并同步松果 CAM');
+    }
+    document.getElementById('ledger-edit-dlg').close();
+    loadLedger();
+    loadOverview();
+  }catch(err){ toast(err.message); }
+});
+const ledgerDelDlg = document.getElementById('ledger-del-dlg');
+ledgerDelDlg.addEventListener('close', async () => {
+  const rv = ledgerDelDlg.returnValue;
+  ledgerDelDlg.returnValue = '';
+  const mid = ledgerDelDlg.dataset.moveId || '';
+  if (rv === 'confirm' && mid){
+    try{
+      await api(`/api/ledger/${encodeURIComponent(mid)}/delete`, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm: true})
+      });
+      toast(`已删除流水 #${mid} 并回退库存`);
+      loadLedger();
+      loadOverview();
+    }catch(err){ toast(err.message); }
+  }
+});
+
+// 流水账本快捷日期按钮与筛选联动
+document.getElementById('ledger-date-from').value = todayISO();
+document.getElementById('ledger-date-to').value = todayISO();
+document.querySelectorAll('.l-date-preset').forEach(btn => btn.addEventListener('click', () => {
+  const r = btn.dataset.range;
+  const f = document.getElementById('ledger-date-from');
+  const t = document.getElementById('ledger-date-to');
+  if (r === 'today'){ f.value = todayISO(); t.value = todayISO(); }
+  else if (r === 'yesterday'){ const y = shiftDateISO(-1); f.value = y; t.value = y; }
+  else if (r === '7d'){ f.value = shiftDateISO(-6); t.value = todayISO(); }
+  else if (r === 'month'){ f.value = todayISO().slice(0, 8) + '01'; t.value = todayISO(); }
+  else { f.value = ''; t.value = ''; }
+  loadLedger();
+}));
+document.getElementById('ledger-reset-filter-btn').addEventListener('click', () => {
+  document.getElementById('ledger-date-from').value = todayISO();
+  document.getElementById('ledger-date-to').value = todayISO();
+  document.getElementById('ledger-kind').value = '';
+  document.getElementById('ledger-variety').value = '';
+  document.getElementById('ledger-grade').value = '';
+  document.getElementById('ledger-q').value = '';
+  loadLedger();
+});
+
+dateEl.addEventListener('change', () => {
+  document.getElementById('ledger-date-from').value = dateEl.value;
+  document.getElementById('ledger-date-to').value = dateEl.value;
+  loadCurrentView();
+});
+document.getElementById('ledger-date-from').addEventListener('change', loadLedger);
+document.getElementById('ledger-date-to').addEventListener('change', loadLedger);
 document.getElementById('ledger-kind').addEventListener('change', loadLedger);
-document.getElementById('ledger-all-dates').addEventListener('change', loadLedger);
+document.getElementById('ledger-variety').addEventListener('change', loadLedger);
+document.getElementById('ledger-grade').addEventListener('change', loadLedger);
 document.getElementById('ledger-q').addEventListener('input', () => { clearTimeout(loadLedger._t); loadLedger._t = setTimeout(loadLedger, 220); });
 document.getElementById('refresh-btn').addEventListener('click', () => { loadCurrentView(); toast('已刷新最新数据'); });
 document.getElementById('logout-btn').addEventListener('click', async () => {
@@ -2302,18 +2572,54 @@ def make_web_console_server(
 
             if path == "/api/ledger":
                 day = (qs.get("date") or [None])[0] or None
+                d_from = (qs.get("date_from") or [None])[0] or None
+                d_to = (qs.get("date_to") or [None])[0] or None
                 kind = (qs.get("kind") or [None])[0] or None
+                variety = (qs.get("variety") or [None])[0] or None
+                grade = (qs.get("grade") or [None])[0] or None
                 q = (qs.get("q") or [None])[0] or None
-                rows = query_ledger_rows(db_path, biz_date=day, kind=kind, q=q)
-                self._send_json(200, {"ok": True, "rows": rows})
+                rows = query_ledger_rows(
+                    db_path,
+                    biz_date=day,
+                    date_from=d_from,
+                    date_to=d_to,
+                    kind=kind,
+                    variety=variety,
+                    grade=grade,
+                    q=q,
+                )
+                with closing(_open_ro_conn(db_path)) as conn:
+                    v_list = [
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT DISTINCT variety_name FROM stall_stock_ledger WHERE COALESCE(variety_name,'')<>'' ORDER BY variety_name"
+                        ).fetchall()
+                    ]
+                self._send_json(200, {"ok": True, "rows": rows, "varieties": v_list})
                 return
 
             if path == "/api/export.csv":
                 day = (qs.get("date") or [None])[0] or None
+                d_from = (qs.get("date_from") or [None])[0] or None
+                d_to = (qs.get("date_to") or [None])[0] or None
                 kind = (qs.get("kind") or [None])[0] or None
-                rows = query_ledger_rows(db_path, biz_date=day, kind=kind, limit=5000)
+                variety = (qs.get("variety") or [None])[0] or None
+                grade = (qs.get("grade") or [None])[0] or None
+                q = (qs.get("q") or [None])[0] or None
+                rows = query_ledger_rows(
+                    db_path,
+                    biz_date=day,
+                    date_from=d_from,
+                    date_to=d_to,
+                    kind=kind,
+                    variety=variety,
+                    grade=grade,
+                    q=q,
+                    limit=5000,
+                )
                 data = build_ledger_csv(rows)
-                fname = f"pineakeeper_{day or 'all'}.csv"
+                tag = day or (f"{d_from}_{d_to}" if (d_from or d_to) else "all")
+                fname = f"pineakeeper_{tag}.csv"
                 self._send_bytes(
                     200,
                     data,
@@ -2502,6 +2808,65 @@ def make_web_console_server(
                     if on_data_change:
                         on_data_change("web_draft")
                     self._send_json(200, {"ok": True, "draft": draft})
+                    return
+
+                if path == "/api/ledger":
+                    res = chestnut_ops.add_ledger_entry(
+                        db_path,
+                        kind=body.get("kind", "sale"),
+                        biz_date=body.get("biz_date") or body.get("date") or None,
+                        variety=body.get("variety") or body.get("variety_name") or "",
+                        grade=body.get("grade"),
+                        bag_color=body.get("bag_color"),
+                        qty=body.get("qty"),
+                        unit=body.get("unit") or "斤",
+                        bag_weight_jin=body.get("bag_weight_jin"),
+                        unit_price=body.get("unit_price"),
+                        amount=body.get("amount"),
+                        customer=body.get("customer"),
+                        weather_summary=body.get("weather_summary") if body.get("weather_summary") else None,
+                        confirmed_by="web",
+                        catalog=cat,
+                    )
+                    if res.get("shortages"):
+                        feishu_notify.push_shortage_alert_async(
+                            db_path, res["shortages"], draft_summary=f"网页新增流水：{res['entry'].get('variety_name', '')}"
+                        )
+                    if on_data_change:
+                        on_data_change("ledger_updated")
+                    self._send_json(200, res)
+                    return
+
+                if path.startswith("/api/ledger/") and path.endswith("/update"):
+                    mid = int(path.split("/")[3])
+                    res = chestnut_ops.update_ledger_entry(
+                        db_path,
+                        mid,
+                        kind=body["kind"] if "kind" in body else None,
+                        biz_date=body["biz_date"] if "biz_date" in body else None,
+                        variety=body["variety"] if "variety" in body else None,
+                        grade=body["grade"] if "grade" in body else None,
+                        bag_color=body["bag_color"] if "bag_color" in body else None,
+                        qty=body["qty"] if "qty" in body else None,
+                        unit=body["unit"] if "unit" in body else None,
+                        bag_weight_jin=body["bag_weight_jin"] if "bag_weight_jin" in body else None,
+                        unit_price=body["unit_price"] if "unit_price" in body else None,
+                        amount=body["amount"] if "amount" in body else None,
+                        customer=body["customer"] if "customer" in body else None,
+                        weather_summary=body["weather_summary"] if "weather_summary" in body else None,
+                        catalog=cat,
+                    )
+                    if on_data_change:
+                        on_data_change("ledger_updated")
+                    self._send_json(200, res)
+                    return
+
+                if path.startswith("/api/ledger/") and path.endswith("/delete"):
+                    mid = int(path.split("/")[3])
+                    res = chestnut_ops.delete_ledger_entry(db_path, mid)
+                    if on_data_change:
+                        on_data_change("ledger_updated")
+                    self._send_json(200, res)
                     return
 
                 if path.startswith("/api/drafts/") and path.endswith("/update"):

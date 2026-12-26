@@ -356,6 +356,61 @@ class ChestnutOpsTests(unittest.TestCase):
         for it in after["items"]:
             self.assertAlmostEqual(it["balance"], 0.0)
 
+    def test_same_doc_no_sales_parity_and_legacy_ledger_repair(self):
+        """同日同单号多次确认不覆盖 ledger_meta，且主页/Web/旧账本销售额完全一致；历史缺失可幂等自愈。"""
+        import sqlite3
+        from board import pineakeeper_ui, pineakeeper_web
+
+        day = self.now.date().isoformat()
+        for _ in range(2):
+            d = chestnut_ops.create_draft(
+                self.db,
+                kind="sale",
+                doc_no="AO1",
+                lines=[{"variety": "商品A", "qty": 3, "unit": "箱", "amount": 240}],
+                now_fn=lambda: self.now,
+            )
+            res = chestnut_ops.confirm_draft(self.db, d["draft_id"], now_fn=lambda: self.now)
+            self.assertTrue(res["ok"])
+
+        home_m = pineakeeper_ui.read_dashboard_metrics(self.db, day)
+        web_ov = pineakeeper_web.query_overview(self.db, biz_date=day)
+        self.assertAlmostEqual(home_m["confirmed_sales_yuan"], 480.0)
+        self.assertAlmostEqual(web_ov["confirmed_sales_yuan"], 480.0)
+        self.assertEqual(web_ov["confirmed_sale_orders"], 2)
+
+        with sqlite3.connect(str(self.db)) as conn:
+            legacy_sum = conn.execute(
+                "SELECT COALESCE(SUM(l.amount), 0) FROM ledger l "
+                "JOIN ledger_meta m ON m.ledger_id = l.id "
+                "WHERE l.date = ? AND m.direction = 'sale'",
+                (day,),
+            ).fetchone()[0]
+            self.assertAlmostEqual(legacy_sum, 480.0)
+
+            # 模拟历史 AO1 碰撞导致第一条 ledger_meta 被覆盖删除
+            first_lid = conn.execute("SELECT MIN(id) FROM ledger").fetchone()[0]
+            conn.execute("DELETE FROM ledger_meta WHERE ledger_id = ?", (first_lid,))
+            conn.commit()
+
+        # 即使旧 ledger_meta 缺失，主页口径也以 stall_stock_ledger 为准，不再偏低
+        self.assertAlmostEqual(pineakeeper_ui.read_dashboard_metrics(self.db, day)["confirmed_sales_yuan"], 480.0)
+
+        # 启动期 repair_legacy_ledger_sync 可幂等补齐缺失的 ledger_meta
+        rep1 = chestnut_ops.repair_legacy_ledger_sync(self.db)
+        self.assertEqual(rep1, 1)
+        rep2 = chestnut_ops.repair_legacy_ledger_sync(self.db)
+        self.assertEqual(rep2, 0)
+
+        with sqlite3.connect(str(self.db)) as conn:
+            legacy_after = conn.execute(
+                "SELECT COALESCE(SUM(l.amount), 0) FROM ledger l "
+                "JOIN ledger_meta m ON m.ledger_id = l.id "
+                "WHERE l.date = ? AND m.direction = 'sale'",
+                (day,),
+            ).fetchone()[0]
+        self.assertAlmostEqual(legacy_after, 480.0)
+
 
 if __name__ == "__main__":
     unittest.main()

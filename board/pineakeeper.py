@@ -202,6 +202,10 @@ def ensure_persistent_db(db_path: Path) -> Path:
             pass
     finally:
         conn.close()
+    try:
+        chestnut_ops.repair_legacy_ledger_sync(target)
+    except Exception:
+        pass
     with receipt_flow.use_db(target):
         c = legacy_db.conn()
         try:
@@ -1712,6 +1716,7 @@ def run_app(
                 "wake_config_updated": "网页端已更新离线唤醒词配置",
                 "weather_updated": "网页端已更新门店位置与当地天气",
                 "staff_updated": "网页端已更新门店员工花名册",
+                "ledger_updated": "网页端已更新流水账本，数据已同步",
                 "demo_reset": "网页端已清空演示数据",
             }
             toast_txt = (
