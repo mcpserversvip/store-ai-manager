@@ -670,10 +670,11 @@ def play_o5_voice_clip_sync(
     text: str,
     *,
     device: str = "plughw:0,1",
+    max_dur_sec: float = 5.5,
     runner=None,
 ) -> bool:
     """同步播放指定 O5 同款声线短提示音（调用前需确保喇叭空闲），返回是否播放成功。"""
-    wav = ensure_o5_voice_clip(db_path, clip_key, text)
+    wav = ensure_o5_voice_clip(db_path, clip_key, text, max_dur_sec=max_dur_sec)
     if not wav.is_file():
         return False
     run = runner or subprocess.run
@@ -682,7 +683,7 @@ def play_o5_voice_clip_sync(
             ["aplay", "-q", "-D", device, str(wav)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=6,
+            timeout=8,
             check=False,
         )
         return getattr(res, "returncode", 0) == 0

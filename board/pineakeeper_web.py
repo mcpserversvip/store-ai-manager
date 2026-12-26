@@ -531,12 +531,21 @@ def query_readonly_logs(db_path: Path, *, biz_date: Optional[str] = None) -> dic
                     "SELECT id, ts, type, level, detail, notified FROM alerts ORDER BY id DESC LIMIT 40"
                 ).fetchall()
             ]
+        sys_events: list[dict] = []
+        if "system_events" in tables:
+            sys_events = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, ts, page, reason, detail, spoken FROM system_events ORDER BY id DESC LIMIT 40"
+                ).fetchall()
+            ]
     return {
         "date": day,
         "attendance": attendance,
         "attendance_attempts": attempts,
         "patrol_checks": patrols,
         "alerts": alerts,
+        "system_events": sys_events,
     }
 
 
@@ -962,6 +971,14 @@ _APP_HTML = r"""<!doctype html>
               <caption id="pat-cap" class="sr-only">闭店巡检日志</caption>
               <thead><tr><th>巡检时间</th><th>状态</th><th>视觉判定摘要</th><th>关联告警</th><th>高清抓拍</th><th>飞书通知</th></tr></thead>
               <tbody id="pat-tbody"></tbody>
+            </table>
+          </div>
+          <h3 style="font-size:14px;margin:16px 0 8px;">设备自动返回主页与省电保护日志</h3>
+          <div tabindex="0" role="region" aria-labelledby="sys-ev-cap" class="table-wrapper">
+            <table>
+              <caption id="sys-ev-cap" class="sr-only">设备自动返回主页日志</caption>
+              <thead><tr><th>时间</th><th>页面</th><th>原因类型</th><th>详细说明</th><th>语音播报</th></tr></thead>
+              <tbody id="sys-ev-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -1427,6 +1444,20 @@ async function loadLogs(){
     document.getElementById('ev-dlg-dl').href = btn.dataset.url;
     document.getElementById('evidence-dlg').showModal();
   }));
+
+  const se = document.getElementById('sys-ev-tbody');
+  if (se) {
+    const pageMap = {attendance:'实时打卡', receipt:'拍单核账', patrol:'闭店值守', home:'主页'};
+    const rsMap = {attendance_no_face_idle:'无人脸且语音已关', receipt_idle_timeout:'长时间未拍单'};
+    const rows = res.system_events || [];
+    se.innerHTML = rows.length ? rows.map(r => `<tr>
+      <th scope="row">${esc(r.ts||'')}</th>
+      <td data-label="页面"><span class="pill pill-sky">${esc(pageMap[r.page] || r.page || '')}</span></td>
+      <td data-label="原因">${esc(rsMap[r.reason] || r.reason || '')}</td>
+      <td data-label="详细说明">${esc(r.detail||'')}</td>
+      <td data-label="语音播报"><span class="pill ${r.spoken?'pill-green':'pill-sky'}">${r.spoken?'已播报':'静默'}</span></td>
+    </tr>`).join('') : '<tr><td colspan="5" class="empty">暂无自动返回主页日志</td></tr>';
+  }
 }
 
 async function loadFeishuStatus(){

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import math
+import os
 import queue
 import sqlite3
 import struct
@@ -352,6 +353,67 @@ def read_dashboard_metrics(db_path: Path, biz_date: Optional[str] = None) -> dic
     return out
 
 
+def record_system_event(
+    db_path: Path,
+    *,
+    page: str,
+    reason: str,
+    detail: str,
+    spoken: bool = True,
+    moment: Optional[datetime] = None,
+) -> dict:
+    """持久化记录设备自动返回主页/省电保护事件至 SQLite system_events 表与私有日志文件。"""
+    dt = moment or datetime.now(SHANGHAI)
+    ts = dt.replace(microsecond=0).isoformat()
+    p = Path(db_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    event_id = 0
+    try:
+        with closing(sqlite3.connect(p, timeout=5)) as c:
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS system_events(
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     ts TEXT NOT NULL,
+                     page TEXT NOT NULL,
+                     reason TEXT NOT NULL,
+                     detail TEXT NOT NULL,
+                     spoken INTEGER NOT NULL DEFAULT 1
+                   )"""
+            )
+            cur = c.execute(
+                "INSERT INTO system_events(ts, page, reason, detail, spoken) VALUES (?, ?, ?, ?, ?)",
+                (ts, str(page), str(reason), str(detail), 1 if spoken else 0),
+            )
+            c.commit()
+            event_id = int(cur.lastrowid or 0)
+    except sqlite3.Error:
+        pass
+    try:
+        log_file = p.parent / "system_events.log"
+        if log_file.is_file() and log_file.stat().st_size > 131072:
+            tail = log_file.read_bytes()[-32768:]
+            nl = tail.find(b"\n")
+            if nl >= 0:
+                tail = tail[nl + 1 :]
+            log_file.write_bytes(tail)
+        with log_file.open("a", encoding="utf-8") as fp:
+            fp.write(f"{ts} [{page}] {reason}: {detail} (spoken={int(bool(spoken))})\n")
+        try:
+            os.chmod(log_file, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return {
+        "id": event_id,
+        "ts": ts,
+        "page": str(page),
+        "reason": str(reason),
+        "detail": str(detail),
+        "spoken": bool(spoken),
+    }
+
+
 def _db_file_signature(db_path: Path) -> tuple[int, int, int, int]:
     """轻量读取主库与 WAL 文件元数据（~0.03ms），用于无写入时跳过每秒聚合 SQLite 查询。"""
     p = Path(db_path)
@@ -471,6 +533,8 @@ class PineaKeeperState:
         self.receipt_frozen_rgb: Optional[bytes] = None
         self.receipt_frozen_size: Optional[tuple[int, int]] = None
         self.receipt_stage_text: str = ""
+        self.receipt_idle_modal_open: bool = False
+        self.receipt_idle_deadline: float = 0.0
         self.receipt_pending_list: list[dict] = []
         self.receipt_idx: int = 0
         self.stall_drafts_list: list[dict] = []
@@ -561,6 +625,8 @@ class PineaKeeperState:
                 self.receipt_preview_mode,
                 self.receipt_stage_text,
                 self.receipt_last_msg,
+                self.receipt_idle_modal_open,
+                int(math.ceil(max(0.0, self.receipt_idle_deadline - t))) if self.receipt_idle_modal_open else 0,
                 self.fill_light_mode,
                 len(self.stall_drafts_list),
                 self.stall_draft_idx,
@@ -603,6 +669,7 @@ class PineaKeeperState:
             if auto_page in self.PAGES:
                 self.page = auto_page
                 self.voice_modal_open = False
+                self.receipt_idle_modal_open = False
 
     def on_voice_speech(self, text: str) -> None:
         """收到 O5 实时口播回合文本时同步更新主页语音字幕并触发单次滚动。"""
@@ -804,6 +871,16 @@ class PineaKeeperState:
             self.attendance_last_punched_id = None
             self.attendance_voice_auto_return_at = 0.0
 
+    def open_receipt_idle_modal(self, *, countdown_sec: float = 10.0) -> None:
+        with self._lock:
+            self.receipt_idle_modal_open = True
+            self.receipt_idle_deadline = self._clock() + max(1.0, float(countdown_sec))
+
+    def dismiss_receipt_idle_modal(self) -> None:
+        with self._lock:
+            self.receipt_idle_modal_open = False
+            self.receipt_idle_deadline = 0.0
+
     def current_buttons(self) -> list[Button]:
         """按当前页面生成 640x480 大热区按钮清单。"""
         # 顶栏公共按钮（高 54px）
@@ -917,6 +994,12 @@ class PineaKeeperState:
                 Button("att_punch_out", "确认签退", Rect(428, 352, 198, 104), C_BLUE, C_BLUE_HI, "本人下班", tone="confirm"),
             ])
         elif self.page == "receipt":
+            # 拍单闲置返主页倒计时弹窗打开时独占触控热区，防止误触底层拍照按钮
+            if self.receipt_idle_modal_open:
+                return [
+                    Button("rcp_idle_stay", "继续拍单", Rect(98, 316, 206, 54), C_GREEN, C_GREEN_HI, tone="tap"),
+                    Button("rcp_idle_home", "立即返回", Rect(336, 316, 206, 54), C_SLATE, C_SLATE_HI, tone="tap"),
+                ]
             light_lbl = {"off": "补光:关", "soft": "补光:柔", "bright": "补光:亮"}.get(self.fill_light_mode, "补光:关")
             light_col = C_SLATE if self.fill_light_mode == "off" else C_AMBER
             light_hi = C_SLATE_HI if self.fill_light_mode == "off" else C_AMBER_HI
@@ -1153,6 +1236,15 @@ class PineaKeeperState:
 
             # 短按：依当前页面执行最顺手的物理快捷动作
             if self.page == "receipt":
+                if self.receipt_idle_modal_open:
+                    self.dismiss_receipt_idle_modal()
+                    cb = self.callbacks.get("on_receipt_idle_stay")
+                    if cb:
+                        cb()
+                    if self.audio is not None:
+                        self.audio.play("tap")
+                    self.set_toast("已取消倒计时，继续拍单取景", C_BLUE, duration=2.0)
+                    return {"event": "receipt_idle_stay", "via": "physical_key"}
                 if self.receipt_busy:
                     self.set_toast("单据正在识别中，请稍候...", C_AMBER, duration=1.8)
                     return {"event": "key_busy"}
@@ -1210,6 +1302,26 @@ class PineaKeeperState:
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
             return {"event": "voice_modal_closed", "via": bid}
 
+        if bid == "rcp_idle_stay":
+            self.dismiss_receipt_idle_modal()
+            cb = self.callbacks.get("on_receipt_idle_stay")
+            if cb:
+                cb()
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            self.set_toast("已取消倒计时，继续拍单取景", C_BLUE, duration=2.0)
+            return {"event": "receipt_idle_stay"}
+
+        if bid == "rcp_idle_home":
+            self.dismiss_receipt_idle_modal()
+            self.page = "home"
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            self.refresh_metrics()
+            cb = self.callbacks.get("on_leave_receipt")
+            if cb:
+                cb()
+            self.set_toast("已返回松果掌柜主页", C_BLUE, duration=1.8)
+            return {"event": "nav", "page": "home", "via": "rcp_idle_home"}
+
         # 1. 页面导航与公共开关
         if bid == "exit_app":
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
@@ -1263,6 +1375,7 @@ class PineaKeeperState:
             elif target == "receipt":
                 self._reload_pending_receipts()
                 self.receipt_preview_mode = False
+                self.receipt_idle_modal_open = False
             elif target == "stock":
                 self.refresh_metrics()
             elif target == "web":

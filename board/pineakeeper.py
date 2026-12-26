@@ -40,6 +40,7 @@ from board.pineakeeper_ui import (
     SCREEN_W,
     PineaKeeperState,
     TactileAudio,
+    record_system_event,
 )
 from board.pineakeeper_web import DEFAULT_WEB_PORT, WebConsoleController
 from src import board_hw, chestnut_ops, face_id, feishu_notify, imu_guard, offline_tts, wake_word
@@ -57,6 +58,10 @@ O5_VOICE_DEFAULT = "builtin:ref_minicpm_signature_fix.wav"
 O5_MIC_ANA_GAIN_ACTIVE = 36
 O5_MIC_ANA_GAIN_DEFAULT = 54
 O5_OUTPUT_VOLUME = 32
+# 长时间未使用自动省电返回主页阈值（秒）
+ATTENDANCE_NO_FACE_IDLE_SEC = 45.0
+RECEIPT_IDLE_WARN_SEC = 45.0
+RECEIPT_IDLE_COUNTDOWN_SEC = 10.0
 
 
 def set_mic_analog_gain(gain: int, *, card: int = 0, runner=None) -> bool:
@@ -1833,9 +1838,33 @@ def run_app(
                             _activate_o5_locked(from_wake=False)
 
         def _on_leave_receipt():
+            state.dismiss_receipt_idle_modal()
             if fill_light is not None:
                 fill_light.set_active(False)
             gesture_guard.reset_cooldown(time.monotonic())
+
+        def _speak_idle_return_async(clip_key: str, text: str) -> None:
+            """自动返回主页后用 O5 同款音色播报原因，严格遵守声卡互斥不冲突。"""
+            def _job() -> None:
+                was_o5 = False
+                try:
+                    with voice_mode_lock:
+                        if wake_ctrl is not None and wake_ctrl.is_active():
+                            wake_ctrl.pause()
+                        if voice is not None and voice.is_active():
+                            was_o5 = True
+                            voice.stop()
+                    wake_word.play_o5_voice_clip_sync(target_db, clip_key, text)
+                finally:
+                    if state.running and not stop_event.is_set() and start_voice:
+                        with voice_mode_lock:
+                            if not voice.is_active():
+                                if was_o5 and not (wake_cfg_box["cfg"].get("enabled") and wake_ctrl is not None and wake_ctrl.available):
+                                    _activate_o5_locked(from_wake=False)
+                                else:
+                                    _enter_standby_locked(update_ticker=False)
+
+            threading.Thread(target=_job, name="pineakeeper-idle-voice", daemon=True).start()
 
         def _navigate_to_page(target: str, *, async_face: bool = False) -> None:
             prev = state.page
@@ -2515,6 +2544,18 @@ def run_app(
                 wake_word.ensure_o5_voice_clip(target_db, f"att_done_in_{sid}", f"检测到{sname}，今天已完成签到。")
             wake_word.ensure_o5_voice_clip(target_db, "att_ask_in_yolo", "已检测到员工，请问是否确认签到？")
             wake_word.ensure_o5_voice_clip(target_db, "att_stranger", "未录入人脸，禁止代打卡。")
+            wake_word.ensure_o5_voice_clip(
+                target_db,
+                "idle_att_home",
+                "实时打卡长时间未检测到人脸，且实时语音已关闭，已为您自动返回主页。",
+                max_dur_sec=5.5,
+            )
+            wake_word.ensure_o5_voice_clip(
+                target_db,
+                "idle_rcp_home",
+                "拍单核账长时间未使用拍照功能，已为您自动关闭相机并返回主页。",
+                max_dur_sec=5.5,
+            )
 
         threading.Thread(
             target=_prewarm_o5_voice_clips,
@@ -2541,6 +2582,9 @@ def run_app(
         last_render_at = 0.0
         last_render_key: Optional[tuple] = None
         low_bat_warned = False
+        att_no_face_idle_since: list[Optional[float]] = [None]
+        rcp_idle_since: list[Optional[float]] = [None]
+        state.callbacks["on_receipt_idle_stay"] = lambda: rcp_idle_since.__setitem__(0, time.monotonic())
         while state.running and not stop_event.is_set():
             # 1. 读取触屏与机身实体按键，即时处理声光反馈
             tx, ty, pressed = ts.read()
@@ -2551,8 +2595,12 @@ def run_app(
                 if kev is not None:
                     state.handle_physical_key(kev)
                     had_input = True
-            if had_input and state.page == "attendance" and state.attendance_voice_auto_return_at > 0:
-                state.attendance_voice_auto_return_at = time.monotonic() + 25.0
+            if had_input and state.page == "attendance":
+                att_no_face_idle_since[0] = None
+                if state.attendance_voice_auto_return_at > 0:
+                    state.attendance_voice_auto_return_at = time.monotonic() + 25.0
+            if had_input and state.page == "receipt" and not state.receipt_idle_modal_open:
+                rcp_idle_since[0] = time.monotonic()
 
             # 2. 按需刷新数据库指标（仅文件变更时查询，空闲 0.03ms 跳过）、网页连接状态与板载电量
             now = time.monotonic()
@@ -2586,6 +2634,86 @@ def run_app(
                         state.set_toast("无人继续签到，已自动返回主页", C_BLUE, duration=2.4)
                     else:
                         state.attendance_voice_auto_return_at = now + 15.0
+
+                # 2.16 实时打卡页：长时间无人脸且实时语音 O5 已关闭 -> 自动返回主页、语音播报原因并写日志
+                if (
+                    state.page == "attendance"
+                    and (not voice.is_active())
+                    and state.attendance_person_count == 0
+                    and (not state.attendance_faces)
+                    and (not face_enroll_req.get("staff_id"))
+                    and (not att_proactive["speaking"])
+                ):
+                    if att_no_face_idle_since[0] is None:
+                        att_no_face_idle_since[0] = now
+                    elif (now - att_no_face_idle_since[0]) >= ATTENDANCE_NO_FACE_IDLE_SEC:
+                        att_no_face_idle_since[0] = None
+                        _navigate_to_page("home")
+                        detail = (
+                            f"实时打卡连续{int(ATTENDANCE_NO_FACE_IDLE_SEC)}秒未检测到人脸"
+                            "且实时语音已关闭，已自动返回主页释放相机与NPU"
+                        )
+                        record_system_event(
+                            target_db,
+                            page="attendance",
+                            reason="attendance_no_face_idle",
+                            detail=detail,
+                            spoken=True,
+                            moment=state.now_dt(),
+                        )
+                        state.refresh_metrics()
+                        state.set_toast("长时间未检测到人脸且语音已关，已自动返回主页", C_BLUE, duration=3.8)
+                        _speak_idle_return_async(
+                            "idle_att_home",
+                            "实时打卡长时间未检测到人脸，且实时语音已关闭，已为您自动返回主页。",
+                        )
+                else:
+                    att_no_face_idle_since[0] = None
+
+                # 2.17 拍单核账页：长时间未使用拍照取景功能 -> 弹出10秒倒计时窗 -> 结束自动返回主页、播报原因并写日志
+                rcp_in_preview = (
+                    state.page == "receipt"
+                    and (not state.receipt_busy)
+                    and (not receipt_capture_req.is_set())
+                    and (
+                        state.receipt_preview_mode
+                        or (state.current_stall_draft() is None and state.current_pending_receipt() is None)
+                    )
+                )
+                if rcp_in_preview:
+                    if state.receipt_idle_modal_open:
+                        if state.receipt_idle_deadline > 0 and now >= state.receipt_idle_deadline:
+                            state.dismiss_receipt_idle_modal()
+                            rcp_idle_since[0] = None
+                            _navigate_to_page("home")
+                            detail = (
+                                f"拍单核账连续{int(RECEIPT_IDLE_WARN_SEC)}秒未使用拍照功能，"
+                                f"{int(RECEIPT_IDLE_COUNTDOWN_SEC)}秒倒计时结束已自动返回主页并关闭相机与补光灯"
+                            )
+                            record_system_event(
+                                target_db,
+                                page="receipt",
+                                reason="receipt_idle_timeout",
+                                detail=detail,
+                                spoken=True,
+                                moment=state.now_dt(),
+                            )
+                            state.refresh_metrics()
+                            state.set_toast("长时间未使用拍单功能，已自动返回主页", C_AMBER, duration=3.8)
+                            _speak_idle_return_async(
+                                "idle_rcp_home",
+                                "拍单核账长时间未使用拍照功能，已为您自动关闭相机并返回主页。",
+                            )
+                    else:
+                        if rcp_idle_since[0] is None:
+                            rcp_idle_since[0] = now
+                        elif (now - rcp_idle_since[0]) >= RECEIPT_IDLE_WARN_SEC:
+                            state.open_receipt_idle_modal(countdown_sec=RECEIPT_IDLE_COUNTDOWN_SEC)
+                            audio.play("tap")
+                else:
+                    rcp_idle_since[0] = None
+                    if state.receipt_idle_modal_open:
+                        state.dismiss_receipt_idle_modal()
 
                 # 2.2 语音省流自动休眠检查（口令休眠 或 静默超时自动回离线待唤醒，有待核草稿时绝不误断）
                 if voice.is_active():
@@ -2665,6 +2793,7 @@ def run_app(
                 or patrol_verifying
                 or (
                     state.page == "receipt"
+                    and (not state.receipt_idle_modal_open)
                     and (
                         state.receipt_preview_mode
                         or (state.current_stall_draft() is None and state.current_pending_receipt() is None)

@@ -983,6 +983,76 @@ class PineaKeeperTests(unittest.TestCase):
         k3 = self.state.visual_state_key(self.clock())
         self.assertNotEqual(k1, k3)
 
+    def test_receipt_idle_countdown_modal_and_system_events_log(self):
+        from board import pineakeeper_render, pineakeeper_web
+
+        # 1. 拍单闲置弹窗打开 -> 独占触控按钮 + 渲染无异常 + visual_state_key 随秒数递增变化
+        self.state.page = "receipt"
+        self.state.open_receipt_idle_modal(countdown_sec=10.0)
+        btn_ids = {b.id for b in self.state.current_buttons()}
+        self.assertEqual(btn_ids, {"rcp_idle_stay", "rcp_idle_home"})
+        k_10 = self.state.visual_state_key(self.clock())
+        self.clock.advance(2.0)
+        k_8 = self.state.visual_state_key(self.clock())
+        self.assertNotEqual(k_10, k_8)
+
+        im = pineakeeper_render.ModernRenderer().render(self.state)
+        self.assertEqual(im.size, (640, 480))
+
+        # 2. 点击【继续拍单】关闭弹窗、留在拍单页并触发重置回调
+        stayed: list[str] = []
+        self.state.callbacks["on_receipt_idle_stay"] = lambda: stayed.append("stay")
+        sx, sy = _btn_center(self.state, "rcp_idle_stay")
+        ev_stay = self.state.tap(sx, sy)
+        self.assertEqual(ev_stay["event"], "receipt_idle_stay")
+        self.assertFalse(self.state.receipt_idle_modal_open)
+        self.assertEqual(self.state.page, "receipt")
+        self.assertEqual(stayed, ["stay"])
+
+        # 3. 再次弹出后按侧边实体键也可取消倒计时继续拍单
+        self.state.open_receipt_idle_modal(countdown_sec=10.0)
+        self.clock.advance(0.5)
+        ev_k = self.state.handle_physical_key("short")
+        self.assertEqual(ev_k["event"], "receipt_idle_stay")
+        self.assertFalse(self.state.receipt_idle_modal_open)
+
+        # 4. 点击【立即返回】直接回到主页并触发 on_leave_receipt
+        left: list[str] = []
+        self.state.callbacks["on_leave_receipt"] = lambda: left.append("left")
+        self.state.open_receipt_idle_modal(countdown_sec=10.0)
+        self.clock.advance(0.5)
+        hx, hy = _btn_center(self.state, "rcp_idle_home")
+        ev_h = self.state.tap(hx, hy)
+        self.assertEqual(ev_h["page"], "home")
+        self.assertEqual(self.state.page, "home")
+        self.assertEqual(left, ["left"])
+
+        # 5. 双场景自动返主页日志持久化到 SQLite system_events + 文件，并可在网页只读日志中查到
+        ev1 = pineakeeper_ui.record_system_event(
+            self.db_path,
+            page="attendance",
+            reason="attendance_no_face_idle",
+            detail="实时打卡连续45秒未检测到人脸且实时语音已关闭，已自动返回主页",
+            spoken=True,
+            moment=self.fixed_now,
+        )
+        ev2 = pineakeeper_ui.record_system_event(
+            self.db_path,
+            page="receipt",
+            reason="receipt_idle_timeout",
+            detail="拍单核账连续45秒未使用拍照功能，10秒倒计时结束已自动返回主页",
+            spoken=True,
+            moment=self.fixed_now,
+        )
+        self.assertGreater(ev1["id"], 0)
+        self.assertGreater(ev2["id"], ev1["id"])
+        self.assertTrue((self.db_path.parent / "system_events.log").is_file())
+
+        logs = pineakeeper_web.query_readonly_logs(self.db_path)
+        self.assertEqual(len(logs["system_events"]), 2)
+        self.assertEqual(logs["system_events"][0]["reason"], "receipt_idle_timeout")
+        self.assertEqual(logs["system_events"][1]["reason"], "attendance_no_face_idle")
+
 
 if __name__ == "__main__":
     unittest.main()
