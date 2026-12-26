@@ -26,3 +26,9 @@ assets/frames/
 *.db
 # 社区文档快照（无LICENSE，仅本地参考不入库）
 docs/pineacam-docs/
+# 演示原始大视频与成品视频（本地剪辑与投稿上传使用，不推送到 GitHub 仓库）
+docs/提交材料/视频素材/
+docs/提交材料/成品视频/
+docs/提交材料/演示录屏_*.mp4
+*.MOV
+*.mov
