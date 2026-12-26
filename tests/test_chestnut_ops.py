@@ -481,6 +481,92 @@ class ChestnutOpsTests(unittest.TestCase):
         st.active_draft = d_single
         self.assertEqual(renderer.render(st).size, (640, 480))
 
+    def test_today_duplicate_detection_partial_batch_voice_gate_dedup_and_render(self):
+        """5笔账中含2笔今日重复（且同名不同地区不误判）：界面标重复、语音报重复条号、语音门禁防误入、一键删重复项。"""
+        from board import pineakeeper_render, pineakeeper_ui
+
+        # 1. 今日先正式入账 2 笔
+        d0 = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            lines=[
+                {"region": "内江", "customer": "老王", "variety": "勾七板栗", "qty": 100, "unit": "斤", "amount": 800},
+                {"region": "唐山", "customer": "老王", "variety": "迁西板栗", "grade": "大标", "qty": 2, "unit": "袋", "bag_weight_jin": 50, "amount": 900},
+            ],
+            now_fn=lambda: self.now,
+        )
+        self.assertTrue(chestnut_ops.confirm_draft(self.db, d0["draft_id"], now_fn=lambda: self.now)["ok"])
+
+        # 2. 一次性录入 5 笔（第 1、3 条今日重复；第 2 条同叫老王但地区是绵阳，绝不误判为重复！）
+        batch = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            source="camera_handwritten",
+            lines=[
+                {"region": "内江", "customer": "老王", "variety": "勾七板栗", "qty": 100, "unit": "斤", "amount": 800},
+                {"region": "绵阳", "customer": "老王", "variety": "勾七板栗", "qty": 100, "unit": "斤", "amount": 800},
+                {"region": "唐山", "customer": "老王", "variety": "迁西板栗", "grade": "大标", "qty": 2, "unit": "袋", "bag_weight_jin": 50, "amount": 900},
+                {"region": "北京", "customer": "张姐", "variety": "冰板栗", "qty": 50, "unit": "斤", "amount": 600},
+                {"region": "承德", "customer": "李四", "variety": "勾八板栗", "qty": 80, "unit": "斤", "amount": 720},
+            ],
+            now_fn=lambda: self.now,
+        )
+        self.assertTrue(batch["has_duplicates"])
+        self.assertEqual(batch["duplicate_line_nos"], [1, 3])
+        self.assertIsNotNone(batch["lines"][0]["duplicate_hint"])
+        self.assertIsNone(batch["lines"][1]["duplicate_hint"])  # 绵阳老王非重复
+        self.assertIsNotNone(batch["lines"][2]["duplicate_hint"])
+        self.assertIn("共5笔中有2笔今天已录入过", batch["duplicate_voice_alert"])
+        self.assertIn("第1条", batch["duplicate_voice_alert"])
+        self.assertIn("第3条", batch["duplicate_voice_alert"])
+
+        # 3. 语音确认未显式 allow_duplicates=True 时必须拒绝并追问二次确认
+        with self.assertRaises(chestnut_ops.ClarificationNeeded) as ctx:
+            chestnut_ops.confirm_draft(
+                self.db, batch["draft_id"], confirmed_by="voice_2step", allow_duplicates=False, now_fn=lambda: self.now
+            )
+        self.assertIn("第1条、第3条", str(ctx.exception))
+
+        # 4. 板端界面显示【仍要入账】+【删重复项】且渲染正常；点击【删重复项】仅留 3 条新账
+        st = pineakeeper_ui.PineaKeeperState(self.db, now_fn=lambda: self.now)
+        st.page = "receipt"
+        st._reload_pending_receipts()
+        btns = {b.id: b for b in st.current_buttons()}
+        self.assertEqual(btns["rcp_confirm"].label, "仍要入账")
+        self.assertIn("rcp_dedup", btns)
+        self.assertEqual(btns["rcp_dedup"].label, "删重复项")
+        self.assertEqual(pineakeeper_render.ModernRenderer().render(st).size, (640, 480))
+
+        dedup_btn = btns["rcp_dedup"]
+        ev = st.tap(dedup_btn.rect.x + 10, dedup_btn.rect.y + 10)
+        self.assertEqual(ev["event"], "receipt_deduped")
+        self.assertEqual(ev["removed"], 2)
+        self.assertEqual(ev["remaining"], 3)
+
+        # 去重后草稿已无重复，语音普通确认（allow_duplicates=False）直接放行
+        after_d = chestnut_ops.get_draft(self.db, batch["draft_id"])
+        self.assertFalse(after_d["has_duplicates"])
+        self.assertEqual(len(after_d["lines"]), 3)
+        self.assertEqual([ln["region"] for ln in after_d["lines"]], ["绵阳", "北京", "承德"])
+        c_ok = chestnut_ops.confirm_draft(
+            self.db, batch["draft_id"], confirmed_by="voice_2step", allow_duplicates=False, now_fn=lambda: self.now
+        )
+        self.assertTrue(c_ok["ok"])
+
+        # 5. 若用户确实想再录一笔完全相同的账，传 allow_duplicates=True 可正常入账
+        d_force = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            lines=[{"region": "内江", "customer": "老王", "variety": "勾七板栗", "qty": 100, "unit": "斤", "amount": 800}],
+            now_fn=lambda: self.now,
+        )
+        self.assertTrue(d_force["has_duplicates"])
+        self.assertTrue(
+            chestnut_ops.confirm_draft(
+                self.db, d_force["draft_id"], confirmed_by="voice_2step", allow_duplicates=True, now_fn=lambda: self.now
+            )["ok"]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

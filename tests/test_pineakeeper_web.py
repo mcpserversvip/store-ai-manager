@@ -619,6 +619,25 @@ class PineaKeeperWebTests(unittest.TestCase):
             res_cd = get_json("/api/ledger?" + urllib.parse.urlencode({"region": "承德"}))
             self.assertEqual(len(res_cd["rows"]), 1)
             self.assertEqual(res_cd["rows"][0]["move_id"], mid_ts)
+
+            # 5. 待核草稿自动标出今日重复项并支持 Web 一键删重复条 API
+            dup_dr = post_json("/api/drafts", {
+                "kind": "sale",
+                "lines": [
+                    {"region": "承德", "customer": "老王", "variety": "迁西板栗", "grade": "大标", "qty": 50, "unit": "斤", "amount": 450},
+                    {"region": "保定", "customer": "小赵", "variety": "勾七板栗", "qty": 40, "unit": "斤", "amount": 320},
+                ],
+                "auto_confirm": False,
+            })
+            self.assertTrue(dup_dr["draft"]["has_duplicates"])
+            self.assertEqual(dup_dr["draft"]["duplicate_line_nos"], [1])
+            ddid = dup_dr["draft"]["draft_id"]
+            dedup_res = post_json(f"/api/drafts/{ddid}/remove-duplicates", {})
+            self.assertTrue(dedup_res["ok"])
+            self.assertEqual(dedup_res["removed_dup_count"], 1)
+            self.assertFalse(dedup_res["draft"]["has_duplicates"])
+            self.assertEqual(len(dedup_res["draft"]["lines"]), 1)
+            self.assertEqual(dedup_res["draft"]["lines"][0]["region"], "保定")
         finally:
             ctrl.stop()
 

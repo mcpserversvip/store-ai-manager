@@ -1152,11 +1152,13 @@ class ModernRenderer:
         row = state.current_pending_receipt()
 
         if draft is not None and not state.receipt_busy and not state.receipt_preview_mode:
-            # 现代纯白大字整单核对卡（区分「硬拦截：算术/校验错」与「软提示：Jev偏低仍可直接确认」）
+            # 现代纯白大字整单核对卡（区分「硬拦截：算术/校验错」与「软提示：疑似重复 / Jev偏低」）
             lines_all = draft.get("lines") or []
             hard_probs = [f"第{ln.get('line_no', i+1)}行：{ln['problem']}" for i, ln in enumerate(lines_all) if ln.get("problem")]
+            dup_nos = [int(ln.get("line_no") or (i + 1)) for i, ln in enumerate(lines_all) if ln.get("duplicate_hint")]
             has_hard_block = bool(hard_probs)
-            has_soft_warn = bool(draft.get("warnings")) and not has_hard_block
+            has_dup = bool(dup_nos)
+            has_soft_warn = (has_dup or bool(draft.get("warnings"))) and not has_hard_block
             accent = ROSE if has_hard_block else (AMBER if has_soft_warn else (EMERALD if draft["kind"] == "sale" else SKY))
             soft = ROSE_SOFT if has_hard_block else (AMBER_SOFT if has_soft_warn else (EMERALD_SOFT if draft["kind"] == "sale" else SKY_SOFT))
             _draw_shadow_card(draw, (vx, vy, vx + vw, vy + vh), radius=18, fill=SURFACE, outline=accent, outline_w=2)
@@ -1167,16 +1169,22 @@ class ModernRenderer:
             w_pill = _draw_pill(draw, vx + 14, vy + 14, hdr_txt, self.fonts.get(13), bg=soft, fg=accent, dot_color=accent, h=26)
             jev_score = draft.get("ocr_score")
             jev_w = 0
+            if has_dup:
+                d_txt = f"重复×{len(dup_nos)}"
+                d_font = self.fonts.get(12)
+                dw = int(draw.textlength(d_txt, font=d_font)) + 16
+                _draw_pill(draw, vx + vw - 14 - dw, vy + 15, d_txt, d_font, bg=ROSE_SOFT, fg=ROSE, pad_x=8, h=24)
+                jev_w += dw + 6
             if jev_score is not None:
                 try:
                     jv = float(jev_score)
                     j_txt = f"Jev {jv:.2f}"
                     j_font = self.fonts.get(12)
-                    jev_w = int(draw.textlength(j_txt, font=j_font)) + 16
+                    jw = int(draw.textlength(j_txt, font=j_font)) + 16
                     j_ok = jv >= 0.60
                     _draw_pill(
                         draw,
-                        vx + vw - 14 - jev_w,
+                        vx + vw - 14 - jev_w - jw,
                         vy + 15,
                         j_txt,
                         j_font,
@@ -1185,9 +1193,9 @@ class ModernRenderer:
                         pad_x=8,
                         h=24,
                     )
-                    jev_w += 8
+                    jev_w += jw + 8
                 except (TypeError, ValueError):
-                    jev_w = 0
+                    pass
             distinct_parties: list[str] = []
             for ln in lines_all:
                 r_s = str(ln.get("region") or "").strip()
@@ -1225,25 +1233,29 @@ class ModernRenderer:
 
             for idx, ln in enumerate(lines_all[scroll : scroll + max_show], start=scroll):
                 lno = int(ln.get("line_no") or (idx + 1))
+                is_dup = bool(ln.get("duplicate_hint"))
                 px = vx + 14
-                # 每条固定数字编号徽章（#1, #2, #3...），直接对应 O5 语音“把第X条改为...”
-                num_bg = ROSE_SOFT if ln.get("problem") else CHESTNUT_SOFT
-                num_fg = ROSE if ln.get("problem") else CHESTNUT
+                # 每条固定数字编号徽章（#1, #2, #3...），疑似重复行高亮橙红「重复」徽章
+                num_bg = ROSE_SOFT if ln.get("problem") else (AMBER_SOFT if is_dup else CHESTNUT_SOFT)
+                num_fg = ROSE if ln.get("problem") else (AMBER if is_dup else CHESTNUT)
                 num_w = _draw_pill(draw, px, ly + (0 if compact else 1), str(lno), self.fonts.get(11), bg=num_bg, fg=num_fg, pad_x=5, h=19)
                 px += num_w + 4
+
+                if is_dup:
+                    px += _draw_pill(draw, px, ly + (0 if compact else 1), "重复", self.fonts.get(11), bg=ROSE_SOFT, fg=ROSE, pad_x=5, h=19) + 4
 
                 ln_reg = str(ln.get("region") or "").strip()
                 ln_cust = str(ln.get("customer") or "").strip()
                 ln_party = f"{ln_reg}·{ln_cust}" if (ln_reg and ln_cust) else (ln_reg or ln_cust)
                 if multi_party and ln_party:
-                    c_lbl = _truncate(draw, ln_party, self.fonts.get(11), 96)
+                    c_lbl = _truncate(draw, ln_party, self.fonts.get(11), 86 if is_dup else 96)
                     px += _draw_pill(draw, px, ly + (0 if compact else 1), c_lbl, self.fonts.get(11), bg=SKY_SOFT, fg=SKY_DARK, pad_x=5, h=19) + 4
                 elif (not multi_party) and ln_reg and len(lines_all) == 1:
-                    r_lbl = _truncate(draw, ln_reg, self.fonts.get(11), 64)
+                    r_lbl = _truncate(draw, ln_reg, self.fonts.get(11), 60)
                     px += _draw_pill(draw, px, ly + (0 if compact else 1), r_lbl, self.fonts.get(11), bg=SKY_SOFT, fg=SKY_DARK, pad_x=5, h=19) + 4
                 name_font = self.fonts.get(15 if compact else 17)
-                name_txt = _truncate(draw, ln["variety_name"], name_font, max(64, vx + vw - right_margin - 96 - px))
-                draw.text((px, ly), name_txt, font=name_font, fill=ROSE if ln.get("problem") else INK)
+                name_txt = _truncate(draw, ln["variety_name"], name_font, max(56, vx + vw - right_margin - 96 - px))
+                draw.text((px, ly), name_txt, font=name_font, fill=ROSE if ln.get("problem") else (AMBER if is_dup else INK))
                 px += int(draw.textlength(name_txt, font=name_font)) + 5
                 if ln.get("grade") and px < vx + vw - right_margin - 98:
                     px += _draw_pill(draw, px, ly + (0 if compact else 1), ln["grade"], self.fonts.get(11), bg=CHESTNUT_SOFT, fg=CHESTNUT, pad_x=5, h=19) + 4
@@ -1256,7 +1268,11 @@ class ModernRenderer:
                     if ln.get("pack_unit") == "袋" and ln.get("bag_weight_jin")
                     else f"{ln['base_qty']:g} {ln['base_unit']}"
                 )
-                draw.text((vx + 16 + num_w + 2, ly + (19 if compact else 26)), qty_s, font=self.fonts.get(12 if compact else 14), fill=INK_SUB)
+                if is_dup:
+                    qty_s = f"{qty_s} · {ln['duplicate_hint']}"
+                sub_font = self.fonts.get(12 if compact else 13)
+                sub_max_w = max(80, vx + vw - right_margin - 90 - (vx + 16 + num_w + 2))
+                draw.text((vx + 16 + num_w + 2, ly + (19 if compact else 26)), _truncate(draw, qty_s, sub_font, sub_max_w), font=sub_font, fill=ROSE if is_dup else INK_SUB)
                 if draft["kind"] == "sale":
                     amt_font = self.fonts.get(15 if compact else 17)
                     amt_s = f"¥{ln['amount_cents']/100:,.2f}"
@@ -1290,7 +1306,15 @@ class ModernRenderer:
                     else f"{cnt_s}合计入库 {draft['total_base_qty']:g} 斤（不计销售额）"
                 )
                 draw.text((vx + 22, vy + vh - 58), _truncate(draw, tot, self.fonts.get(15), vw - 44), font=self.fonts.get(15), fill=INK)
-                if has_soft_warn:
+                if has_dup:
+                    nos_s = "、".join(str(n) for n in dup_nos)
+                    tip = (
+                        f"⚠ 第{nos_s}条今日已录疑似重复 · 点【删重复项】或【仍要入账】"
+                        if len(dup_nos) < len(lines_all)
+                        else f"⚠ 第{nos_s}条今日已录疑似重复 · 建议取消或点【仍要入账】"
+                    )
+                    draw.text((vx + 22, vy + vh - 34), _truncate(draw, tip, self.fonts.get(12), vw - 44), font=self.fonts.get(12), fill=ROSE)
+                elif has_soft_warn:
                     draw.text((vx + 22, vy + vh - 34), "提示：Jev 偏低，核对无误可直接点【整单确认】", font=self.fonts.get(12), fill=AMBER)
                 else:
                     draw.text((vx + 22, vy + vh - 34), "可直接说「确认入账」或点右侧【整单确认】", font=self.fonts.get(12), fill=CHESTNUT)

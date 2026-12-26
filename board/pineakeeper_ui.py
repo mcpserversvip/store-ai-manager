@@ -1133,23 +1133,51 @@ class PineaKeeperState:
             total_pending = len(self.stall_drafts_list) + len(self.receipt_pending_list)
             has_pending = total_pending > 0
             showing_card = has_pending and not self.receipt_preview_mode and not self.receipt_busy
+            cur_draft = self.current_stall_draft() if showing_card else None
+            dup_nos = (cur_draft.get("duplicate_line_nos") or []) if cur_draft else []
+            has_dup = bool(dup_nos)
+            can_dedup = has_dup and len(dup_nos) < len((cur_draft.get("lines") or []))
             cap_lbl = "识别中..." if self.receipt_busy else ("重新拍单" if showing_card else "拍照识别")
             cap_sub = "识别进行中" if self.receipt_busy else ("回到取景框再拍" if showing_card else "对准单据直接拍")
             next_lbl = f"看草稿({total_pending})" if (has_pending and self.receipt_preview_mode) else f"换单({total_pending})"
+            confirm_lbl = "仍要入账" if has_dup else "整单确认"
+            confirm_sub = f"含{len(dup_nos)}条重复·确认入账" if has_dup else "入账并联动库存"
+            confirm_col = (C_AMBER if has_dup else C_GREEN) if showing_card else C_SLATE
+            confirm_hi = (C_AMBER_HI if has_dup else C_GREEN_HI) if showing_card else C_SLATE_HI
+            fourth_btn = (
+                Button(
+                    "rcp_dedup",
+                    "删重复项",
+                    Rect(428, 360, 198, 96),
+                    C_AMBER,
+                    C_AMBER_HI,
+                    f"剔除{len(dup_nos)}条重复留新账",
+                    enabled=True,
+                    tone="confirm",
+                )
+                if can_dedup
+                else Button(
+                    "rcp_next",
+                    next_lbl,
+                    Rect(428, 360, 198, 96),
+                    C_AMBER if (total_pending > 1 or (has_pending and self.receipt_preview_mode)) else C_SLATE,
+                    C_AMBER_HI,
+                    "回到待核草稿" if (has_pending and self.receipt_preview_mode) else "刷新/切换待核",
+                    enabled=not self.receipt_busy,
+                    tone="tap",
+                )
+            )
             btns.extend([
                 Button("rcp_capture", cap_lbl, Rect(428, 72, 198, 84),
                        C_BLUE if not self.receipt_busy else C_SLATE, C_BLUE_HI, cap_sub,
                        enabled=not self.receipt_busy, tone="tap" if showing_card else "shutter"),
-                Button("rcp_confirm", "整单确认", Rect(428, 168, 198, 86),
-                       C_GREEN if showing_card else C_SLATE, C_GREEN_HI, "入账并联动库存",
+                Button("rcp_confirm", confirm_lbl, Rect(428, 168, 198, 86),
+                       confirm_col, confirm_hi, confirm_sub,
                        enabled=showing_card, tone="confirm"),
                 Button("rcp_cancel", "取消草稿", Rect(428, 266, 198, 82),
                        C_RED if showing_card else C_SLATE, C_RED_HI, "拦截/撤销本单",
                        enabled=showing_card, tone="tap"),
-                Button("rcp_next", next_lbl, Rect(428, 360, 198, 96),
-                       C_AMBER if (total_pending > 1 or (has_pending and self.receipt_preview_mode)) else C_SLATE,
-                       C_AMBER_HI, "回到待核草稿" if (has_pending and self.receipt_preview_mode) else "刷新/切换待核",
-                       enabled=not self.receipt_busy, tone="tap"),
+                fourth_btn,
             ])
         elif self.page == "patrol":
             if self.patrol_verify_active:
@@ -1911,6 +1939,10 @@ class PineaKeeperState:
             self.receipt_preview_mode = False
             return self._do_receipt_cancel(btn, x, y)
 
+        if bid == "rcp_dedup":
+            self.receipt_preview_mode = False
+            return self._do_receipt_dedup(btn, x, y)
+
         if bid == "rcp_next":
             self._reload_pending_receipts()
             if self.receipt_preview_mode and (self.stall_drafts_list or self.receipt_pending_list):
@@ -2205,6 +2237,7 @@ class PineaKeeperState:
                     draft["draft_id"],
                     version=draft["version"],
                     confirmed_by="touch",
+                    allow_duplicates=True,
                     now_fn=self._now_fn,
                 )
             except chestnut_ops.StallOpError as exc:
@@ -2260,6 +2293,36 @@ class PineaKeeperState:
         self.set_toast(msg, C_GREEN, duration=3.5)
         self.return_home_if_receipt_empty()
         return {"event": "receipt_confirmed", "id": row["id"], "sales": self.metrics["confirmed_sales_yuan"]}
+
+    def _do_receipt_dedup(self, btn: Button, x: int, y: int) -> dict:
+        from src import chestnut_ops
+
+        draft = self.current_stall_draft()
+        if draft is None:
+            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+            self.set_toast("当前无待核草稿", C_AMBER, duration=2.0)
+            return {"event": "receipt_dedup_empty"}
+        try:
+            updated = chestnut_ops.edit_draft_line(
+                self.db_path,
+                draft["draft_id"],
+                action="remove_duplicates",
+                now_fn=self._now_fn,
+            )
+        except chestnut_ops.StallOpError as exc:
+            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+            self.set_toast(str(exc), C_AMBER, duration=3.2)
+            return {"event": "receipt_dedup_rejected", "error": str(exc)}
+        self._emit_feedback(x, y, btn=btn, ok=True, tone="confirm")
+        self.receipt_lines_scroll = 0
+        self._reload_pending_receipts()
+        self.refresh_metrics()
+        removed = int(updated.get("removed_dup_count") or 0)
+        left_n = len(updated.get("lines") or [])
+        msg = f"已一键剔除 {removed} 条今日重复项，保留 {left_n} 条新账可确认入账"
+        self.receipt_last_msg = msg
+        self.set_toast(msg, C_GREEN, duration=3.5)
+        return {"event": "receipt_deduped", "draft_id": draft["draft_id"], "removed": removed, "remaining": left_n}
 
     def _do_receipt_cancel(self, btn: Button, x: int, y: int) -> dict:
         from src import chestnut_ops, receipt_flow

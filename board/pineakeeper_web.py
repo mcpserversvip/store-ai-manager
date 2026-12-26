@@ -1703,18 +1703,27 @@ async function loadDrafts(){
     return;
   }
   box.innerHTML = state.drafts.map(dr => {
-    const warns = (dr.warnings||[]).length ? `<div class="draft-warn">异常提示：${esc(dr.warnings.join('；'))}</div>` : '';
-    const linesHtml = (dr.lines||[]).map((ln, idx) => `<div style="font-size:13px;margin:4px 0;"><strong>#${ln.line_no || (idx+1)}</strong> ${ln.region ? `<span class="pill pill-brand">${esc(ln.region)}</span> ` : ''}${ln.customer ? `<span class="pill pill-sky">${esc(ln.customer)}</span> ` : ''}${esc(ln.variety_name)}${ln.grade?'('+esc(ln.grade)+')':''} ${bagPill(ln.bag_color)} — ${ln.pack_unit==='袋'&&ln.bag_weight_jin?`${ln.pack_qty}袋×${ln.bag_weight_jin}斤=${ln.base_qty}斤`:`${ln.base_qty}${esc(ln.base_unit)}`} ${dr.kind==='sale'?`· ¥${(ln.amount_cents/100).toFixed(2)}`:''}</div>`).join('');
+    const dupNos = dr.duplicate_line_nos || [];
+    const hasDup = dupNos.length > 0;
+    const canDedup = hasDup && dupNos.length < (dr.lines || []).length;
+    const warns = (dr.warnings||[]).length ? `<div class="draft-warn">异常/重复提示：${esc(dr.warnings.join('；'))}</div>` : '';
+    const linesHtml = (dr.lines||[]).map((ln, idx) => {
+      const dupBadge = ln.duplicate_hint ? ` <span class="pill pill-rose">重复 · ${esc(ln.duplicate_hint)}</span>` : '';
+      return `<div style="font-size:13px;margin:4px 0;${ln.duplicate_hint ? 'background:var(--rose-soft);padding:4px 8px;border-radius:8px;' : ''}"><strong>#${ln.line_no || (idx+1)}</strong> ${ln.region ? `<span class="pill pill-brand">${esc(ln.region)}</span> ` : ''}${ln.customer ? `<span class="pill pill-sky">${esc(ln.customer)}</span> ` : ''}${esc(ln.variety_name)}${ln.grade?'('+esc(ln.grade)+')':''} ${bagPill(ln.bag_color)} — ${ln.pack_unit==='袋'&&ln.bag_weight_jin?`${ln.pack_qty}袋×${ln.bag_weight_jin}斤=${ln.base_qty}斤`:`${ln.base_qty}${esc(ln.base_unit)}`} ${dr.kind==='sale'?`· ¥${(ln.amount_cents/100).toFixed(2)}`:''}${dupBadge}</div>`;
+    }).join('');
     const partyHead = [dr.region, dr.customer].filter(Boolean).join(' · ');
-    return `<div class="draft-card">
+    const dupHeadPill = hasDup ? ` <span class="pill pill-rose">疑似今日重复 ×${dupNos.length}</span>` : '';
+    const dedupBtn = canDedup ? `<button type="button" class="btn-primary btn-sm act-dedup" data-id="${dr.draft_id}">一键删重复条(${dupNos.length})</button>` : '';
+    return `<div class="draft-card" style="${hasDup ? 'border-color:#FCA5A5;' : ''}">
       <div class="draft-head">
-        <strong>#${dr.draft_id} · ${dr.kind==='pickup'?'库房取货草稿':'销售待核草稿'}${partyHead?'（'+esc(partyHead)+'）':''}</strong>
+        <strong>#${dr.draft_id} · ${dr.kind==='pickup'?'库房取货草稿':'销售待核草稿'}${partyHead?'（'+esc(partyHead)+'）':''}${dupHeadPill}</strong>
         <span class="pill pill-amber">来源：${esc(dr.source)} · v${dr.version}</span>
       </div>
       ${linesHtml}
       ${warns}
       <div class="draft-actions">
-        <button type="button" class="btn-green btn-sm act-confirm" data-id="${dr.draft_id}" data-ver="${dr.version}">整单确认入账</button>
+        <button type="button" class="${hasDup ? 'btn-primary' : 'btn-green'} btn-sm act-confirm" data-id="${dr.draft_id}" data-ver="${dr.version}" data-dup="${hasDup ? '1' : '0'}">${hasDup ? '仍要确认入账' : '整单确认入账'}</button>
+        ${dedupBtn}
         <button type="button" class="btn-sm act-edit" data-id="${dr.draft_id}">编辑改错</button>
         <button type="button" class="btn-danger btn-sm act-cancel" data-id="${dr.draft_id}">取消作废</button>
       </div>
@@ -1722,8 +1731,15 @@ async function loadDrafts(){
   }).join('');
   box.querySelectorAll('.act-confirm').forEach(b => b.addEventListener('click', async () => {
     try{
-      const r = await api(`/api/drafts/${b.dataset.id}/confirm`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({version:Number(b.dataset.ver)})});
+      const r = await api(`/api/drafts/${b.dataset.id}/confirm`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({version:Number(b.dataset.ver), allow_duplicates: b.dataset.dup === '1'})});
       toast(r.shortages && r.shortages.length ? '已确认入账（含 2A 欠库提醒）' : '已确认入账并同步设备');
+      loadDrafts(); loadOverview();
+    }catch(e){ toast(e.message); }
+  }));
+  box.querySelectorAll('.act-dedup').forEach(b => b.addEventListener('click', async () => {
+    try{
+      const r = await api(`/api/drafts/${b.dataset.id}/remove-duplicates`, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+      toast(`已一键剔除 ${r.removed_dup_count || 0} 条重复项，保留 ${(r.draft && r.draft.lines || []).length} 条新账`);
       loadDrafts(); loadOverview();
     }catch(e){ toast(e.message); }
   }));
@@ -2946,10 +2962,32 @@ def make_web_console_server(
                     self._send_json(200, {"ok": True, "draft": draft})
                     return
 
+                if path.startswith("/api/drafts/") and path.endswith("/remove-duplicates"):
+                    did = int(path.split("/")[3])
+                    updated = chestnut_ops.edit_draft_line(
+                        db_path, did, action="remove_duplicates", catalog=cat
+                    )
+                    if on_data_change:
+                        on_data_change("web_update")
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "draft": updated,
+                            "removed_dup_count": updated.get("removed_dup_count", 0),
+                        },
+                    )
+                    return
+
                 if path.startswith("/api/drafts/") and path.endswith("/confirm"):
                     did = int(path.split("/")[3])
+                    allow_dup = body.get("allow_duplicates")
                     res = chestnut_ops.confirm_draft(
-                        db_path, did, version=body.get("version"), confirmed_by="web"
+                        db_path,
+                        did,
+                        version=body.get("version"),
+                        confirmed_by="web",
+                        allow_duplicates=(bool(allow_dup) if allow_dup is not None else None),
                     )
                     if res.get("shortages") and not res.get("idempotent"):
                         feishu_notify.push_shortage_alert_async(

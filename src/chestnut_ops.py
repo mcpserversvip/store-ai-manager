@@ -83,7 +83,8 @@ CREATE TABLE IF NOT EXISTS stall_draft_lines (
     unit_price_yuan REAL,
     price_basis TEXT,
     amount_cents INTEGER NOT NULL DEFAULT 0,
-    problem TEXT
+    problem TEXT,
+    duplicate_hint TEXT
 );
 
 CREATE TABLE IF NOT EXISTS stall_stock_ledger (
@@ -139,6 +140,8 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE stall_draft_lines ADD COLUMN customer TEXT")
     if "region" not in dlcols:
         conn.execute("ALTER TABLE stall_draft_lines ADD COLUMN region TEXT")
+    if "duplicate_hint" not in dlcols:
+        conn.execute("ALTER TABLE stall_draft_lines ADD COLUMN duplicate_hint TEXT")
 
 
 def _open_conn(db_path: Path) -> sqlite3.Connection:
@@ -481,6 +484,106 @@ def _summarize_parties_and_draft(
     return cust_out, reg_out, summary
 
 
+def _annotate_today_duplicates(
+    conn: sqlite3.Connection,
+    normalized_lines: list[dict],
+    *,
+    biz_date: str,
+    kind: str,
+) -> list[str]:
+    """逐行比对当日已确认流水，标记疑似今日重复的条目并返回可读提醒列表（支持一页多笔中部分重复）。"""
+    existing = conn.execute(
+        """SELECT move_id, variety_name, grade, base_unit, delta_base_qty, amount_cents,
+                  customer, COALESCE(region, '') AS region, created_at
+           FROM stall_stock_ledger
+           WHERE biz_date=? AND kind=?
+           ORDER BY move_id DESC""",
+        (biz_date, kind),
+    ).fetchall()
+    if not existing:
+        for ln in normalized_lines:
+            ln["duplicate_hint"] = None
+        return []
+
+    dup_warnings: list[str] = []
+    for idx, ln in enumerate(normalized_lines, start=1):
+        ln["duplicate_hint"] = None
+        v_name = str(ln.get("variety_name") or "").strip()
+        g_val = str(ln.get("grade") or "").strip()
+        u_val = str(ln.get("base_unit") or "").strip()
+        qty_val = float(ln.get("base_qty") or 0.0)
+        amt_val = int(ln.get("amount_cents") or 0)
+        c_val = str(ln.get("customer") or "").strip()
+        r_val = str(ln.get("region") or "").strip()
+
+        matched = None
+        for ex in existing:
+            if str(ex["variety_name"] or "").strip() != v_name:
+                continue
+            if str(ex["grade"] or "").strip() != g_val:
+                continue
+            if str(ex["base_unit"] or "").strip() != u_val:
+                continue
+            if abs(abs(float(ex["delta_base_qty"] or 0.0)) - qty_val) > 0.01:
+                continue
+            if kind == "sale" and abs(int(ex["amount_cents"] or 0) - amt_val) > 1:
+                continue
+            ex_c = str(ex["customer"] or "").strip()
+            ex_r = str(ex["region"] or "").strip()
+            # 客户名都填了且不同 → 非重复；地区都填了且不同（如同名不同地区）→ 非重复；一方有客户一方无客户 → 非重复
+            if bool(c_val) != bool(ex_c):
+                continue
+            if c_val and ex_c and c_val != ex_c:
+                continue
+            if r_val and ex_r and r_val != ex_r:
+                continue
+            if (not c_val) and (bool(r_val) != bool(ex_r)):
+                continue
+            matched = ex
+            break
+
+        if matched is not None:
+            ts_str = str(matched["created_at"] or "")
+            hm = ts_str[11:16] if len(ts_str) >= 16 else ""
+            when = f"今日{hm}" if hm else "今日"
+            hint = f"{when}已录#{int(matched['move_id'])}"
+            ln["duplicate_hint"] = hint
+            party = format_party_label(c_val, r_val)
+            who = f"{party} " if party else ""
+            amt_part = f" {amt_val/100:g}元" if kind == "sale" else ""
+            dup_warnings.append(f"第{idx}条疑似重复（{who}{v_name}{amt_part}，{hint}）")
+    return dup_warnings
+
+
+def build_duplicate_voice_alert(draft: dict) -> str:
+    """生成清晰、精炼的重复账单语音播报稿（明确指出具体哪几条重复及处理方式）。"""
+    lines = draft.get("lines") or []
+    dup_lines = [ln for ln in lines if ln.get("duplicate_hint")]
+    if not dup_lines:
+        return ""
+    total = len(lines)
+    kind = draft.get("kind", "sale")
+    items_txt: list[str] = []
+    for ln in dup_lines[:4]:
+        lno = int(ln.get("line_no") or 0)
+        party = format_party_label(ln.get("customer"), ln.get("region"))
+        who = f"{party}" if party else ""
+        amt = f"{int(ln.get('amount_cents') or 0)/100:g}元" if kind == "sale" else f"{float(ln.get('base_qty') or 0):g}{ln.get('base_unit') or '斤'}"
+        hint_short = str(ln.get("duplicate_hint") or "").split("#", 1)[0]
+        items_txt.append(f"第{lno}条{who}{ln['variety_name']}{amt}({hint_short})")
+    more = f"等共{len(dup_lines)}条" if len(dup_lines) > 4 else ""
+    detail = "、".join(items_txt) + more
+    if total > len(dup_lines):
+        return (
+            f"注意，共{total}笔中有{len(dup_lines)}笔今天已录入过：{detail}。"
+            "请确认：说「删掉重复的」或点【删重复项】可只留新账，确需全部入账请说「确认重复入账」或点【仍要入账】。"
+        )
+    return (
+        f"注意，这{len(dup_lines)}笔账今天已录入过：{detail}。"
+        "如重复请取消，确需再次入账请说「确认重复入账」或点【仍要入账】。"
+    )
+
+
 def create_draft(
     db_path: Path,
     *,
@@ -529,6 +632,9 @@ def create_draft(
     with closing(_open_conn(db_path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            dup_warns = _annotate_today_duplicates(conn, normalized_lines, biz_date=day, kind=kind)
+            if dup_warns:
+                warnings.extend(dup_warns)
             cur = conn.execute(
                 """INSERT INTO stall_drafts
                    (kind, source, customer, region, doc_no, biz_date, state, version,
@@ -550,13 +656,13 @@ def create_draft(
                     """INSERT INTO stall_draft_lines
                        (draft_id, line_no, customer, region, raw_item, variety_id, variety_name, grade, bag_color,
                         pack_qty, pack_unit, bag_weight_jin, base_qty, base_unit,
-                        unit_price_yuan, price_basis, amount_cents, problem)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        unit_price_yuan, price_basis, amount_cents, problem, duplicate_hint)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         draft_id, idx, ln.get("customer"), ln.get("region"), ln["raw_item"], ln["variety_id"], ln["variety_name"],
                         ln["grade"], ln["bag_color"], ln["pack_qty"], ln["pack_unit"],
                         ln["bag_weight_jin"], ln["base_qty"], ln["base_unit"],
-                        ln["unit_price_yuan"], ln["price_basis"], ln["amount_cents"], ln["problem"],
+                        ln["unit_price_yuan"], ln["price_basis"], ln["amount_cents"], ln["problem"], ln.get("duplicate_hint"),
                     ),
                 )
             conn.commit()
@@ -581,6 +687,10 @@ def get_draft(db_path: Path, draft_id: int) -> dict:
     d["warnings"] = json.loads(d.pop("warnings_json", "[]"))
     d["total_amount_yuan"] = round(d["total_amount_cents"] / 100.0, 2)
     d["lines"] = lines
+    dup_nos = [int(ln["line_no"]) for ln in lines if ln.get("duplicate_hint")]
+    d["duplicate_line_nos"] = dup_nos
+    d["has_duplicates"] = bool(dup_nos)
+    d["duplicate_voice_alert"] = build_duplicate_voice_alert(d) if dup_nos else ""
     return d
 
 
@@ -606,6 +716,7 @@ def confirm_draft(
     *,
     version: Optional[int] = None,
     confirmed_by: str = "voice_2step",
+    allow_duplicates: Optional[bool] = None,
     now_fn: Optional[Callable[[], datetime]] = None,
 ) -> dict:
     """两阶段强确认（语音二次确认、触屏确认或受控网页端确认通用）：单事务写正式台账与库存并处理 2A 欠库提醒。"""
@@ -640,6 +751,15 @@ def confirm_draft(
             bad = [f"第{ln['line_no']}行：{ln['problem']}" for ln in lines if ln.get("problem")]
             if bad:
                 raise StallOpError("存在校验异常，拒绝入账：" + "；".join(bad))
+
+            # 若调用方开启重复确认门禁（allow_duplicates=False），发现当日重复项时要求显式二次确认或先删重复条
+            if allow_duplicates is False:
+                dup_nos = [int(ln["line_no"]) for ln in lines if ln.get("duplicate_hint")]
+                if dup_nos:
+                    nos_s = "、".join(f"第{n}条" for n in dup_nos)
+                    raise ClarificationNeeded(
+                        f"草稿 #{draft_id} 中的{nos_s}今天已录入过，请明确回复「确认重复入账」继续入账，或说「删掉重复的」仅保留新账。"
+                    )
 
             # 同一事务写入 stall_stock_ledger，并同步写入兼容 ledger / ledger_meta（销售单）以便旧只读查账同步看到！
             shortages: list[dict] = []
@@ -1205,6 +1325,9 @@ def update_draft(
                 region=region,
                 total_cents=total_cents,
             )
+            dup_warns = _annotate_today_duplicates(conn, normalized_lines, biz_date=row["biz_date"], kind=kind)
+            if dup_warns:
+                warnings.extend(dup_warns)
 
             conn.execute(
                 """UPDATE stall_drafts
@@ -1224,13 +1347,13 @@ def update_draft(
                     """INSERT INTO stall_draft_lines
                        (draft_id, line_no, customer, region, raw_item, variety_id, variety_name, grade, bag_color,
                         pack_qty, pack_unit, bag_weight_jin, base_qty, base_unit,
-                        unit_price_yuan, price_basis, amount_cents, problem)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        unit_price_yuan, price_basis, amount_cents, problem, duplicate_hint)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         int(draft_id), idx, ln.get("customer"), ln.get("region"), ln["raw_item"], ln["variety_id"], ln["variety_name"],
                         ln["grade"], ln["bag_color"], ln["pack_qty"], ln["pack_unit"],
                         ln["bag_weight_jin"], ln["base_qty"], ln["base_unit"],
-                        ln["unit_price_yuan"], ln["price_basis"], ln["amount_cents"], ln["problem"],
+                        ln["unit_price_yuan"], ln["price_basis"], ln["amount_cents"], ln["problem"], ln.get("duplicate_hint"),
                     ),
                 )
             conn.commit()
@@ -1262,15 +1385,17 @@ def edit_draft_line(
 ) -> dict:
     """按编号对当前待核草稿进行单行修正、删除或追加（供 O5 实时语音按“第几条”精准改错）。"""
     act = str(action or "update").strip().lower()
-    if act not in ("update", "delete", "add"):
-        raise StallOpError("行操作仅支持 update、delete 或 add")
+    if act not in ("update", "delete", "add", "remove_duplicates"):
+        raise StallOpError("行操作仅支持 update、delete、add 或 remove_duplicates")
 
     cur_draft = get_draft(db_path, draft_id)
     if cur_draft["state"] not in ("pending", "expired"):
         raise StallOpError(f"草稿 #{draft_id} 当前状态为 {cur_draft['state']}，不可修改")
 
     existing_lines: list[dict] = []
+    dup_flags: list[bool] = []
     for ln in cur_draft["lines"]:
+        dup_flags.append(bool(ln.get("duplicate_hint")))
         existing_lines.append(
             {
                 "customer": ln.get("customer"),
@@ -1288,7 +1413,17 @@ def edit_draft_line(
         )
 
     edited_no: int
-    if act == "add":
+    removed_dup_count = 0
+    if act == "remove_duplicates":
+        kept = [item for item, is_dup in zip(existing_lines, dup_flags) if not is_dup]
+        removed_dup_count = len(existing_lines) - len(kept)
+        if removed_dup_count == 0:
+            raise StallOpError("当前草稿中没有标记为今日重复的条目")
+        if not kept:
+            raise StallOpError("本单所有条目今天均已录入过，若不需重复入账请直接取消草稿")
+        existing_lines = kept
+        edited_no = 1
+    elif act == "add":
         new_item = {
             "customer": customer,
             "region": region,
@@ -1368,6 +1503,7 @@ def edit_draft_line(
     )
     updated["edited_line_no"] = edited_no
     updated["edit_action"] = act
+    updated["removed_dup_count"] = removed_dup_count
     return updated
 
 

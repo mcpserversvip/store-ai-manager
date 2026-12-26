@@ -688,7 +688,7 @@ def play_o5_voice_clip_sync(
             ["aplay", "-q", "-D", device, str(wav)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=12,
+            timeout=max(12, int(max_dur_sec) + 4),
             check=False,
         )
         return getattr(res, "returncode", 0) == 0
