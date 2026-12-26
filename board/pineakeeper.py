@@ -102,10 +102,11 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "【拍单】店长说拍手写单或打印单时调用 request_capture(kind='receipt')，告知屏幕已切入拍单框。"
         "【网页工作台控制】店长说「打开网页」「开启网页服务」「关掉网页」「关闭网页服务」「查网页口令」时，调用 set_web_service(action='open'|'close'|'status')；开启后清晰播报6位口令与网址。"
         "【闭店值守控制（关闭须刷脸）】店长说「打开闭店值守」「开启夜间值守」「进入闭店模式」时，调用 set_patrol_mode(action='open')；店长说「关闭闭店值守」「解除闭店值守」「退出闭店」「关掉值守」时，必须调用 set_patrol_mode(action='close') 触发端侧员工人脸识别验证，绝不可未经工具核验就口头答应关闭。"
-        "【实时人脸连续打卡（多人流畅流程）】"
-        "1. 员工说「打开实时签到/签退」「我要打卡」「打开人脸打卡」时，调用 open_attendance（仅用户明确说模拟签到/模拟签退时传 sim_mode='sim_in'|'sim_out'）；如果工具返回已检测到某位员工，立刻口头询问该员工是否确认签到/签退；"
-        "2. 收到员工口头确认（如「是」「好」「确认」「签吧」「确认签到/签退」）时，调用 confirm_attendance；播报工具返回的签到信息后，必须接着询问是否还有其他人要签到，有请下一位正对摄像头、没有就返回主页；"
-        "3. 当用户说「有」「还有人」「下一个」「好了」「站好了」「我来签」「帮我识别」时，调用 check_attendance_face 实时检测镜头前的新员工，检测到后立刻询问该员工是否确认签到；"
+        "【实时人脸连续打卡（YOLO/人脸主动检测＋多人流畅流程）】"
+        "1. 员工说「打开实时签到/签退」「我要打卡」「打开人脸打卡」时，调用 open_attendance（仅用户明确说模拟签到/模拟签退时传 sim_mode='sim_in'|'sim_out'）；"
+        "该工具会自动等待摄像头 YOLO/人脸引擎检测到员工后再返回结果：等待期间只需简短说一句「好的，请正对摄像头」，绝不要提前编造结果；等工具返回检测到的员工信息后，立刻主动询问该员工是否确认签到/签退；"
+        "2. 收到员工口头确认（如「是」「好」「确认」「签吧」「确认签到/签退」）时，调用 confirm_attendance；播报工具返回的签到信息后，必须接着询问是否还有其他人要签到，有请正对摄像头、没有就返回主页；"
+        "3. 当用户说「有」「还有人」「下一个」「好了」「站好了」「我来签」时，调用 check_attendance_face 等待摄像头检测到下一位员工，工具返回后立刻主动询问该员工是否确认签到；"
         "4. 当用户说「没有了」「没了」「都签完了」「不用了」「没人了」时，调用 finish_attendance 结束打卡并自动返回主页。"
         "【返回主页】用户说「返回主页」「回首页」「回到主界面」「退出当前页面」时，调用 go_home 返回主页（若正处于闭店值守，将自动要求员工刷脸验证，绝不绕过安全锁）。"
         "【飞书日报】店长说把今天经营日报或账单汇总发到飞书群时，调用 send_feishu_report（问今天时省略 date 参数）。"
@@ -1394,6 +1395,7 @@ def run_app(
         state.face_engine_available = face_rec.available
         state.has_enrolled_face_file = face_rec.has_saved_faces_file()
         face_frame_event = threading.Event()
+        attendance_wait_cancel_ev = threading.Event()
         patrol_voice_verify_in_progress = [False]
         vs_alarm = alarm_speaker.voice_status()
         state.offline_tts_ready = alarm_speaker.any_ready()
@@ -1427,6 +1429,7 @@ def run_app(
 
         def _on_leave_attendance():
             face_enroll_req["staff_id"] = None
+            attendance_wait_cancel_ev.set()
             state.reset_attendance_voice_session()
             _close_face_rec_safe()
             with voice_mode_lock:
@@ -2041,19 +2044,83 @@ def run_app(
                 "answer": "闭店值守当前正在运行中。" if armed else "闭店值守当前未开启。",
             }
 
+        def _wait_attendance_detection(
+            direction: str,
+            *,
+            max_wait: float = 12.0,
+            skip_staff_id: Optional[str] = None,
+        ) -> str:
+            """阻塞监听实时人脸/YOLO NPU 帧（最长 max_wait 秒），一检测到待打卡员工即毫秒级返回触发 O5 主动询问。"""
+            attendance_wait_cancel_ev.clear()
+            t0 = time.monotonic()
+            deadline = t0 + max(0.5, min(15.0, float(max_wait)))
+            last_seen_ts = state.attendance_face_updated_at
+            match_streak = 0
+            last_mid: Optional[str] = None
+            stranger_since: Optional[float] = None
+
+            while time.monotonic() < deadline and state.running and not stop_event.is_set():
+                if attendance_wait_cancel_ev.is_set() or state.page != "attendance":
+                    return "cancelled"
+                cur_ts = state.attendance_face_updated_at
+                if cur_ts > last_seen_ts:
+                    last_seen_ts = cur_ts
+                    with state._lock:
+                        mid = state.attendance_matched_staff_id
+                        p_cnt = state.attendance_person_count
+                        has_enr = bool(state.enrolled_staff_ids)
+                        has_file = bool(state.has_enrolled_face_file)
+                    use_face_id = has_enr or has_file
+                    if use_face_id:
+                        if mid and mid != skip_staff_id and not state.has_staff_punched_today(mid, direction):
+                            stranger_since = None
+                            if mid == last_mid:
+                                match_streak += 1
+                            else:
+                                last_mid = mid
+                                match_streak = 1
+                            if match_streak >= 2:
+                                return "matched"
+                        elif p_cnt == 1 and not mid:
+                            match_streak = 0
+                            last_mid = None
+                            if stranger_since is None:
+                                stranger_since = time.monotonic()
+                            elif (time.monotonic() - stranger_since) >= 1.5:
+                                return "unregistered"
+                        else:
+                            match_streak = 0
+                            last_mid = None
+                            stranger_since = None
+                    else:
+                        # 纯 YOLO / 未录人脸模式：稳定检测到单人在场即触发 O5 主动询问
+                        if p_cnt == 1:
+                            match_streak += 1
+                            if match_streak >= 2:
+                                return "matched"
+                        else:
+                            match_streak = 0
+                face_frame_event.clear()
+                face_frame_event.wait(timeout=0.10)
+            return "timeout"
+
         def _describe_attendance_face_prompt(
             direction: str,
             *,
             just_opened: bool = False,
             expect_next: bool = False,
+            wait_status: str = "",
         ) -> dict:
             action_zh = "签退" if direction == "out" else "签到"
+            if wait_status == "cancelled":
+                return {"ok": True, "cancelled": True, "answer": ""}
             with state._lock:
                 mid = state.attendance_matched_staff_id
                 mscore = state.attendance_matched_score
                 p_cnt = state.attendance_person_count
                 has_enr = bool(state.enrolled_staff_ids)
                 last_punched = state.attendance_last_punched_id
+                cur_staff = state.active_staff()
             if mid:
                 sname = state.staff_name_by_id(mid)
                 pct = int(round(mscore * 100))
@@ -2066,7 +2133,7 @@ def run_app(
                         "matched_staff_name": sname,
                         "already_punched": True,
                         "answer": (
-                            f"镜头前还是已{action_zh}的{sname}，请下一位同事正对摄像头，站好后告诉我；没有其他人我就返回主页。"
+                            f"镜头前还是已{action_zh}的{sname}，请下一位同事正对摄像头，没有其他人我就返回主页。"
                             if expect_next
                             else f"已检测到{sname}，今天已完成{action_zh}无需重复打卡。还有其他员工要{action_zh}吗？没有就返回主页。"
                         ),
@@ -2080,12 +2147,22 @@ def run_app(
                     "needs_confirm": True,
                     "answer": f"已检测到{sname}，相似度百分之{pct}，请问{sname}是否现在确认{action_zh}？",
                 }
+            if not has_enr and p_cnt == 1:
+                sname = str(cur_staff.get("name") or cur_staff.get("id") or "员工")
+                return {
+                    "ok": True,
+                    "page": "attendance",
+                    "matched_staff_id": cur_staff.get("id"),
+                    "matched_staff_name": sname,
+                    "needs_confirm": True,
+                    "answer": f"已检测到员工在镜头前，当前工号{sname}，请问是否现在确认{action_zh}？",
+                }
             if p_cnt > 1:
                 return {
                     "ok": True,
                     "page": "attendance",
                     "matched_staff_id": None,
-                    "answer": f"检测到{p_cnt}张人脸，请需要{action_zh}的员工单人正对摄像头后告诉我。",
+                    "answer": f"检测到{p_cnt}张人脸，请需要{action_zh}的员工单人正对摄像头。",
                 }
             if has_enr and p_cnt == 1:
                 return {
@@ -2094,19 +2171,27 @@ def run_app(
                     "matched_staff_id": None,
                     "answer": "检测到未录入人脸，禁止代打卡，请已录入员工正对摄像头。",
                 }
+            if wait_status == "timeout":
+                return {
+                    "ok": True,
+                    "page": "attendance",
+                    "matched_staff_id": None,
+                    "timed_out": True,
+                    "answer": f"暂未检测到待{action_zh}员工正对摄像头。还有人要{action_zh}吗？没有的话我就返回主页。",
+                }
             if expect_next:
                 return {
                     "ok": True,
                     "page": "attendance",
                     "matched_staff_id": None,
-                    "answer": f"请下一位要{action_zh}的同事正对摄像头，站好后告诉我一声。",
+                    "answer": f"请下一位要{action_zh}的同事正对摄像头。",
                 }
             prefix = f"已打开实时{action_zh}，" if just_opened else ""
             return {
                 "ok": True,
                 "page": "attendance",
                 "matched_staff_id": None,
-                "answer": f"{prefix}请员工正对摄像头，站好后告诉我一声。",
+                "answer": f"{prefix}请员工正对摄像头。",
             }
 
         def _hook_open_attendance(args: dict) -> dict:
@@ -2121,6 +2206,7 @@ def run_app(
                 state.attendance_sim_mode = sim_m
             d_raw = str(args.get("direction") or "").strip().lower()
             direction = "out" if d_raw in ("out", "sign_out", "clock_out", "签退", "下班") else "in"
+            wait_sec = float(args.get("wait_seconds") or 12.0)
             state.attendance_voice_session = True
             state.attendance_voice_direction = direction
             state.attendance_last_punched_id = None
@@ -2128,11 +2214,11 @@ def run_app(
             just_opened = state.page != "attendance"
             if just_opened:
                 _navigate_to_page("attendance", async_face=True)
-                # 最长等待 1.35s（首帧约 1.0s）：若员工已在镜头前，立刻检测并直接口头询问是否签到
-                _wait_fresh_face_frame(max_wait=1.35, require_face=True)
-            elif (time.monotonic() - state.attendance_face_updated_at) > 0.8:
-                _wait_fresh_face_frame(max_wait=0.6, require_face=True)
-            return _describe_attendance_face_prompt(direction, just_opened=just_opened, expect_next=False)
+            # 主动守候摄像头 YOLO/人脸检测（最长 12s）：一识别到员工立即返回，触发 O5 主动开口询问是否确认签到！
+            wst = _wait_attendance_detection(direction, max_wait=wait_sec, skip_staff_id=None)
+            return _describe_attendance_face_prompt(
+                direction, just_opened=just_opened, expect_next=False, wait_status=wst
+            )
 
         def _hook_check_attendance_face(args: dict) -> dict:
             if state.page == "patrol":
@@ -2148,26 +2234,26 @@ def run_app(
                 direction = "in"
             else:
                 direction = state.attendance_voice_direction or "in"
+            wait_sec = float(args.get("wait_seconds") or 12.0)
             state.attendance_voice_session = True
             state.attendance_voice_direction = direction
             if state.attendance_voice_auto_return_at > 0:
                 state.attendance_voice_auto_return_at = time.monotonic() + 25.0
             if state.page != "attendance":
                 _navigate_to_page("attendance", async_face=True)
-                _wait_fresh_face_frame(max_wait=1.35, require_face=True)
-            else:
-                _wait_fresh_face_frame(
-                    max_wait=1.05,
-                    require_face=True,
-                    prefer_other_than=state.attendance_last_punched_id,
-                )
+            # 主动等待下一位员工站到镜头前（自动忽略刚签过到的同事），检测到即刻返回触发 O5 主动询问！
+            wst = _wait_attendance_detection(
+                direction, max_wait=wait_sec, skip_staff_id=state.attendance_last_punched_id
+            )
             return _describe_attendance_face_prompt(
                 direction,
                 just_opened=False,
                 expect_next=bool(state.attendance_last_punched_id),
+                wait_status=wst,
             )
 
         def _hook_confirm_attendance(args: dict) -> dict:
+            attendance_wait_cancel_ev.set()
             if state.page == "patrol":
                 return {
                     "ok": False,
@@ -2252,6 +2338,7 @@ def run_app(
             }
 
         def _hook_finish_attendance(args: dict) -> dict:
+            attendance_wait_cancel_ev.set()
             direction = state.attendance_voice_direction or "in"
             action_zh = "签退" if direction == "out" else "签到"
             state.reset_attendance_voice_session()
@@ -2267,6 +2354,7 @@ def run_app(
             }
 
         def _hook_go_home(args: dict) -> dict:
+            attendance_wait_cancel_ev.set()
             if state.page == "patrol":
                 if state.has_any_enrolled_faces():
                     # 闭店值守下说「返回主页」同样走员工刷脸验证，绝不允许绕过防入侵安全锁
@@ -2577,6 +2665,8 @@ def run_app(
                                             if o.class_id == 0:
                                                 yolo_boxes.append((int(o.x * sx), int(o.y * sy), int(o.w * sx), int(o.h * sy)))
                                         state.attendance_person_count = len(yolo_boxes)
+                                        state.attendance_face_updated_at = time.monotonic()
+                                        face_frame_event.set()
                     except Exception:
                         if receipt_capture_req.is_set():
                             receipt_capture_req.clear()
