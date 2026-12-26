@@ -767,10 +767,26 @@ def update_draft(
             cust_clean = str(customer).strip() if customer and str(customer).strip() else None
             doc_clean = str(doc_no).strip() if doc_no and str(doc_no).strip() else None
 
-            line_summaries = "、".join(_format_line_text(ln, kind=kind) for ln in normalized_lines)
+            distinct_custs: list[str] = []
+            for ln in normalized_lines:
+                lc = ln.get("customer") or cust_clean
+                ln["customer"] = lc
+                if lc and lc not in distinct_custs:
+                    distinct_custs.append(lc)
+            multi_cust = len(distinct_custs) > 1
+            if multi_cust:
+                cust_clean = "、".join(distinct_custs[:3]) + (f"等{len(distinct_custs)}位" if len(distinct_custs) > 3 else "")
+            elif len(distinct_custs) == 1:
+                cust_clean = distinct_custs[0]
+
+            sep = "；" if multi_cust else "、"
+            line_summaries = sep.join(_format_line_text(ln, kind=kind, include_customer=multi_cust) for ln in normalized_lines)
             if kind == "sale":
-                who = f"客户{cust_clean}，" if cust_clean else ""
-                summary = f"销售草稿：{who}{line_summaries}，合计{total_cents/100:.2f}元"
+                if multi_cust:
+                    summary = f"销售草稿（共{len(normalized_lines)}笔）：{line_summaries}，合计{total_cents/100:.2f}元"
+                else:
+                    who = f"客户{cust_clean}，" if cust_clean else ""
+                    summary = f"销售草稿：{who}{line_summaries}，合计{total_cents/100:.2f}元"
             else:
                 summary = f"库房取货草稿：{line_summaries}（入门店现货）"
 
@@ -807,6 +823,132 @@ def update_draft(
             conn.rollback()
             raise
     return get_draft(db_path, draft_id)
+
+
+def edit_draft_line(
+    db_path: Path,
+    draft_id: int,
+    *,
+    line_no: Optional[int] = None,
+    action: str = "update",
+    customer: Optional[str] = None,
+    variety: Optional[str] = None,
+    grade: Optional[str] = None,
+    bag_color: Optional[str] = None,
+    qty: Optional[float] = None,
+    unit: Optional[str] = None,
+    bag_weight_jin: Optional[float] = None,
+    unit_price: Optional[float] = None,
+    amount: Optional[float] = None,
+    ttl_seconds: int = 180,
+    now_fn: Optional[Callable[[], datetime]] = None,
+    catalog: Optional[dict] = None,
+) -> dict:
+    """按编号对当前待核草稿进行单行修正、删除或追加（供 O5 实时语音按“第几条”精准改错）。"""
+    act = str(action or "update").strip().lower()
+    if act not in ("update", "delete", "add"):
+        raise StallOpError("行操作仅支持 update、delete 或 add")
+
+    cur_draft = get_draft(db_path, draft_id)
+    if cur_draft["state"] not in ("pending", "expired"):
+        raise StallOpError(f"草稿 #{draft_id} 当前状态为 {cur_draft['state']}，不可修改")
+
+    existing_lines: list[dict] = []
+    for ln in cur_draft["lines"]:
+        existing_lines.append(
+            {
+                "customer": ln.get("customer"),
+                "variety": ln["variety_name"],
+                "grade": ln.get("grade"),
+                "bag_color": ln.get("bag_color"),
+                "qty": ln["pack_qty"],
+                "unit": ln["pack_unit"],
+                "bag_weight_jin": ln.get("bag_weight_jin"),
+                "unit_price": ln.get("unit_price_yuan"),
+                "price_basis": ln.get("price_basis"),
+                "amount": round(int(ln["amount_cents"]) / 100.0, 2) if cur_draft["kind"] == "sale" else None,
+            }
+        )
+
+    edited_no: int
+    if act == "add":
+        new_item = {
+            "customer": customer,
+            "variety": variety,
+            "grade": grade,
+            "bag_color": bag_color,
+            "qty": qty,
+            "unit": unit,
+            "bag_weight_jin": bag_weight_jin,
+            "unit_price": unit_price,
+            "amount": amount,
+        }
+        existing_lines.append(new_item)
+        edited_no = len(existing_lines)
+    else:
+        if line_no is None or isinstance(line_no, bool) or not isinstance(line_no, int):
+            raise StallOpError("请说明要修正第几条（例如第 1 条、第 2 条）")
+        if not (1 <= line_no <= len(existing_lines)):
+            raise StallOpError(f"当前草稿共 {len(existing_lines)} 条，没有第 {line_no} 条")
+        idx = line_no - 1
+        if act == "delete":
+            if len(existing_lines) <= 1:
+                raise StallOpError("草稿只剩 1 条明细，若不要请直接说「取消草稿」")
+            existing_lines.pop(idx)
+            edited_no = min(line_no, len(existing_lines))
+        else:
+            target = dict(existing_lines[idx])
+            if customer is not None:
+                target["customer"] = str(customer).strip() or None
+            if variety is not None and str(variety).strip():
+                target["variety"] = str(variety).strip()
+                # 换了品种且未指定袋色时，让词典自动重新匹配默认袋色
+                if bag_color is None:
+                    target["bag_color"] = None
+            if grade is not None:
+                target["grade"] = str(grade).strip() or None
+            if bag_color is not None:
+                target["bag_color"] = str(bag_color).strip() or None
+            if qty is not None:
+                target["qty"] = qty
+            if unit is not None and str(unit).strip():
+                target["unit"] = str(unit).strip()
+                if target["unit"] != "袋" and bag_weight_jin is None:
+                    target["bag_weight_jin"] = None
+            if bag_weight_jin is not None:
+                target["bag_weight_jin"] = bag_weight_jin
+
+            # 智能协同金额/单价/数量：单独改金额时清旧单价重算；单独改单价时清旧金额重算；单独改数量时若未改金额则保留金额重算单价
+            if amount is not None and unit_price is None:
+                target["amount"] = amount
+                target["unit_price"] = None
+                target["price_basis"] = None
+            elif unit_price is not None and amount is None:
+                target["unit_price"] = unit_price
+                target["amount"] = None
+            elif amount is not None and unit_price is not None:
+                target["amount"] = amount
+                target["unit_price"] = unit_price
+            elif qty is not None and amount is None and unit_price is None and cur_draft["kind"] == "sale":
+                # 仅改数量时，保留原单价重算总金额（更符合“把200斤改成250斤”的直觉）
+                if target.get("unit_price") is not None:
+                    target["amount"] = None
+            existing_lines[idx] = target
+            edited_no = line_no
+
+    updated = update_draft(
+        db_path,
+        draft_id,
+        lines=existing_lines,
+        customer=None,
+        doc_no=cur_draft.get("doc_no"),
+        ttl_seconds=ttl_seconds,
+        now_fn=now_fn,
+        catalog=catalog,
+    )
+    updated["edited_line_no"] = edited_no
+    updated["edit_action"] = act
+    return updated
 
 
 def save_catalog(new_catalog: dict, path: Optional[Path] = None) -> dict:

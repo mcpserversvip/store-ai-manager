@@ -561,6 +561,12 @@ class PineaKeeperState:
         self.receipt_idx: int = 0
         self.stall_drafts_list: list[dict] = []
         self.stall_draft_idx: int = 0
+        self.receipt_lines_scroll: int = 0
+        self._receipt_scroll_draft_id: Optional[int] = None
+        self._drag_scroll_active: bool = False
+        self._drag_start_y: int = 0
+        self._drag_start_scroll: int = 0
+        self._drag_moved: bool = False
         self.receipt_last_msg: str = "支持语音口述，或将手写/打印单放入绿框拍照"
 
         self.patrol_auto_running: bool = False
@@ -673,6 +679,13 @@ class PineaKeeperState:
                 self.fill_light_mode,
                 len(self.stall_drafts_list),
                 self.stall_draft_idx,
+                self.receipt_lines_scroll,
+                (
+                    (self.stall_drafts_list[self.stall_draft_idx % len(self.stall_drafts_list)].get("draft_id"),
+                     self.stall_drafts_list[self.stall_draft_idx % len(self.stall_drafts_list)].get("version"))
+                    if self.stall_drafts_list
+                    else None
+                ),
                 len(self.receipt_pending_list),
                 self.receipt_idx,
                 self.staff_index,
@@ -1173,6 +1186,7 @@ class PineaKeeperState:
                 ])
         elif self.page == "stock":
             short_n = int(self.metrics.get("shortage_count", 0))
+            # 底部 4 个大按钮：hit_rect 贴底延伸至 y=480 且横向无缝隙，彻底消除点到底部边框点不上的盲区
             if self.enable_stock:
                 btns.append(
                     Button(
@@ -1187,31 +1201,32 @@ class PineaKeeperState:
                     )
                 )
                 btns.extend([
-                    Button("stk_count", "实拍盘点", Rect(20, 356, 142, 102), C_BLUE, C_BLUE_HI, "视觉核箱数", tone="shutter"),
-                    Button("go_catalog", "品种预设", Rect(174, 356, 142, 102), C_PURPLE, C_PURPLE_HI, "词典与袋规", tone="tap"),
-                    Button("stk_next", "翻页", Rect(328, 356, 142, 102), C_SLATE, C_SLATE_HI, "查看更多品种", tone="tap"),
-                    Button("stk_refresh", "刷新库存", Rect(482, 356, 142, 102), C_AMBER, C_AMBER_HI, "重读最新结存", tone="tap"),
+                    Button("stk_count", "实拍盘点", Rect(20, 356, 142, 106), C_BLUE, C_BLUE_HI, "视觉核箱数", tone="shutter", hit_rect=Rect(0, 350, 168, 130)),
+                    Button("go_catalog", "品种预设", Rect(174, 356, 142, 106), C_PURPLE, C_PURPLE_HI, "词典与袋规", tone="tap", hit_rect=Rect(168, 350, 154, 130)),
+                    Button("stk_next", "翻页", Rect(328, 356, 142, 106), C_SLATE, C_SLATE_HI, "查看更多品种", tone="tap", hit_rect=Rect(322, 350, 154, 130)),
+                    Button("stk_refresh", "刷新库存", Rect(482, 356, 142, 106), C_AMBER, C_AMBER_HI, "重读最新结存", tone="tap", hit_rect=Rect(476, 350, 164, 130)),
                 ])
             else:
                 btns.extend([
                     Button(
                         "stk_restock_shortage",
                         "一键补欠库" if short_n > 0 else "暂无欠库",
-                        Rect(20, 356, 142, 102),
+                        Rect(20, 356, 142, 106),
                         C_GREEN if short_n > 0 else C_SLATE,
                         C_GREEN_HI if short_n > 0 else C_SLATE_HI,
                         f"补平 {short_n} 项欠库" if short_n > 0 else "当前现货充足",
                         enabled=short_n > 0,
                         tone="confirm",
+                        hit_rect=Rect(0, 350, 168, 130),
                     ),
-                    Button("go_catalog", "品种预设", Rect(174, 356, 142, 102), C_PURPLE, C_PURPLE_HI, "词典与袋规", tone="tap"),
-                    Button("stk_next", "翻页查看", Rect(328, 356, 142, 102), C_SLATE, C_SLATE_HI, "切换列表", tone="tap"),
-                    Button("stk_refresh", "刷新库存", Rect(482, 356, 142, 102), C_AMBER, C_AMBER_HI, "重读结存", tone="tap"),
+                    Button("go_catalog", "品种预设", Rect(174, 356, 142, 106), C_PURPLE, C_PURPLE_HI, "词典与袋规", tone="tap", hit_rect=Rect(168, 350, 154, 130)),
+                    Button("stk_next", "翻页查看", Rect(328, 356, 142, 106), C_SLATE, C_SLATE_HI, "切换列表", tone="tap", hit_rect=Rect(322, 350, 154, 130)),
+                    Button("stk_refresh", "刷新库存", Rect(482, 356, 142, 106), C_AMBER, C_AMBER_HI, "重读结存", tone="tap", hit_rect=Rect(476, 350, 164, 130)),
                 ])
         elif self.page == "catalog":
             btns.extend([
-                Button("go_stock", "返回库存", Rect(24, 366, 290, 92), C_AMBER, C_AMBER_HI, "回实时库存看板", tone="tap"),
-                Button("cat_next", "下一页品种", Rect(328, 366, 290, 92), C_BLUE, C_BLUE_HI, "浏览全部预置品种", tone="tap"),
+                Button("go_stock", "返回库存", Rect(24, 366, 290, 96), C_AMBER, C_AMBER_HI, "回实时库存看板", tone="tap", hit_rect=Rect(0, 360, 320, 120)),
+                Button("cat_next", "下一页品种", Rect(328, 366, 290, 96), C_BLUE, C_BLUE_HI, "浏览全部预置品种", tone="tap", hit_rect=Rect(320, 360, 320, 120)),
             ])
         elif self.page == "web":
             web_on = bool(self.web_status.get("running"))
@@ -1311,13 +1326,71 @@ class PineaKeeperState:
         if self.audio is not None and chosen_tone is not None:
             self.audio.play(chosen_tone)
 
+    def _receipt_max_scroll(self) -> int:
+        draft = self.current_stall_draft()
+        if draft is None or self.receipt_busy or self.receipt_preview_mode or self.receipt_idle_modal_open:
+            return 0
+        return max(0, len(draft.get("lines") or []) - 4)
+
+    def scroll_receipt_lines(self, delta: int) -> int:
+        """按行偏移滚动拍单核对卡（>4 条时有效），返回最新滚动起始行索引。"""
+        with self._lock:
+            max_s = self._receipt_max_scroll()
+            self.receipt_lines_scroll = max(0, min(max_s, self.receipt_lines_scroll + int(delta)))
+            return self.receipt_lines_scroll
+
+    def scroll_receipt_lines_to(self, line_no: int) -> int:
+        """滚动核对卡使指定编号（1-based）明细处于可见窗口内。"""
+        with self._lock:
+            max_s = self._receipt_max_scroll()
+            if max_s <= 0:
+                self.receipt_lines_scroll = 0
+                return 0
+            idx = max(0, int(line_no) - 1)
+            if idx < self.receipt_lines_scroll:
+                self.receipt_lines_scroll = idx
+            elif idx >= self.receipt_lines_scroll + 4:
+                self.receipt_lines_scroll = idx - 3
+            self.receipt_lines_scroll = max(0, min(max_s, self.receipt_lines_scroll))
+            return self.receipt_lines_scroll
+
     def handle_touch_event(self, x: int, y: int, pressed: bool) -> dict:
-        """边沿检测触屏事件：只在按下上升沿触发动作，抬起时清标志，自带防抖与声光反馈。"""
+        """边沿检测触屏事件：支持拍单核对卡（>4条）手指上下拖动滚动与滚动条轻点翻页，其余走按钮防抖点击。"""
         with self._lock:
             now = self._clock()
             if not pressed:
+                was_drag = self._drag_scroll_active
+                moved = self._drag_moved
+                start_y = self._drag_start_y
+                self._drag_scroll_active = False
+                self._drag_moved = False
                 self._was_touch_down = False
+                if was_drag and not moved:
+                    # 轻点多行核对卡上半区向上滚 1 条、下半区向下滚 1 条（兼容习惯点按的用户）
+                    max_s = self._receipt_max_scroll()
+                    if max_s > 0:
+                        step = -1 if start_y < 210 else 1
+                        old = self.receipt_lines_scroll
+                        self.receipt_lines_scroll = max(0, min(max_s, old + step))
+                        if self.receipt_lines_scroll != old:
+                            if self.audio is not None:
+                                self.audio.play("tap")
+                            return {"event": "receipt_scroll", "scroll": self.receipt_lines_scroll, "via": "tap"}
                 return {"event": "idle"}
+
+            # 拍单核对卡（>4 条明细）手指拖动滚动热区：Rect(16, 118, 400, 186)
+            if self._drag_scroll_active:
+                max_s = self._receipt_max_scroll()
+                dy = self._drag_start_y - y
+                if abs(dy) >= 12:
+                    self._drag_moved = True
+                if max_s > 0:
+                    target = max(0, min(max_s, self._drag_start_scroll + int(round(dy / 34.0))))
+                    if target != self.receipt_lines_scroll:
+                        self.receipt_lines_scroll = target
+                        return {"event": "receipt_scroll", "scroll": self.receipt_lines_scroll, "via": "drag"}
+                return {"event": "hold"}
+
             if self._was_touch_down:
                 # 手指持续按住：维持按钮高亮不重复触发动作
                 hit = self.hit_test(x, y)
@@ -1325,7 +1398,18 @@ class PineaKeeperState:
                     self.pressed_btn_id = hit.id
                     self.pressed_until = max(self.pressed_until, now + 0.12)
                 return {"event": "hold"}
+
             self._was_touch_down = True
+            if (
+                self.page == "receipt"
+                and self._receipt_max_scroll() > 0
+                and Rect(16, 118, 400, 186).contains(x, y)
+            ):
+                self._drag_scroll_active = True
+                self._drag_start_y = y
+                self._drag_start_scroll = self.receipt_lines_scroll
+                self._drag_moved = False
+                return {"event": "receipt_scroll_start", "scroll": self.receipt_lines_scroll}
             return self.tap(x, y)
 
     def tap(self, x: int, y: int) -> dict:
@@ -2045,6 +2129,14 @@ class PineaKeeperState:
             self.stall_drafts_list = []
         if self.stall_draft_idx >= len(self.stall_drafts_list):
             self.stall_draft_idx = 0
+        cur_d = self.current_stall_draft()
+        cur_id = cur_d.get("draft_id") if cur_d else None
+        if cur_id != self._receipt_scroll_draft_id:
+            self._receipt_scroll_draft_id = cur_id
+            self.receipt_lines_scroll = 0
+        elif cur_d is not None:
+            max_s = max(0, len(cur_d.get("lines") or []) - 4)
+            self.receipt_lines_scroll = max(0, min(max_s, self.receipt_lines_scroll))
 
         try:
             rows = receipt_flow.pending(self.now_dt().date().isoformat(), db_path=self.db_path)

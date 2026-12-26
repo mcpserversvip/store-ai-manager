@@ -99,11 +99,11 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "4. 查员工打卡/考勤/谁签到了/有没有代签拦截调用 query_attendance（问今天省略参数，问昨天传 days_ago=1）；"
         "5. 查门店值守/闭店巡检/夜间异常/告警/设备防搬动调用 query_patrol_status（听到「闭店/B店/值班/值守/巡检/告警/搬动/昨晚异常」一律调用 query_patrol_status，问昨晚或昨天传 days_ago=1）。"
         "【两阶段语音录单与库房取货】"
-        "1. 店长口述卖货或发货（如「今天老王要了300斤迁西板栗大标900块」或「6袋50斤装」），先调用 draft_sale_order 生成待核草稿；"
-        "2. 店长口述从冻库/库房取货（如「去冻库取800斤迁西板栗」或「8袋100斤装」），先调用 draft_warehouse_pickup 生成库房入库草稿；"
+        "1. 店长口述卖货或发货（支持单笔，也支持一口气连报多笔不同客户或不同品种，如「记两笔账：李三哥200斤勾七板栗1600块，老王6袋50斤装迁西大标900块」），一次性把全部明细放进 draft_sale_order 的 lines 数组（每行各自填好 customer、variety、grade、qty、unit、bag_weight_jin、amount），屏幕会自动切入拍单核对界面展示带编号的每一笔与总账；"
+        "2. 店长口述从冻库/库房取货（同样支持一次报多笔品种放入 lines），先调用 draft_warehouse_pickup 生成库房入库草稿；"
         "如果店长说「把欠库的货补齐」「一键补齐欠库」「把今天缺的货从冻库补平」，调用 draft_shortage_restock 自动生成全部欠库的1B冻库取货草稿并复述，等店长确认后再调用 confirm_draft 一次性补平；"
         "3. 如果店长只说几袋没说每袋多少斤（30/50/100斤），或没说品种/金额，必须按工具提示先追问清楚，绝不瞎猜；"
-        "4. 草稿生成后，完整简短复述客户、品种、规格（大/中/小标）、袋色、换算后的总斤数和金额，请店长说「确认入账」或点屏确认；"
+        "4. 草稿生成后，完整简短复述笔数、每笔编号要点（客户、品种、斤数、金额）和总账，请店长核对；若店长指出某一条需要修正（如「把第2条金额改成950」「第3条客户改成老李」「删掉第4条」「再加一条老周50斤冰板栗500块」），立即调用 edit_draft_line 按编号实时修正并复述更新后的明细与总账；"
         "5. 只有店长明确说出确认（如「确认」「确认入账」「没问题记上」）后，才调用 confirm_draft 完成正式入账与库存更新；"
         "如果店长说「取消」「不对」「作废」，调用 cancel_draft。闲聊、询价、旁人插话绝不建草稿也不确认！"
         "【拍单】店长说拍手写单或打印单时调用 request_capture(kind='receipt')，告知屏幕已切入拍单框。"
@@ -267,21 +267,38 @@ def build_headless_o5_config(
     chestnut_tools = [
         {
             "name": "draft_sale_order",
-            "description": "根据店长口述创建待确认销售草稿（不直接入账）。支持客户、品种、规格(大标/中标/小标)、口袋颜色、数量、单位(斤/公斤/袋/箱)、每袋斤数(30/50/100)、单价或金额，也支持多行 lines。",
+            "description": "根据店长口述创建待确认销售草稿（不直接入账，屏幕自动切至拍单核对卡展示带编号明细与总账）。支持单笔，也支持一次性录入多笔不同客户/不同品种账目（全部填入 lines 数组，每项可独立指定 customer、variety、grade、bag_color、qty、unit、bag_weight_jin、unit_price、amount）。",
             "url": f"{base_url}/tools/draft_sale_order",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "customer": {"type": "string", "description": "客户名称，如老王，可省略"},
-                    "variety": {"type": "string", "description": "品种名，如迁西板栗/云南板栗/3113板栗/勾七板栗/勾八板栗/老树板栗/冰板栗"},
+                    "customer": {"type": "string", "description": "单客户整单时的客户名称，多客户请分别写在 lines 每项的 customer 中"},
+                    "variety": {"type": "string", "description": "单笔时的品种名，如迁西板栗/云南板栗/3113板栗/勾七板栗/勾八板栗/老树板栗/冰板栗"},
                     "grade": {"type": "string", "description": "规格：大标、中标或小标，可省略"},
                     "bag_color": {"type": "string", "description": "口袋颜色，如红袋/蓝袋，可省略"},
-                    "qty": {"type": "number", "description": "数量（斤数、袋数或箱数）"},
+                    "qty": {"type": "number", "description": "单笔数量（斤数、袋数或箱数）"},
                     "unit": {"type": "string", "description": "单位：斤、公斤、袋或箱"},
                     "bag_weight_jin": {"type": "number", "description": "按袋销售时每袋斤数（如30、50、100）"},
                     "unit_price": {"type": "number", "description": "单价（元），可省略"},
                     "amount": {"type": "number", "description": "总金额（元），可省略"},
-                    "lines": {"type": "array", "description": "多品种明细数组，可省略", "items": {"type": "object"}},
+                    "lines": {
+                        "type": "array",
+                        "description": "一页/一次口述多笔账目明细数组（支持多客户多品种一次性录入）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "customer": {"type": "string", "description": "该笔客户名，如李三哥/老王"},
+                                "variety": {"type": "string", "description": "品种名"},
+                                "grade": {"type": "string", "description": "大标/中标/小标"},
+                                "bag_color": {"type": "string", "description": "袋色"},
+                                "qty": {"type": "number", "description": "数量"},
+                                "unit": {"type": "string", "description": "斤/公斤/袋/箱"},
+                                "bag_weight_jin": {"type": "number", "description": "每袋斤数"},
+                                "unit_price": {"type": "number", "description": "单价元"},
+                                "amount": {"type": "number", "description": "该笔总金额元"},
+                            },
+                        },
+                    },
                 },
             },
             "foreground": True,
@@ -314,6 +331,30 @@ def build_headless_o5_config(
                 "type": "object",
                 "properties": {
                     "variety": {"type": "string", "description": "可选，仅补指定品种时填写；补齐全部欠库务必省略"},
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "edit_draft_line",
+            "description": "按拍单/语音核对卡上显示的条目编号（第1条、第2条…）实时修正、删除或追加待核草稿中的某一条账目，并自动重算总账。",
+            "url": f"{base_url}/tools/edit_draft_line",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "draft_id": {"type": "integer", "description": "草稿编号，当前仅有一笔待核草稿时可省略"},
+                    "line_no": {"type": "integer", "description": "要修改或删除的条目编号（从 1 开始，对应屏幕上的编号徽章）；action=add 时省略"},
+                    "action": {"type": "string", "description": "操作类型：update（修改该条，默认）、delete（删除该条）或 add（追加一条新账目）"},
+                    "customer": {"type": "string", "description": "新客户名，不改省略"},
+                    "variety": {"type": "string", "description": "新品种名，不改省略"},
+                    "grade": {"type": "string", "description": "新规格（大标/中标/小标），不改省略"},
+                    "bag_color": {"type": "string", "description": "新袋色，不改省略"},
+                    "qty": {"type": "number", "description": "新数量，不改省略"},
+                    "unit": {"type": "string", "description": "新单位（斤/公斤/袋/箱），不改省略"},
+                    "bag_weight_jin": {"type": "number", "description": "新每袋斤数（30/50/100），不改省略"},
+                    "unit_price": {"type": "number", "description": "新单价元，不改省略"},
+                    "amount": {"type": "number", "description": "新总金额元，不改省略"},
                 },
             },
             "foreground": True,
@@ -766,6 +807,7 @@ CHESTNUT_ROUTES = {
     "/tools/draft_sale_order",
     "/tools/draft_warehouse_pickup",
     "/tools/draft_shortage_restock",
+    "/tools/edit_draft_line",
     "/tools/confirm_draft",
     "/tools/cancel_draft",
     "/tools/query_store_stock",
@@ -831,9 +873,11 @@ def make_observable_lab_server(
             self._reply(200, result)
 
         def _extract_lines(self, args: dict) -> list[dict]:
-            if isinstance(args.get("lines"), list) and args["lines"]:
-                return list(args["lines"])
+            flattened, _ = chestnut_ops._flatten_extracted_lines(args)
+            if flattened:
+                return flattened
             return [{
+                "customer": args.get("customer"),
                 "variety": args.get("variety") or args.get("item"),
                 "grade": args.get("grade"),
                 "bag_color": args.get("bag_color"),
@@ -862,21 +906,56 @@ def make_observable_lab_server(
             db_target = self.server.work_path
             if path in ("/tools/draft_sale_order", "/tools/draft_warehouse_pickup"):
                 kind = "sale" if path == "/tools/draft_sale_order" else "pickup"
+                extracted = self._extract_lines(args)
                 draft = chestnut_ops.create_draft(
                     db_target,
                     kind=kind,
-                    lines=self._extract_lines(args),
+                    lines=extracted,
                     source="voice",
                     customer=args.get("customer"),
                     doc_no=args.get("doc_no"),
+                    ttl_seconds=180 if len(extracted) > 1 else chestnut_ops.DEFAULT_DRAFT_TTL_SECONDS,
                 )
-                warn_part = ("注意：" + "；".join(draft["warnings"]) + "，请核对修改。") if draft["warnings"] else "请说「确认入账」或点屏确认。"
+                warn_part = (
+                    "注意：" + "；".join(draft["warnings"]) + "，可说修改第几条或点屏核对。"
+                    if draft["warnings"]
+                    else "屏幕已切到核对卡，可按编号语音修正，核对无误请说「确认入账」或点屏确认。"
+                )
                 return {
                     "ok": True,
                     "draft_id": draft["draft_id"],
                     "version": draft["version"],
                     "draft": draft,
                     "answer": f"草稿#{draft['draft_id']}：{draft['summary']}。{warn_part}",
+                }
+            if path == "/tools/edit_draft_line":
+                did = self._resolve_draft_id(args)
+                lno = args.get("line_no")
+                if isinstance(lno, str) and lno.strip().isdigit():
+                    lno = int(lno.strip())
+                updated = chestnut_ops.edit_draft_line(
+                    db_target,
+                    did,
+                    line_no=lno,
+                    action=str(args.get("action") or "update"),
+                    customer=args["customer"] if "customer" in args and args["customer"] is not None else None,
+                    variety=args["variety"] if "variety" in args and args["variety"] is not None else None,
+                    grade=args["grade"] if "grade" in args and args["grade"] is not None else None,
+                    bag_color=args["bag_color"] if "bag_color" in args and args["bag_color"] is not None else None,
+                    qty=args["qty"] if "qty" in args and args["qty"] is not None else None,
+                    unit=args["unit"] if "unit" in args and args["unit"] is not None else None,
+                    bag_weight_jin=args["bag_weight_jin"] if "bag_weight_jin" in args and args["bag_weight_jin"] is not None else None,
+                    unit_price=args["unit_price"] if "unit_price" in args and args["unit_price"] is not None else None,
+                    amount=args["amount"] if "amount" in args and args["amount"] is not None else None,
+                )
+                act_zh = {"update": f"已修正第{updated['edited_line_no']}条", "delete": "已删除该条明细", "add": f"已追加第{updated['edited_line_no']}条"}.get(updated["edit_action"], "已更新草稿")
+                return {
+                    "ok": True,
+                    "draft_id": updated["draft_id"],
+                    "version": updated["version"],
+                    "edited_line_no": updated["edited_line_no"],
+                    "draft": updated,
+                    "answer": f"{act_zh}。最新{updated['summary']}，核对无误请说「确认入账」。",
                 }
             if path == "/tools/draft_shortage_restock":
                 res = chestnut_ops.draft_shortage_restock(
@@ -1524,11 +1603,13 @@ def run_app(
                 sleep_requested_at[0] = time.monotonic() + 3.4
                 state.on_voice_event(route, ans or "即将进入省流待唤醒")
                 return
-            if route in ("/tools/draft_sale_order", "/tools/draft_warehouse_pickup", "/tools/draft_shortage_restock"):
+            if route in ("/tools/draft_sale_order", "/tools/draft_warehouse_pickup", "/tools/draft_shortage_restock", "/tools/edit_draft_line"):
                 if payload.get("ok") and (route != "/tools/draft_shortage_restock" or payload.get("has_shortage")):
                     state.receipt_preview_mode = False
                     auto_p = None if state.page == "patrol" else "receipt"
                     state.on_voice_event(route, ans, auto_page=auto_p)
+                    if route == "/tools/edit_draft_line" and payload.get("edited_line_no"):
+                        state.scroll_receipt_lines_to(int(payload["edited_line_no"]))
                 else:
                     state.on_voice_event(route, ans or "请补充每袋斤数或金额")
             elif route in ("/tools/confirm_draft", "/tools/cancel_draft"):

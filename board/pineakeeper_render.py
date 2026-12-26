@@ -1198,23 +1198,35 @@ class ModernRenderer:
             draw.text((vx + 22 + w_pill, vy + 19), _truncate(draw, cust, self.fonts.get(13), avail_cust_w), font=self.fonts.get(13), fill=INK_SUB)
             draw.line((vx + 14, vy + 50, vx + vw - 14, vy + 50), fill=BORDER, width=1)
 
-            # 一页多笔自动紧凑排版（<=3 笔用宽松行距，>=4 笔紧凑展示最多 4 笔 + 剩余笔数提示）
+            # 一页多笔自动排版：每条强制显示 1-based 编号（方便 O5 语音按“第几条”精准修正）；>4 条支持手势滑动 + 右侧滚动条
             compact = len(lines_all) >= 4
             max_show = 4 if compact else 3
-            step_y = 40 if compact else 54
+            scrollable = len(lines_all) > max_show
+            max_scroll = max(0, len(lines_all) - max_show)
+            scroll = max(0, min(int(getattr(state, "receipt_lines_scroll", 0) or 0), max_scroll))
+            step_y = 39 if scrollable else (42 if compact else 54)
             ly = vy + (55 if compact else 60)
-            for ln in lines_all[:max_show]:
-                px = vx + 16
+            right_margin = 26 if scrollable else 16
+
+            for idx, ln in enumerate(lines_all[scroll : scroll + max_show], start=scroll):
+                lno = int(ln.get("line_no") or (idx + 1))
+                px = vx + 14
+                # 每条固定数字编号徽章（#1, #2, #3...），直接对应 O5 语音“把第X条改为...”
+                num_bg = ROSE_SOFT if ln.get("problem") else CHESTNUT_SOFT
+                num_fg = ROSE if ln.get("problem") else CHESTNUT
+                num_w = _draw_pill(draw, px, ly + (0 if compact else 1), str(lno), self.fonts.get(11), bg=num_bg, fg=num_fg, pad_x=5, h=19)
+                px += num_w + 4
+
                 if multi_cust and ln.get("customer"):
-                    c_lbl = _truncate(draw, str(ln["customer"]), self.fonts.get(11), 78)
-                    px += _draw_pill(draw, px, ly + (0 if compact else 1), c_lbl, self.fonts.get(11), bg=SKY_SOFT, fg=SKY_DARK, pad_x=6, h=19) + 5
+                    c_lbl = _truncate(draw, str(ln["customer"]), self.fonts.get(11), 68)
+                    px += _draw_pill(draw, px, ly + (0 if compact else 1), c_lbl, self.fonts.get(11), bg=SKY_SOFT, fg=SKY_DARK, pad_x=5, h=19) + 4
                 name_font = self.fonts.get(15 if compact else 17)
-                name_txt = _truncate(draw, ln["variety_name"], name_font, max(70, vx + vw - 110 - px))
+                name_txt = _truncate(draw, ln["variety_name"], name_font, max(64, vx + vw - right_margin - 96 - px))
                 draw.text((px, ly), name_txt, font=name_font, fill=ROSE if ln.get("problem") else INK)
-                px += int(draw.textlength(name_txt, font=name_font)) + 6
-                if ln.get("grade") and px < vx + vw - 115:
+                px += int(draw.textlength(name_txt, font=name_font)) + 5
+                if ln.get("grade") and px < vx + vw - right_margin - 98:
                     px += _draw_pill(draw, px, ly + (0 if compact else 1), ln["grade"], self.fonts.get(11), bg=CHESTNUT_SOFT, fg=CHESTNUT, pad_x=5, h=19) + 4
-                if ln.get("bag_color") and px < vx + vw - 95:
+                if ln.get("bag_color") and px < vx + vw - right_margin - 82:
                     bc_bg, bc_fg = BAG_COLOR_STYLES.get(ln["bag_color"], (SLATE_SOFT, SLATE))
                     _draw_pill(draw, px, ly + (0 if compact else 1), ln["bag_color"], self.fonts.get(11), bg=bc_bg, fg=bc_fg, dot_color=bc_fg, pad_x=5, h=19)
 
@@ -1223,17 +1235,25 @@ class ModernRenderer:
                     if ln.get("pack_unit") == "袋" and ln.get("bag_weight_jin")
                     else f"{ln['base_qty']:g} {ln['base_unit']}"
                 )
-                draw.text((vx + 16, ly + (19 if compact else 26)), qty_s, font=self.fonts.get(12 if compact else 14), fill=INK_SUB)
+                draw.text((vx + 16 + num_w + 2, ly + (19 if compact else 26)), qty_s, font=self.fonts.get(12 if compact else 14), fill=INK_SUB)
                 if draft["kind"] == "sale":
                     amt_font = self.fonts.get(15 if compact else 17)
                     amt_s = f"¥{ln['amount_cents']/100:,.2f}"
                     aw = draw.textlength(amt_s, font=amt_font)
-                    draw.text((vx + vw - 16 - aw, ly + (16 if compact else 22)), amt_s, font=amt_font, fill=EMERALD_DARK)
+                    draw.text((vx + vw - right_margin - aw, ly + (15 if compact else 22)), amt_s, font=amt_font, fill=EMERALD_DARK)
                 ly += step_y
 
-            if len(lines_all) > max_show:
-                more_txt = f"…还有 {len(lines_all) - max_show} 笔（整单确认将全部一次性入账）"
-                draw.text((vx + 16, vy + vh - 86), more_txt, font=self.fonts.get(12), fill=CHESTNUT)
+            if scrollable:
+                # 右侧可视化滚动条（滑道 + 栗金滑块）
+                tx1, tx2 = vx + vw - 14, vx + vw - 8
+                ty1, ty2 = vy + 56, vy + vh - 86
+                track_h = max(32, ty2 - ty1)
+                draw.rounded_rectangle((tx1, ty1, tx2, ty2), radius=3, fill=SURFACE_ALT, outline=BORDER, width=1)
+                thumb_h = max(24, int(round(track_h * (max_show / float(len(lines_all))))))
+                thumb_y = ty1 + int(round((track_h - thumb_h) * (scroll / float(max_scroll))))
+                draw.rounded_rectangle((tx1, thumb_y, tx2, thumb_y + thumb_h), radius=3, fill=CHESTNUT)
+                rng_txt = f"第 {scroll + 1}-{scroll + max_show}/{len(lines_all)} 条 · 上下滑动查看 · 语音可改第几条"
+                draw.text((vx + 16, vy + vh - 84), _truncate(draw, rng_txt, self.fonts.get(11), vw - 36), font=self.fonts.get(11), fill=CHESTNUT)
 
             # 底部汇总栏：硬拦截红底禁入账 / 软提示琥珀底可直接确认 / 正常浅灰底
             foot_bg = ROSE_SOFT if has_hard_block else (AMBER_SOFT if has_soft_warn else SURFACE_ALT)

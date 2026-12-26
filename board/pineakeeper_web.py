@@ -1514,7 +1514,7 @@ async function loadDrafts(){
   }
   box.innerHTML = state.drafts.map(dr => {
     const warns = (dr.warnings||[]).length ? `<div class="draft-warn">异常提示：${esc(dr.warnings.join('；'))}</div>` : '';
-    const linesHtml = (dr.lines||[]).map(ln => `<div style="font-size:13px;margin:4px 0;">• ${ln.customer ? `<span class="pill pill-sky">${esc(ln.customer)}</span> ` : ''}${esc(ln.variety_name)}${ln.grade?'('+esc(ln.grade)+')':''} ${bagPill(ln.bag_color)} — ${ln.pack_unit==='袋'&&ln.bag_weight_jin?`${ln.pack_qty}袋×${ln.bag_weight_jin}斤=${ln.base_qty}斤`:`${ln.base_qty}${esc(ln.base_unit)}`} ${dr.kind==='sale'?`· ¥${(ln.amount_cents/100).toFixed(2)}`:''}</div>`).join('');
+    const linesHtml = (dr.lines||[]).map((ln, idx) => `<div style="font-size:13px;margin:4px 0;"><strong>#${ln.line_no || (idx+1)}</strong> ${ln.customer ? `<span class="pill pill-sky">${esc(ln.customer)}</span> ` : ''}${esc(ln.variety_name)}${ln.grade?'('+esc(ln.grade)+')':''} ${bagPill(ln.bag_color)} — ${ln.pack_unit==='袋'&&ln.bag_weight_jin?`${ln.pack_qty}袋×${ln.bag_weight_jin}斤=${ln.base_qty}斤`:`${ln.base_qty}${esc(ln.base_unit)}`} ${dr.kind==='sale'?`· ¥${(ln.amount_cents/100).toFixed(2)}`:''}</div>`).join('');
     return `<div class="draft-card">
       <div class="draft-head">
         <strong>#${dr.draft_id} · ${dr.kind==='pickup'?'库房取货草稿':'销售待核草稿'}${dr.customer?'（'+esc(dr.customer)+'）':''}</strong>

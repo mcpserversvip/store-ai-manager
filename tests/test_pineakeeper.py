@@ -1184,6 +1184,116 @@ class PineaKeeperTests(unittest.TestCase):
         self.assertEqual(self.state.metrics["shortage_count"], 0)
         self.assertEqual(self.state.page, "home")
 
+    def test_stock_bottom_edge_zero_deadzone_and_multiline_scroll_and_voice_line_edit(self):
+        import threading
+        import urllib.request
+        from board import pineakeeper_render
+        from src import chestnut_ops
+
+        # 1. 门店库存页最底边（y=478）与左右贴边（x=2 / x=636）均能准确命中底部按钮，零盲区
+        self.state.page = "stock"
+        self.assertEqual(self.state.hit_test(2, 478).id, "stk_restock_shortage")
+        self.assertEqual(self.state.hit_test(240, 478).id, "go_catalog")
+        self.assertEqual(self.state.hit_test(400, 478).id, "stk_next")
+        self.assertEqual(self.state.hit_test(636, 478).id, "stk_refresh")
+
+        # 2. 通过 O5 语音一次录入 6 笔不同客户账目，自动跳到拍单核对页，支持手势滑动滚动 + 按编号语音修正
+        nav_events: list[str] = []
+
+        def on_tool(route: str, payload: dict) -> None:
+            if route in ("/tools/draft_sale_order", "/tools/edit_draft_line") and payload.get("ok"):
+                self.state.receipt_preview_mode = False
+                self.state.on_voice_event(route, payload.get("answer", ""), auto_page="receipt")
+                if route == "/tools/edit_draft_line" and payload.get("edited_line_no"):
+                    self.state.scroll_receipt_lines_to(int(payload["edited_line_no"]))
+                nav_events.append(route)
+
+        srv = pineakeeper.make_observable_lab_server(self.db_path, port=0, on_tool_call=on_tool)
+        srv.auth.grant(120)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            def post_tool(path: str, payload: dict) -> dict:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            r_create = post_tool("/tools/draft_sale_order", {
+                "lines": [
+                    {"customer": "李三哥", "variety": "勾七板栗", "qty": 200, "unit": "斤", "amount": 1600},
+                    {"customer": "老王", "variety": "迁西板栗", "grade": "大标", "qty": 6, "unit": "袋", "bag_weight_jin": 50, "amount": 900},
+                    {"customer": "张姐", "variety": "冰板栗", "qty": 100, "unit": "斤", "amount": 1200},
+                    {"customer": "赵叔", "variety": "云南板栗", "grade": "小标", "qty": 150, "unit": "斤", "amount": 1050},
+                    {"customer": "刘总", "variety": "老树板栗", "qty": 80, "unit": "斤", "amount": 880},
+                    {"customer": "周老板", "variety": "勾八板栗", "qty": 60, "unit": "斤", "amount": 540},
+                ]
+            })
+            self.assertTrue(r_create["ok"])
+            self.assertEqual(len(r_create["draft"]["lines"]), 6)
+            self.assertEqual(self.state.page, "receipt")
+            self.assertEqual(self.state.receipt_lines_scroll, 0)
+
+            # 手势向上拖动列表（y=260 -> y=190）滚动查看更多条目
+            k0 = self.state.visual_state_key()
+            self.assertEqual(self.state.handle_touch_event(200, 260, True)["event"], "receipt_scroll_start")
+            ev_drag = self.state.handle_touch_event(200, 190, True)
+            self.assertEqual(ev_drag["event"], "receipt_scroll")
+            self.assertEqual(self.state.receipt_lines_scroll, 2)
+            self.state.handle_touch_event(200, 190, False)
+            self.assertNotEqual(k0, self.state.visual_state_key())
+
+            renderer = pineakeeper_render.ModernRenderer()
+            self.assertEqual(renderer.render(self.state).size, (640, 480))
+
+            # 语音按编号修正第 2 条金额（900 -> 960）且删除第 6 条，自动滚动并重算总账
+            r_edit = post_tool("/tools/edit_draft_line", {"line_no": 2, "amount": 960})
+            self.assertTrue(r_edit["ok"])
+            self.assertEqual(r_edit["edited_line_no"], 2)
+            self.assertEqual(r_edit["draft"]["lines"][1]["amount_cents"], 96000)
+            self.assertAlmostEqual(r_edit["draft"]["total_amount_yuan"], 6230.0)
+            # 自动滚动到可见窗口包含第 2 条
+            self.assertLessEqual(self.state.receipt_lines_scroll, 1)
+
+            r_del = post_tool("/tools/edit_draft_line", {"line_no": 6, "action": "delete"})
+            self.assertTrue(r_del["ok"])
+            self.assertEqual(len(r_del["draft"]["lines"]), 5)
+            self.assertAlmostEqual(r_del["draft"]["total_amount_yuan"], 5690.0)
+
+            # 语音追加一条新账目
+            r_add = post_tool("/tools/edit_draft_line", {
+                "action": "add", "customer": "孙姐", "variety": "3113板栗", "qty": 50, "unit": "斤", "amount": 450
+            })
+            self.assertTrue(r_add["ok"])
+            self.assertEqual(len(r_add["draft"]["lines"]), 6)
+            self.assertEqual(r_add["edited_line_no"], 6)
+            self.assertEqual(self.state.receipt_lines_scroll, 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 3. 验证 O5 工具清单已注册 edit_draft_line
+        fake_vendor = self.root / "vendor_edit"
+        fake_vendor.mkdir()
+        (fake_vendor / "config.example.json").write_text(
+            json.dumps({
+                "foreground": {"mode": "video"},
+                "foregroundMemory": {},
+                "background": {},
+                "video": {},
+                "audio": {},
+                "tools": {"custom": {"http": []}},
+            }),
+            encoding="utf-8",
+        )
+        cfg = pineakeeper.build_headless_o5_config(port=8001, vendor_dir=fake_vendor)
+        self.assertIn("edit_draft_line", {t["name"] for t in cfg["tools"]["custom"]["http"]})
+
 
 if __name__ == "__main__":
     unittest.main()
