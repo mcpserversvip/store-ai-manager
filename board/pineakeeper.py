@@ -874,7 +874,10 @@ def make_observable_lab_server(
                 result = self._handle_chestnut(self.path, args)
             except chestnut_ops.ClarificationNeeded as exc:
                 return self._reply(200, {"ok": False, "needs_clarification": True, "answer": str(exc)})
-            except (chestnut_ops.StallOpError, ValueError) as exc:
+            except chestnut_ops.StallOpError as exc:
+                # 业务校验拒绝返回 HTTP 200 + ok=False，避免 o5-harness-rs 丢弃 400 正文误报“请检查网络”
+                return self._reply(200, {"ok": False, "error": str(exc), "answer": str(exc)})
+            except ValueError as exc:
                 return self._reply(400, {"ok": False, "error": str(exc), "answer": str(exc)})
             except Exception:
                 return self._reply(503, {"ok": False, "error": "本地台账暂不可用"})

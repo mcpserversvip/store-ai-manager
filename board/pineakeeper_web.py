@@ -1761,7 +1761,9 @@ async function loadDrafts(){
     document.getElementById('ed-qty').value = ln.pack_qty || ln.base_qty;
     document.getElementById('ed-unit').value = ln.pack_unit || ln.base_unit;
     document.getElementById('ed-bw').value = ln.bag_weight_jin || '';
-    document.getElementById('ed-price').value = ln.unit_price_yuan || '';
+    const priceEl = document.getElementById('ed-price');
+    priceEl.value = ln.unit_price_yuan || '';
+    priceEl.dataset.orig = priceEl.value;
     document.getElementById('ed-amount').value = ln.amount_cents ? (ln.amount_cents/100) : '';
     document.getElementById('edit-draft-dlg').showModal();
   }));
@@ -2158,14 +2160,19 @@ document.getElementById('edit-draft-form').addEventListener('submit', async (e) 
   e.preventDefault();
   const id = document.getElementById('ed-id').value;
   const unit = document.getElementById('ed-unit').value;
+  const priceEl = document.getElementById('ed-price');
+  const amtVal = document.getElementById('ed-amount').value ? Number(document.getElementById('ed-amount').value) : null;
+  // 若有填总金额且单价未被用户手动改动，则不回传两位小数反算均价，防止如 400/150=2.67 误触发算术不符
+  const priceChanged = priceEl.value !== (priceEl.dataset.orig || '');
+  const unitPriceVal = (priceEl.value && (priceChanged || amtVal === null)) ? Number(priceEl.value) : null;
   const line = {
     variety: document.getElementById('ed-variety').value.trim(),
     grade: document.getElementById('ed-grade').value || null,
     qty: Number(document.getElementById('ed-qty').value),
     unit,
     bag_weight_jin: unit === '袋' && document.getElementById('ed-bw').value ? Number(document.getElementById('ed-bw').value) : null,
-    unit_price: document.getElementById('ed-price').value ? Number(document.getElementById('ed-price').value) : null,
-    amount: document.getElementById('ed-amount').value ? Number(document.getElementById('ed-amount').value) : null,
+    unit_price: unitPriceVal,
+    amount: amtVal,
   };
   try{
     await api(`/api/drafts/${id}/update`, {

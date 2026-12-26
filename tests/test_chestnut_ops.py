@@ -567,6 +567,64 @@ class ChestnutOpsTests(unittest.TestCase):
             )["ok"]
         )
 
+    def test_edit_draft_line_does_not_create_false_arithmetic_error_on_rounded_unit_price(self):
+        """回归：150斤 400元（反算均价 2.67）经删重复项/改其他行后，绝不误报 400.50!=400.00 拦截入账，且真算术错单仍拦截。"""
+        # 先确认一笔内江李三哥，制造重复场景
+        d0 = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            lines=[{"region": "内江", "customer": "李三哥", "variety": "勾七板栗", "qty": 200, "unit": "斤", "amount": 1600}],
+            now_fn=lambda: self.now,
+        )
+        chestnut_ops.confirm_draft(self.db, d0["draft_id"], now_fn=lambda: self.now)
+
+        # 口述 3 笔，其中第 3 笔为 150 斤 400 元（400/150=2.6666... -> 展示均价 2.67）
+        d1 = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            lines=[
+                {"region": "内江", "customer": "李三哥", "variety": "勾七板栗", "qty": 200, "unit": "斤", "amount": 1600},
+                {"region": "资阳", "customer": "王二姐", "variety": "云南板栗", "qty": 100, "unit": "斤", "amount": 650},
+                {"region": "宜宾", "customer": "廖大姐", "variety": "勾八板栗", "qty": 150, "unit": "斤", "amount": 400},
+            ],
+            now_fn=lambda: self.now,
+        )
+        self.assertTrue(d1["has_duplicates"])
+        self.assertEqual(d1["warnings"], [d1["warnings"][0]])  # 仅有重复警告，无算术警告
+
+        # 删掉重复项后，宜宾廖大姐 150斤 400元 不应产生 400.50!=400.00 假算术拦截
+        after = chestnut_ops.edit_draft_line(
+            self.db, d1["draft_id"], action="remove_duplicates", now_fn=lambda: self.now
+        )
+        self.assertEqual(len(after["lines"]), 2)
+        self.assertIsNone(after["lines"][1]["problem"])
+        self.assertEqual(after["lines"][1]["amount_cents"], 40000)
+
+        # 确认入账应直接成功
+        res = chestnut_ops.confirm_draft(
+            self.db, d1["draft_id"], confirmed_by="voice_2step", allow_duplicates=False, now_fn=lambda: self.now
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["draft"]["total_amount_cents"], 105000)
+
+        # 同时验证：真正有算术错误的草稿经其他行修改后仍严格拦截，绝不被洗白
+        bad_d = chestnut_ops.create_draft(
+            self.db,
+            kind="sale",
+            lines=[
+                {"region": "承德", "customer": "李四", "variety": "迁西板栗", "qty": 100, "unit": "斤", "unit_price": 10, "amount": 1200},
+                {"region": "北京", "customer": "张姐", "variety": "冰板栗", "qty": 50, "unit": "斤", "amount": 600},
+            ],
+            now_fn=lambda: self.now,
+        )
+        self.assertIsNotNone(bad_d["lines"][0]["problem"])
+        bad_after = chestnut_ops.edit_draft_line(
+            self.db, bad_d["draft_id"], line_no=2, action="update", amount=550, now_fn=lambda: self.now
+        )
+        self.assertIsNotNone(bad_after["lines"][0]["problem"])
+        with self.assertRaises(chestnut_ops.StallOpError):
+            chestnut_ops.confirm_draft(self.db, bad_d["draft_id"], now_fn=lambda: self.now)
+
 
 if __name__ == "__main__":
     unittest.main()

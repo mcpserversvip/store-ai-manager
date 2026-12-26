@@ -740,7 +740,7 @@ def confirm_draft(
             if now > datetime.fromisoformat(row["expires_at"]):
                 conn.execute("UPDATE stall_drafts SET state='expired' WHERE draft_id=?", (int(draft_id),))
                 conn.commit()
-                raise StallOpError(f"草稿 #{draft_id} 已超过 60 秒确认时限，请重新口述或重拍")
+                raise StallOpError(f"草稿 #{draft_id} 已超过确认时限，请重新口述或重拍")
 
             lines = [
                 dict(r)
@@ -1394,8 +1394,24 @@ def edit_draft_line(
 
     existing_lines: list[dict] = []
     dup_flags: list[bool] = []
+    orig_meta: list[dict] = []
     for ln in cur_draft["lines"]:
         dup_flags.append(bool(ln.get("duplicate_hint")))
+        orig_meta.append(
+            {
+                "base_qty": float(ln["base_qty"]),
+                "amount_cents": int(ln["amount_cents"]),
+                "unit_price_yuan": ln.get("unit_price_yuan"),
+            }
+        )
+        # 无算术冲突的销售行：不把 2 位小数反算均价（如 400/150=2.67）重新当成手填单价送回验算，
+        # 避免删重复项或修改其他行时因 150×2.67=400.50≠400.00 凭空触发假算术拦截；
+        # 原本已有 problem 的真错单行保留 unit_price + amount，绝不洗白。
+        keep_unit_price = ln.get("unit_price_yuan")
+        keep_price_basis = ln.get("price_basis")
+        if cur_draft["kind"] == "sale" and int(ln["amount_cents"]) > 0 and not ln.get("problem"):
+            keep_unit_price = None
+            keep_price_basis = None
         existing_lines.append(
             {
                 "customer": ln.get("customer"),
@@ -1406,8 +1422,8 @@ def edit_draft_line(
                 "qty": ln["pack_qty"],
                 "unit": ln["pack_unit"],
                 "bag_weight_jin": ln.get("bag_weight_jin"),
-                "unit_price": ln.get("unit_price_yuan"),
-                "price_basis": ln.get("price_basis"),
+                "unit_price": keep_unit_price,
+                "price_basis": keep_price_basis,
                 "amount": round(int(ln["amount_cents"]) / 100.0, 2) if cur_draft["kind"] == "sale" else None,
             }
         )
@@ -1485,8 +1501,13 @@ def edit_draft_line(
                 target["amount"] = amount
                 target["unit_price"] = unit_price
             elif qty is not None and amount is None and unit_price is None and cur_draft["kind"] == "sale":
-                # 仅改数量时，保留原单价重算总金额（更符合“把200斤改成250斤”的直觉）
-                if target.get("unit_price") is not None:
+                # 仅改数量时，用原精确均价（amount/base_qty，回退原单价）重算总金额，更符合“把200斤改成250斤”的直觉
+                meta = orig_meta[idx]
+                if meta["base_qty"] > 0 and meta["amount_cents"] > 0:
+                    target["unit_price"] = (meta["amount_cents"] / 100.0) / meta["base_qty"]
+                    target["amount"] = None
+                elif meta["unit_price_yuan"] is not None:
+                    target["unit_price"] = meta["unit_price_yuan"]
                     target["amount"] = None
             existing_lines[idx] = target
             edited_no = line_no
