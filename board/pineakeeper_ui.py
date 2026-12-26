@@ -306,6 +306,8 @@ def read_dashboard_metrics(db_path: Path, biz_date: Optional[str] = None) -> dic
                         "ongoing": "持续在场",
                         "unknown": "无法确认",
                         "suppressed": "营业静默",
+                        "disarmed": "刷脸解除",
+                        "disarm_denied": "刷脸拦截",
                     }
                     ts_short = str(row["ts"])[11:16] if len(str(row["ts"])) >= 16 else str(row["ts"])
                     out["last_patrol"] = f"{ts_short} {st_map.get(row['status'], row['status'])}"
@@ -348,6 +350,23 @@ def read_dashboard_metrics(db_path: Path, biz_date: Optional[str] = None) -> dic
         out.setdefault("stock_items", [])
         out.setdefault("shortage_count", 0)
     return out
+
+
+def _db_file_signature(db_path: Path) -> tuple[int, int, int, int]:
+    """轻量读取主库与 WAL 文件元数据（~0.03ms），用于无写入时跳过每秒聚合 SQLite 查询。"""
+    p = Path(db_path)
+    try:
+        st = p.stat()
+        m1, s1 = int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return (0, 0, 0, 0)
+    wal = p.with_name(p.name + "-wal")
+    try:
+        wst = wal.stat()
+        m2, s2 = int(wst.st_mtime_ns), int(wst.st_size)
+    except OSError:
+        m2, s2 = 0, 0
+    return (m1, s1, m2, s2)
 
 
 class PineaKeeperState:
@@ -427,7 +446,10 @@ class PineaKeeperState:
         self._was_touch_down: bool = False
 
         # 实时业务子状态
+        self._metrics_sig: Optional[tuple] = None
+        self._metrics_rev: int = 0
         self.metrics: dict = read_dashboard_metrics(self.db_path)
+        self._metrics_sig = (self.now_dt().date().isoformat(), _db_file_signature(self.db_path))
         self.staff_index: int = 0
         self.attendance_sim_mode: str = "real"  # real | sim_in | sim_out
         self.attendance_person_count: int = 0
@@ -475,11 +497,76 @@ class PineaKeeperState:
     def now_dt(self) -> datetime:
         return self._now_fn()
 
-    def refresh_metrics(self) -> dict:
+    def refresh_metrics(self, *, force: bool = True) -> dict:
         with self._lock:
             day = self.now_dt().date().isoformat()
-            self.metrics = read_dashboard_metrics(self.db_path, biz_date=day)
+            sig = (day, _db_file_signature(self.db_path))
+            if not force and self._metrics_sig == sig:
+                return dict(self.metrics)
+            new_m = read_dashboard_metrics(self.db_path, biz_date=day)
+            if new_m != self.metrics:
+                self._metrics_rev += 1
+            self.metrics = new_m
+            self._metrics_sig = sig
             return dict(self.metrics)
+
+    def prune_expired_ripples(self, now: Optional[float] = None) -> bool:
+        """清理已结束的水波纹并返回是否仍有活跃水波纹，防止静止页永远停在高帧率。"""
+        t = self._clock() if now is None else now
+        with self._lock:
+            if not self.ripples:
+                return False
+            self.ripples = [r for r in self.ripples if r.progress(t) is not None]
+            return bool(self.ripples)
+
+    def visual_state_key(self, now: Optional[float] = None) -> tuple:
+        """返回静态页渲染脏检查签名；未变化时主循环可直接跳过重绘与推屏。"""
+        t = self._clock() if now is None else now
+        with self._lock:
+            bat = self.battery or {}
+            ws = self.web_status or {}
+            return (
+                self.page,
+                self.now_dt().strftime("%Y-%m-%d %H:%M"),
+                self._metrics_rev,
+                self.voice_state,
+                self.voice_ticker,
+                self.voice_ticker_updated_at,
+                self.voice_modal_open,
+                self.voice_last_tool_detail,
+                t < self.voice_highlight_until,
+                self.toast_text if t < self.toast_until else "",
+                self.pressed_btn_id if t < self.pressed_until else None,
+                bat.get("available"),
+                bat.get("percent"),
+                bat.get("charging"),
+                bool(ws.get("running")),
+                ws.get("pin"),
+                ws.get("active_sessions"),
+                self.stock_page_offset,
+                self.catalog_page_offset,
+                self.patrol_auto_running,
+                self.patrol_sim_night,
+                self.patrol_verify_active,
+                self.patrol_last_msg,
+                self.imu_patrol_status,
+                self.boss_voice_cloned,
+                self.boss_voice_busy,
+                self.alarm_voice_label,
+                self.receipt_busy,
+                self.receipt_preview_mode,
+                self.receipt_stage_text,
+                self.receipt_last_msg,
+                self.fill_light_mode,
+                len(self.stall_drafts_list),
+                self.stall_draft_idx,
+                len(self.receipt_pending_list),
+                self.receipt_idx,
+                self.staff_index,
+                self.attendance_sim_mode,
+                self.attendance_last_msg,
+                len(self.enrolled_staff_ids),
+            )
 
     def set_toast(self, text: str, color: tuple[int, int, int] = C_BLUE, duration: float = 3.2) -> None:
         with self._lock:
@@ -542,6 +629,7 @@ class PineaKeeperState:
         *,
         duration: float = 20.0,
         msg: str = "关闭闭店值守需验证员工人脸，请单人正对镜头",
+        trigger_cb: bool = True,
     ) -> None:
         with self._lock:
             self.patrol_verify_active = True
@@ -553,7 +641,7 @@ class PineaKeeperState:
             self.attendance_person_count = 0
             self.attendance_matched_staff_id = None
             self.attendance_matched_score = 0.0
-            cb = self.callbacks.get("on_start_patrol_verify")
+            cb = self.callbacks.get("on_start_patrol_verify") if trigger_cb else None
         if cb:
             cb()
 

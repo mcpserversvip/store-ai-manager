@@ -36,7 +36,7 @@
   },
   "audio": {
     "inputVolume": 85,
-    "outputVolume": 40,
+    "outputVolume": 32,
     "outputSampleRate": 24000,
     "micGateWhilePlaying": true,
     "gateTailMs": 800,

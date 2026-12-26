@@ -45,7 +45,10 @@ ROSE_DARK = (185, 28, 28)
 ROSE_SOFT = (254, 242, 242)     # #FEF2F2
 SLATE = (100, 116, 139)         # #64748B 中性灰蓝
 SLATE_SOFT = (241, 245, 249)    # #F1F5F9
-DARK_GLASS = (28, 25, 23, 235)  # 顶栏灵动胶囊磨砂深炭
+DARK_GLASS = (32, 29, 26)       # 顶栏/取景胶囊深炭色（原生 RGB 快速渲染，避免全帧 RGBA 软合成开销）
+SHADOW_OUTER = (233, 230, 224)  # 暖米白画布上的预混微投影外层
+SHADOW_INNER = (237, 234, 228)  # 暖米白画布上的预混微投影内层
+SUB_ON_SOLID = (236, 244, 248)  # 实心按钮上的柔和浅白副标题
 
 # 口袋颜色真实视觉映射：(浅胶囊背景, 圆点/文字强调色)
 BAG_COLOR_STYLES = {
@@ -212,8 +215,8 @@ def _draw_shadow_card(
 ) -> None:
     x1, y1, x2, y2 = box
     if shadow:
-        draw.rounded_rectangle((x1, y1 + 4, x2, y2 + 5), radius=radius, fill=(28, 25, 23, 14))
-        draw.rounded_rectangle((x1 + 1, y1 + 2, x2 - 1, y2 + 2), radius=radius, fill=(28, 25, 23, 10))
+        draw.rounded_rectangle((x1, y1 + 4, x2, y2 + 5), radius=radius, fill=SHADOW_OUTER)
+        draw.rounded_rectangle((x1 + 1, y1 + 2, x2 - 1, y2 + 2), radius=radius, fill=SHADOW_INNER)
     draw.rounded_rectangle((x1, y1, x2, y2), radius=radius, fill=fill, outline=outline, width=outline_w)
 
 
@@ -393,6 +396,7 @@ class ModernRenderer:
         self._catalog_cache: Optional[dict] = None
         self._qr_cache_url: str = ""
         self._qr_cache_mat: Optional[list[list[bool]]] = None
+        self._mask_cache: dict[tuple[int, int, int], Image.Image] = {}
 
     def invalidate_catalog(self) -> None:
         self._catalog_cache = None
@@ -578,7 +582,7 @@ class ModernRenderer:
                 draw.text((r.x + (r.w - tw) / 2, r.y + dy + r.h // 2 - 22), btn.label, font=f_title, fill=SURFACE)
                 sub = _truncate(draw, btn.sublabel, f_sub, r.w - 16)
                 sw = draw.textlength(sub, font=f_sub)
-                draw.text((r.x + (r.w - sw) / 2, r.y + dy + r.h // 2 + 8), sub, font=f_sub, fill=(255, 255, 255, 215))
+                draw.text((r.x + (r.w - sw) / 2, r.y + dy + r.h // 2 + 8), sub, font=f_sub, fill=SUB_ON_SOLID)
             else:
                 draw.text((r.x + (r.w - tw) / 2, r.y + dy + (r.h - f_title.size) // 2 - 1), btn.label, font=f_title, fill=SURFACE)
 
@@ -625,7 +629,8 @@ class ModernRenderer:
     ) -> Image.Image:
         now = state._clock()
         im = Image.new("RGB", (SCREEN_W, SCREEN_H), BG)
-        draw = ImageDraw.Draw(im, "RGBA")
+        # 99% 主体绘制走原生 RGB（比全局 "RGBA" 软合成快 ~10 倍）；仅弹窗遮罩与水波纹局部启用 RGBA
+        draw = ImageDraw.Draw(im)
 
         # ── 1. 现代通透顶栏 (0..64，方案 A：增高 6px 便于手指按压) ──
         draw.rectangle((0, 0, SCREEN_W, 64), fill=SURFACE)
@@ -667,8 +672,10 @@ class ModernRenderer:
             is_pressed = state.pressed_btn_id == btn.id and now < state.pressed_until
             self._draw_button(draw, btn, pressed=is_pressed, state=state, now=now)
 
-        # ── 3.5 主页完整语音播报居中弹窗（最顶层遮罩＋完整折行文字） ──
+        # ── 3.5 主页完整语音播报居中弹窗（仅此时局部启用 RGBA 半透明遮罩） ──
         if state.page == "home" and state.voice_modal_open:
+            rgba_draw = ImageDraw.Draw(im, "RGBA")
+            rgba_draw.rectangle((0, 0, SCREEN_W, SCREEN_H), fill=(24, 21, 18, 168))
             self._render_voice_modal(draw, state, now)
 
         # ── 4. 顶部悬浮灵动通知胶囊（弹窗打开时让位，绝不遮挡弹窗标题） ────
@@ -684,25 +691,29 @@ class ModernRenderer:
             draw.ellipse((px + 16, 81, px + 26, 91), fill=dot_c)
             draw.text((px + 34, 77), msg, font=f_t, fill=SURFACE)
 
-        # ── 5. 丝滑半透明抗锯齿触点水波纹 ──────────────────────
+        # ── 5. 丝滑半透明抗锯齿触点水波纹（仅存在活跃水波纹时才启用 RGBA） ──
+        active_ripples = []
         for rip in list(state.ripples):
             prog = rip.progress(now)
-            if prog is None:
-                continue
-            alpha_outer = int(170 * (1.0 - prog))
-            alpha_fill = int(55 * (1.0 - prog))
-            rad = int(10 + prog * 28)
-            base_c = CHESTNUT if rip.hit else INK_FAINT
-            if rip.color[0] > 200 and rip.color[1] < 110:
-                base_c = ROSE
-            elif rip.color[1] > 180:
-                base_c = EMERALD
-            draw.ellipse(
-                (rip.x - rad, rip.y - rad, rip.x + rad, rip.y + rad),
-                fill=(base_c[0], base_c[1], base_c[2], alpha_fill),
-                outline=(base_c[0], base_c[1], base_c[2], alpha_outer),
-                width=2,
-            )
+            if prog is not None:
+                active_ripples.append((rip, prog))
+        if active_ripples:
+            rip_draw = ImageDraw.Draw(im, "RGBA")
+            for rip, prog in active_ripples:
+                alpha_outer = int(170 * (1.0 - prog))
+                alpha_fill = int(55 * (1.0 - prog))
+                rad = int(10 + prog * 28)
+                base_c = CHESTNUT if rip.hit else INK_FAINT
+                if rip.color[0] > 200 and rip.color[1] < 110:
+                    base_c = ROSE
+                elif rip.color[1] > 180:
+                    base_c = EMERALD
+                rip_draw.ellipse(
+                    (rip.x - rad, rip.y - rad, rip.x + rad, rip.y + rad),
+                    fill=(base_c[0], base_c[1], base_c[2], alpha_fill),
+                    outline=(base_c[0], base_c[1], base_c[2], alpha_outer),
+                    width=2,
+                )
 
         return im
 
@@ -781,11 +792,9 @@ class ModernRenderer:
         draw.line((598, 210, 603, 214, 598, 218), fill=pill_fg, width=2)
 
     def _render_voice_modal(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState, now: float) -> None:
-        """渲染主页完整语音播报居中弹窗（暗色半透明遮罩 + 暖白圆角卡片 + 自动折行全文）。"""
-        # 半透明暗色全屏遮罩
-        draw.rectangle((0, 0, SCREEN_W, SCREEN_H), fill=(24, 21, 18, 168))
+        """渲染主页完整语音播报居中弹窗（暖白圆角卡片 + 自动折行全文；外层遮罩由 render 局部绘制）。"""
         mx1, my1, mx2, my2 = 44, 72, 596, 412
-        _draw_shadow_card(draw, (mx1, my1, mx2, my2), radius=22, fill=SURFACE, outline=EMERALD, outline_w=2, shadow=True)
+        _draw_shadow_card(draw, (mx1, my1, mx2, my2), radius=22, fill=SURFACE, outline=EMERALD, outline_w=2, shadow=False)
 
         # 弹窗标题栏
         _draw_voice_waves(draw, mx1 + 24, my1 + 31, active=(state.voice_state == "online"), t=now, color=EMERALD)
@@ -874,9 +883,13 @@ class ModernRenderer:
                 canvas = Image.new("RGB", (vw, vh), INK)
                 canvas.paste(cam_resized, ((vw - nw) // 2, (vh - nh) // 2))
                 cam_im = canvas
-            # 圆角蒙版裁切相机画面，瞬间提升高级感
-            mask = Image.new("L", (vw, vh), 0)
-            ImageDraw.Draw(mask).rounded_rectangle((0, 0, vw, vh), radius=16, fill=255)
+            # 复用缓存圆角蒙版裁切相机画面，避免每帧分配/栅格化 400x300 蒙版
+            mkey = (vw, vh, 16)
+            mask = self._mask_cache.get(mkey)
+            if mask is None:
+                mask = Image.new("L", (vw, vh), 0)
+                ImageDraw.Draw(mask).rounded_rectangle((0, 0, vw, vh), radius=16, fill=255)
+                self._mask_cache[mkey] = mask
             im.paste(cam_im, (x1, y1), mask)
             draw.rounded_rectangle(box, radius=16, outline=border_color, width=3)
         else:

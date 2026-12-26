@@ -56,7 +56,7 @@ O5_VOICE_DEFAULT = "builtin:ref_minicpm_signature_fix.wav"
 # O5 外放期板载麦克风模拟增益降为 36 防止麦削顶（退出 O5 / 进入闭店录店长原声时自动还原满档 54）
 O5_MIC_ANA_GAIN_ACTIVE = 36
 O5_MIC_ANA_GAIN_DEFAULT = 54
-O5_OUTPUT_VOLUME = 40
+O5_OUTPUT_VOLUME = 32
 
 
 def set_mic_analog_gain(gain: int, *, card: int = 0, runner=None) -> bool:
@@ -172,11 +172,31 @@ def ensure_persistent_db(db_path: Path) -> Path:
     try:
         jobs.ensure_schema(conn)
         chestnut_ops.ensure_schema(conn)
+        # 启用 SQLite WAL 并发读写模式 + 高频查询二级索引，避免网页/语音/主循环锁竞争
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except Exception:
+            pass
     finally:
         conn.close()
     with receipt_flow.use_db(target):
         c = legacy_db.conn()
-        c.close()
+        try:
+            for ddl in (
+                "CREATE INDEX IF NOT EXISTS idx_ledger_date_rev ON ledger(date, needs_review)",
+                "CREATE INDEX IF NOT EXISTS idx_attendance_date_dir ON attendance(date, direction)",
+                "CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts(ts)",
+                "CREATE INDEX IF NOT EXISTS idx_stall_drafts_state ON stall_drafts(state, expires_at)",
+                "CREATE INDEX IF NOT EXISTS idx_stall_stock_var ON stall_stock_ledger(variety_name, grade, base_unit)",
+            ):
+                try:
+                    c.execute(ddl)
+                except Exception:
+                    pass
+            c.commit()
+        finally:
+            c.close()
     return target
 
 
@@ -1761,7 +1781,7 @@ def run_app(
                 fill_light.set_active(False)
             gesture_guard.reset_cooldown(time.monotonic())
 
-        def _navigate_to_page(target: str) -> None:
+        def _navigate_to_page(target: str, *, async_face: bool = False) -> None:
             prev = state.page
             if prev == target:
                 return
@@ -1774,7 +1794,7 @@ def run_app(
                 state.attendance_matched_staff_id = None
                 state.attendance_matched_score = 0.0
                 _on_leave_attendance()
-            if target == "attendance":
+            if target == "attendance" and not async_face:
                 _on_enter_attendance()
             elif target == "web":
                 state.web_status = web_ctrl.status()
@@ -1879,23 +1899,37 @@ def run_app(
                         "reason": "face_engine_unavailable",
                         "answer": "当前设备端侧人脸引擎不可用，无法进行人脸核验。",
                     }
-                patrol_voice_verify_in_progress[0] = True
-                try:
-                    _open_face_rec_safe()
-                    if not state.enrolled_staff_ids:
-                        state.cancel_patrol_face_verify()
-                        return {
-                            "ok": False,
-                            "verified": False,
-                            "patrol_active": True,
-                            "reason": "no_enrolled_faces",
-                            "answer": "当前尚未录入任何员工人脸，无法通过人脸验证关闭闭店值守，请先在实时打卡中录入员工人脸。",
-                        }
+                if not state.has_any_enrolled_faces():
+                    state.cancel_patrol_face_verify()
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "patrol_active": True,
+                        "reason": "no_enrolled_faces",
+                        "answer": "当前尚未录入任何员工人脸，请先在实时打卡中录入员工人脸。",
+                    }
+                # 非阻塞秒回（<20ms）：若刷脸取景窗尚未打开，先瞬时拉起取景框并立即回复 O5，
+                # 避免同步阻塞 2.2s 导致 O5 抢答出错；主循环下一帧异步加载 NPU，本人入画连续 2 帧自动解除！
+                if not state.patrol_verify_active:
                     state.start_patrol_face_verify(
                         duration=20.0,
                         msg="语音请求关闭闭店值守 · 请已录入员工正对镜头验证",
+                        trigger_cb=False,
                     )
-                    _wait_fresh_face_frame(max_wait=2.2, require_face=True)
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "patrol_active": True,
+                        "reason": "verify_started",
+                        "verify_open": True,
+                        "answer": "请正对镜头验证员工人脸，识别通过后将自动关闭闭店值守。",
+                    }
+
+                patrol_voice_verify_in_progress[0] = True
+                try:
+                    # 刷脸窗已打开时，仅在帧过旧时短暂等待 ≤0.6s，立即用实时人脸帧核验
+                    if (time.monotonic() - state.attendance_face_updated_at) > 1.2:
+                        _wait_fresh_face_frame(max_wait=0.6, require_face=True)
                     with state._lock:
                         faces_snap = list(state.attendance_faces)
                         enrolled_snap = set(state.enrolled_staff_ids)
@@ -1914,7 +1948,7 @@ def run_app(
                             "staff_id": sid,
                             "staff_name": res["staff_name"],
                             "confidence": conf,
-                            "answer": f"员工人脸验证通过，识别为{res['staff_name']}，相似度百分之{pct}，已关闭闭店值守并返回主页。",
+                            "answer": f"人脸验证通过，{res['staff_name']}相似度百分之{pct}，已关闭闭店值守。",
                         }
                     if verdict["reason"] == "face_unregistered":
                         face_id.record_patrol_disarm_audit(
@@ -1934,7 +1968,7 @@ def run_app(
                             "verified": False,
                             "patrol_active": True,
                             "reason": "face_unregistered",
-                            "answer": "验证未通过，镜头前不是已录入员工人脸，拒绝关闭闭店值守。请由已录入员工正对镜头验证。",
+                            "answer": "未识别到已录入员工人脸，拒绝关闭闭店值守，请本人正对镜头。",
                         }
                     if verdict["reason"] == "multiple_faces":
                         state.patrol_verify_msg = str(verdict["detail"])
@@ -1944,7 +1978,7 @@ def run_app(
                             "patrol_active": True,
                             "reason": "multiple_faces",
                             "verify_open": True,
-                            "answer": "镜头前检测到多张人脸，请仅由一位已录入员工正对镜头验证。",
+                            "answer": "检测到多张人脸，请仅由一位员工正对镜头验证。",
                         }
                     state.patrol_verify_msg = "请已录入员工正对镜头，识别通过后自动解除"
                     return {
@@ -1953,7 +1987,7 @@ def run_app(
                         "patrol_active": True,
                         "reason": "no_face",
                         "verify_open": True,
-                        "answer": "已打开员工人脸验证画面，请正对镜头，识别通过后将自动关闭闭店值守。",
+                        "answer": "尚未检测到人脸，请正对镜头，识别通过后将自动解除。",
                     }
                 finally:
                     patrol_voice_verify_in_progress[0] = False
@@ -1970,20 +2004,27 @@ def run_app(
                 return {
                     "ok": False,
                     "error": "patrol_armed",
-                    "answer": "当前处于闭店值守状态，请先通过员工人脸验证关闭闭店值守后再打卡。",
+                    "answer": "当前处于闭店值守，请先刷员工脸关闭闭店值守后再打卡。",
                 }
             sim_m = args.get("sim_mode")
             if sim_m in ("real", "sim_in", "sim_out"):
                 state.attendance_sim_mode = sim_m
-            _navigate_to_page("attendance")
-            _wait_fresh_face_frame(max_wait=1.8, require_face=True)
+            d_raw = str(args.get("direction") or "").strip().lower()
+            act_hint = "确认签退" if d_raw in ("out", "sign_out", "clock_out", "签退", "下班") else "确认签到"
+            if state.page != "attendance":
+                # 瞬时切页并由主循环异步拉起 NPU 人脸识别，避免阻塞 O5 导致抢答
+                _navigate_to_page("attendance", async_face=True)
+                return {
+                    "ok": True,
+                    "page": "attendance",
+                    "matched_staff_id": None,
+                    "answer": f"已打开人脸打卡，请正对镜头，识别到本人后说「{act_hint}」。",
+                }
             with state._lock:
                 mid = state.attendance_matched_staff_id
                 mscore = state.attendance_matched_score
                 p_cnt = state.attendance_person_count
                 has_enr = bool(state.enrolled_staff_ids)
-            d_raw = str(args.get("direction") or "").strip().lower()
-            act_hint = "确认签退" if d_raw in ("out", "sign_out", "clock_out", "签退", "下班") else "确认签到"
             if mid:
                 sname = state.staff_name_by_id(mid)
                 pct = int(round(mscore * 100))
@@ -1993,20 +2034,20 @@ def run_app(
                     "matched_staff_id": mid,
                     "matched_staff_name": sname,
                     "confidence": round(mscore, 3),
-                    "answer": f"已打开人脸打卡，识别到{sname}，相似度百分之{pct}，请说「{act_hint}」完成打卡。",
+                    "answer": f"已识别到{sname}，相似度百分之{pct}，请说「{act_hint}」完成打卡。",
                 }
             if has_enr and p_cnt == 1:
                 return {
                     "ok": True,
                     "page": "attendance",
                     "matched_staff_id": None,
-                    "answer": "已打开人脸打卡，当前镜头前为未录入人脸，禁止代打卡，请本人正对镜头或先在屏幕顶栏录入人脸。",
+                    "answer": "镜头前为未录入人脸，禁止代打卡，请本人正对镜头。",
                 }
             return {
                 "ok": True,
                 "page": "attendance",
                 "matched_staff_id": None,
-                "answer": f"已打开人脸打卡界面，请单人正对镜头识别人脸，识别通过后说「{act_hint}」。",
+                "answer": f"请单人正对镜头识别人脸，识别通过后说「{act_hint}」。",
             }
 
         def _hook_confirm_attendance(args: dict) -> dict:
@@ -2014,7 +2055,7 @@ def run_app(
                 return {
                     "ok": False,
                     "error": "patrol_armed",
-                    "answer": "当前处于闭店值守状态，请先通过员工人脸验证关闭闭店值守后再打卡。",
+                    "answer": "当前处于闭店值守，请先刷员工脸关闭闭店值守后再打卡。",
                 }
             d_raw = str(args.get("direction") or "in").strip().lower()
             direction = "out" if d_raw in ("out", "sign_out", "clock_out", "签退", "下班") else "in"
@@ -2023,10 +2064,10 @@ def run_app(
             if sim_m in ("real", "sim_in", "sim_out"):
                 state.attendance_sim_mode = sim_m
             if state.page != "attendance":
-                _navigate_to_page("attendance")
-                _wait_fresh_face_frame(max_wait=2.2, require_face=True)
-            elif (time.monotonic() - state.attendance_face_updated_at) > 0.8:
-                _wait_fresh_face_frame(max_wait=1.2, require_face=True)
+                _navigate_to_page("attendance", async_face=True)
+                _wait_fresh_face_frame(max_wait=1.4, require_face=True)
+            elif (time.monotonic() - state.attendance_face_updated_at) > 1.5:
+                _wait_fresh_face_frame(max_wait=0.8, require_face=True)
             out = state.execute_attendance_punch(direction=direction, via="voice")
             res = out["result"]
             staff = out["staff"]
@@ -2171,6 +2212,7 @@ def run_app(
         last_metrics_at = time.monotonic()
         last_imu_at = 0.0
         last_render_at = 0.0
+        last_render_key: Optional[tuple] = None
         low_bat_warned = False
         while state.running and not stop_event.is_set():
             # 1. 读取触屏与机身实体按键，即时处理声光反馈
@@ -2183,10 +2225,10 @@ def run_app(
                     state.handle_physical_key(kev)
                     had_input = True
 
-            # 2. 按需刷新数据库指标、网页连接状态与板载电量（每秒一次，电量内部 10s 缓存）
+            # 2. 按需刷新数据库指标（仅文件变更时查询，空闲 0.03ms 跳过）、网页连接状态与板载电量
             now = time.monotonic()
             if now - last_metrics_at >= 1.0:
-                state.refresh_metrics()
+                state.refresh_metrics(force=False)
                 if web_ctrl is not None:
                     state.web_status = web_ctrl.status()
                 if battery_mon is not None:
@@ -2377,27 +2419,44 @@ def run_app(
                 state.disarm_patrol_verified(staff_id=sid_d, confidence=conf_d, via="face_auto")
                 audio.play("confirm")
 
-            # 4. 智能自适应帧率渲染并推屏（动效/取景/触控 25~40FPS；纯静止待唤醒页降为 ~3FPS，释放整颗 CPU 给离线唤醒）
+            # 4. 脏检查 + 自适应帧率推屏（静止页零重绘 CPU < 2%；动效/取景走原生 RGB 高帧率流畅渲染）
             now_r = time.monotonic()
+            ripples_active = state.prune_expired_ripples(now_r)
+            marquee_active = (
+                state.page == "home"
+                and not state.voice_modal_open
+                and now_r < state.voice_highlight_until
+                and len(state.voice_ticker) > 24
+            )
             has_anim = (
                 need_preview
                 or had_input
-                or bool(state.ripples)
+                or ripples_active
+                or marquee_active
                 or now_r < state.pressed_until
-                or now_r < state.voice_highlight_until
-                or now_r < state.toast_until
                 or state.voice_state in ("online", "starting")
                 or state.receipt_busy
                 or state.boss_voice_busy
             )
-            min_render_interval = (0.025 if need_preview else 0.05) if has_anim else 0.35
-            if (now_r - last_render_at) >= min_render_interval:
-                frame_img = render_frame(
-                    state, image, camera_frame=cam_frame, yolo_boxes=yolo_boxes, mirror_buf=mirror_buf
-                )
-                disp.show(frame_img)
-                last_render_at = now_r
-            time.sleep(0.025)
+            if has_anim:
+                min_render_interval = 0.025 if need_preview else 0.06
+                if (now_r - last_render_at) >= min_render_interval:
+                    frame_img = render_frame(
+                        state, image, camera_frame=cam_frame, yolo_boxes=yolo_boxes, mirror_buf=mirror_buf
+                    )
+                    disp.show(frame_img)
+                    last_render_at = now_r
+                    last_render_key = None
+            else:
+                rkey = state.visual_state_key(now_r)
+                if rkey != last_render_key:
+                    frame_img = render_frame(
+                        state, image, camera_frame=cam_frame, yolo_boxes=yolo_boxes, mirror_buf=mirror_buf
+                    )
+                    disp.show(frame_img)
+                    last_render_at = now_r
+                    last_render_key = rkey
+            time.sleep(0.02 if need_preview else (0.025 if has_anim else 0.04))
 
         return 0
     finally:

@@ -316,6 +316,32 @@ class WakeWordTests(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2)
 
+    def test_adaptive_voice_gate_and_rotating_log(self):
+        # 1. 安静房间底噪 ~0.017：旧逻辑会永久锁死在 0.002，新自适应门限在 0.5s 标定后安静期全跳过、开口即触发
+        gate = wake_word.AdaptiveVoiceGate()
+        for _ in range(12):
+            v, _ = gate.update(0.017)
+        self.assertFalse(v)
+        self.assertGreater(gate.floor, 0.014)
+        self.assertGreater(gate.threshold, 0.025)
+
+        # 正常人声开口（0.065 RMS）立即放行
+        voiced, _ = gate.update(0.065)
+        self.assertTrue(voiced)
+
+        # 环境底噪抬升到 0.032（市场嘈杂背景）也能逐步自适应，绝不锁死
+        for _ in range(80):
+            v_bg, _ = gate.update(0.032)
+        self.assertFalse(v_bg)
+        self.assertTrue(gate.update(0.095)[0])
+
+        # 2. 日志轮转严格封顶，不撑爆内存盘 /tmp
+        log_f = self.root / "wake_rot.log"
+        for i in range(40):
+            wake_word._append_rotating_log(log_f, f"line-{i} " + ("x" * 120), max_bytes=1024, keep_bytes=384)
+        self.assertLessEqual(log_f.stat().st_size, 1400)
+        self.assertIn("line-39", log_f.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

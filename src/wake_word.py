@@ -730,6 +730,8 @@ class WakeWordController:
                     pass
             cmd = self._worker_cmd_builder(cfg) if self._worker_cmd_builder else self._default_cmd(cfg)
             env = os.environ.copy()
+            env["OMP_NUM_THREADS"] = "1"
+            env["OPENBLAS_NUM_THREADS"] = "1"
             root_dir = str(Path(__file__).resolve().parents[1])
             prev_pp = env.get("PYTHONPATH", "")
             env["PYTHONPATH"] = f"{root_dir}:{prev_pp}" if prev_pp else root_dir
@@ -920,6 +922,62 @@ def _read_exact(stream, n: int) -> bytes:
     return bytes(buf)
 
 
+class AdaptiveVoiceGate:
+    """自适应环境底噪门限（防高底噪锁死、安静期零解码降 CPU、开口即触发零截头）。"""
+
+    def __init__(
+        self,
+        *,
+        init_floor: float = 0.012,
+        min_thresh: float = 0.008,
+        mult: float = 1.65,
+        margin: float = 0.0045,
+        warmup_chunks: int = 5,
+    ) -> None:
+        self.floor = float(init_floor)
+        self.min_thresh = float(min_thresh)
+        self.mult = float(mult)
+        self.margin = float(margin)
+        self._warmup_left = int(warmup_chunks)
+        self._warmup_vals: list[float] = []
+
+    @property
+    def threshold(self) -> float:
+        return max(self.min_thresh, self.floor * self.mult + self.margin)
+
+    def update(self, rms: float) -> tuple[bool, float]:
+        r = max(1e-6, float(rms))
+        if self._warmup_left > 0:
+            self._warmup_vals.append(r)
+            self._warmup_left -= 1
+            self.floor = max(0.002, min(0.06, min(self._warmup_vals)))
+            th = self.threshold
+            return (r > th), th
+        th = self.threshold
+        is_voice = r > th
+        # 低底噪快降、稳态背景声慢升，绝不因初始底噪过低而永久锁死在“全程有声”
+        if r <= self.floor:
+            self.floor = self.floor * 0.85 + r * 0.15
+        elif r < max(0.06, self.floor * 2.5):
+            self.floor = self.floor * 0.96 + min(r, 0.06) * 0.04
+        return is_voice, th
+
+
+def _append_rotating_log(log_path: Path, msg: str, *, max_bytes: int = 131072, keep_bytes: int = 32768) -> None:
+    """写入带大小上限轮转的唤醒日志，避免长时间值守写爆内存盘 /tmp。"""
+    try:
+        if log_path.is_file() and log_path.stat().st_size > max_bytes:
+            tail = log_path.read_bytes()[-keep_bytes:]
+            nl = tail.find(b"\n")
+            if nl >= 0:
+                tail = tail[nl + 1 :]
+            log_path.write_bytes(tail)
+        with log_path.open("a", encoding="utf-8") as fp:
+            fp.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
 def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: str = "plughw:0,0") -> int:
     """首选引擎：sherpa-onnx 3.3M 中文 Zipformer KWS + maix.audio.Recorder(16kHz mono) 纯正音频流 + 50ms 热常驻。
 
@@ -939,11 +997,7 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
     log_path = Path("/tmp/wake_worker.log")
 
     def _wlog(msg: str) -> None:
-        try:
-            with log_path.open("a", encoding="utf-8") as fp:
-                fp.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
-        except OSError:
-            pass
+        _append_rotating_log(log_path, msg)
 
     valid_tokens = {
         ln.split()[0]
@@ -1018,7 +1072,7 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
             encoder=files["encoder"],
             decoder=files["decoder"],
             joiner=files["joiner"],
-            num_threads=2,
+            num_threads=1,
             sample_rate=16000,
             feature_dim=80,
             keywords_file=str(kw_tmp),
@@ -1027,7 +1081,8 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
             provider="cpu",
         )
         stream = spotter.create_stream()
-        _wlog(f"loaded sherpa-onnx in {time.monotonic()-t_ld:.2f}s lines={len(kw_lines)} (maix.audio hot-resident)")
+        use_ndarray_feed = [True]
+        _wlog(f"loaded sherpa-onnx in {time.monotonic()-t_ld:.2f}s lines={len(kw_lines)} (maix.audio hot-resident, 1-thread)")
         print(
             json.dumps({"event": "ready", "engine": "sherpa-onnx", "count": len(kw_lines)}, ensure_ascii=False),
             flush=True,
@@ -1050,14 +1105,21 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
                 pre_roll: collections.deque[np.ndarray] = collections.deque(maxlen=6)
                 active_tail = 0
                 was_active = False
-                noise_floor = 0.0020
+                vad = AdaptiveVoiceGate()
                 last_stat_at = time.monotonic()
                 max_rms_win = 0.0
                 max_pk_win = 0.0
                 dec_chunks = 0
 
                 def _feed_and_check(wave_f32: np.ndarray) -> Optional[str]:
-                    stream.accept_waveform(16000, wave_f32.tolist())
+                    if use_ndarray_feed[0]:
+                        try:
+                            stream.accept_waveform(16000, wave_f32)
+                        except TypeError:
+                            use_ndarray_feed[0] = False
+                            stream.accept_waveform(16000, wave_f32.tolist())
+                    else:
+                        stream.accept_waveform(16000, wave_f32.tolist())
                     while spotter.is_ready(stream):
                         spotter.decode_stream(stream)
                         r = spotter.get_result(stream).strip()
@@ -1071,7 +1133,7 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
                         time.sleep(0.02)
                         continue
                     usable = len(raw) - (len(raw) % 2)
-                    samples = np.frombuffer(raw[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+                    samples = np.frombuffer(raw[:usable], dtype=np.int16).astype(np.float32) * (1.0 / 32768.0)
                     rms = float(np.sqrt(np.mean(samples * samples))) + 1e-6
                     pk = float(np.max(np.abs(samples)))
                     if rms > max_rms_win:
@@ -1079,10 +1141,7 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
                     if pk > max_pk_win:
                         max_pk_win = pk
 
-                    thresh = max(0.0040, noise_floor * 2.0)
-                    is_voice = rms > thresh
-                    if not is_voice:
-                        noise_floor = noise_floor * 0.96 + min(rms, 0.02) * 0.04
+                    is_voice, _th = vad.update(rms)
 
                     hit_tag: Optional[str] = None
                     if is_voice:
@@ -1109,8 +1168,11 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
                             pre_roll.append(samples)
 
                     now_t = time.monotonic()
-                    if now_t - last_stat_at >= 5.0:
-                        _wlog(f"stat max_rms={max_rms_win:.4f} max_pk={max_pk_win:.3f} floor={noise_floor:.4f} dec_chunks={dec_chunks}")
+                    if now_t - last_stat_at >= 60.0:
+                        _wlog(
+                            f"stat max_rms={max_rms_win:.4f} max_pk={max_pk_win:.3f} "
+                            f"floor={vad.floor:.4f} th={vad.threshold:.4f} dec_chunks={dec_chunks}"
+                        )
                         max_rms_win = 0.0
                         max_pk_win = 0.0
                         dec_chunks = 0

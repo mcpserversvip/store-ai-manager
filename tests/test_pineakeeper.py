@@ -465,7 +465,7 @@ class PineaKeeperTests(unittest.TestCase):
         self.assertEqual(cfg["foreground"]["voice"], "builtin:ref_minicpm_signature_fix.wav")
         self.assertIn("不要重复调用工具", cfg["foreground"]["taskPrompt"])
         self.assertTrue(cfg["audio"]["echoCancel"])
-        self.assertEqual(cfg["audio"]["outputVolume"], 40)
+        self.assertEqual(cfg["audio"]["outputVolume"], 32)
         self.assertEqual(cfg["audio"]["inputVolume"], 85)
         self.assertFalse(cfg["audio"]["nearAgc"])
         self.assertTrue(cfg["audio"]["micGateWhilePlaying"])
@@ -901,6 +901,37 @@ class PineaKeeperTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2)
+
+    def test_perf_wal_db_skip_ripple_prune_and_visual_dirty_key(self):
+        import sqlite3
+
+        # 1. WAL 模式与高频索引生效
+        with sqlite3.connect(self.db_path) as c:
+            jm = c.execute("PRAGMA journal_mode").fetchone()[0].lower()
+            idxs = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+        self.assertEqual(jm, "wal")
+        self.assertIn("idx_ledger_date_rev", idxs)
+        self.assertIn("idx_attendance_date_dir", idxs)
+
+        # 2. 无 DB 写入时 refresh_metrics(force=False) 跳过 SQLite 查询，写入后自动感知变化
+        self.state.refresh_metrics(force=True)
+        rev0 = self.state._metrics_rev
+        self.state.refresh_metrics(force=False)
+        self.assertEqual(self.state._metrics_rev, rev0)
+
+        # 3. 过期水波纹自动清理，不会让静止页永远卡在高帧率
+        self.state.tap(5, 5)
+        self.assertTrue(self.state.prune_expired_ripples(self.clock()))
+        self.clock.advance(1.0)
+        self.assertFalse(self.state.prune_expired_ripples(self.clock()))
+
+        # 4. 静止页 visual_state_key 保持稳定，任一可见态变化立即触发脏标记
+        k1 = self.state.visual_state_key(self.clock())
+        k2 = self.state.visual_state_key(self.clock())
+        self.assertEqual(k1, k2)
+        self.state.voice_state = "standby"
+        k3 = self.state.visual_state_key(self.clock())
+        self.assertNotEqual(k1, k3)
 
 
 if __name__ == "__main__":
