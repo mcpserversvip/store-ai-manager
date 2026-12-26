@@ -414,6 +414,8 @@ class PineaKeeperTests(unittest.TestCase):
     def test_modern_renderer_all_pages_rgb888(self):
         from board import pineakeeper_render
 
+        from board import pineakeeper_render
+
         renderer = pineakeeper_render.ModernRenderer()
         self.state.voice_state = "online"
         self.state.set_toast("测试灵动胶囊通知", pineakeeper_ui.C_GREEN, duration=5.0)
@@ -547,6 +549,8 @@ class PineaKeeperTests(unittest.TestCase):
         long_speech = "目前迁西板栗大标红袋还剩五百斤，冰板栗缺一百斤，勾七板栗小标黄袋缺一百五十斤，都需要尽快去冻库补货。"
         self.state.on_voice_event("/tools/query_store_stock", long_tool)
         self.state.on_voice_speech(long_speech)
+        from board import pineakeeper_render
+
         renderer = pineakeeper_render.ModernRenderer()
 
         # 滚动中帧渲染
@@ -555,7 +559,8 @@ class PineaKeeperTests(unittest.TestCase):
         self.assertEqual(im_scroll.size, (640, 480))
 
         # 点击语音条打开弹窗
-        open_res = self.state.tap(300, 214)
+        vx, vy = _btn_center(self.state, "open_voice_modal")
+        open_res = self.state.tap(vx, vy)
         self.assertEqual(open_res["event"], "voice_modal_opened")
         self.assertTrue(self.state.voice_modal_open)
         im_modal = renderer.render(self.state)
@@ -575,7 +580,8 @@ class PineaKeeperTests(unittest.TestCase):
 
         # 再次打开后点外部暗色遮罩空白处也可关闭
         self.clock.advance(0.5)
-        self.assertEqual(self.state.tap(300, 214)["event"], "voice_modal_opened")
+        vx2, vy2 = _btn_center(self.state, "open_voice_modal")
+        self.assertEqual(self.state.tap(vx2, vy2)["event"], "voice_modal_opened")
         self.clock.advance(0.5)
         bg_close = self.state.tap(10, 460)
         self.assertEqual(bg_close["event"], "voice_modal_closed")
@@ -1071,6 +1077,68 @@ class PineaKeeperTests(unittest.TestCase):
         self.clock.advance(0.5)
         self.assertEqual(self.state.tap(ahx, ahy)["page"], "home")
         self.assertEqual(self.state.page, "home")
+
+    def test_home_weather_refresh_jumps_to_location_when_unset_and_o5_tools(self):
+        # 1. 未设置门店位置时，首页点击天气刷新按钮自动跳到 location 位置设置页
+        self.state.page = "home"
+        self.assertFalse(self.state.weather.get("configured"))
+        rx, ry = _btn_center(self.state, "weather_refresh")
+        self.clock.advance(0.5)
+        res = self.state.tap(rx, ry)
+        self.assertEqual(res["event"], "nav")
+        self.assertEqual(res["page"], "location")
+        self.assertEqual(res["reason"], "location_unset")
+        self.assertEqual(self.state.page, "location")
+
+        from board import pineakeeper_render
+
+        renderer = pineakeeper_render.ModernRenderer()
+        self.assertEqual(renderer.render(self.state).size, (640, 480))
+
+        # 2. 在位置设置页点击第一个预置城市（迁西）保存门店位置
+        px, py = _btn_center(self.state, "loc_pick_0")
+        self.clock.advance(0.5)
+        pick = self.state.tap(px, py)
+        self.assertEqual(pick["event"], "location_selected")
+        self.assertEqual(pick["location"], "迁西")
+        self.assertTrue(self.state.weather["configured"])
+        self.assertEqual(self.state.weather["location"], "迁西")
+
+        # 3. 返回主页后点击天气刷新触发 weather_refresh 回调，不再跳位置页
+        hx, hy = _btn_center(self.state, "go_home")
+        self.clock.advance(0.5)
+        self.state.tap(hx, hy)
+        self.assertEqual(self.state.page, "home")
+
+        refreshed: list[str] = []
+        self.state.callbacks["weather_refresh"] = lambda: refreshed.append("go")
+        rx2, ry2 = _btn_center(self.state, "weather_refresh")
+        self.clock.advance(0.5)
+        res2 = self.state.tap(rx2, ry2)
+        self.assertEqual(res2["event"], "weather_refresh_requested")
+        self.assertEqual(refreshed, ["go"])
+        self.assertEqual(renderer.render(self.state).size, (640, 480))
+
+        # 4. O5 语音配置已注册 set_store_location 与 query_weather 两个新工具
+        fake_vendor = self.root / "vendor_wx"
+        fake_vendor.mkdir()
+        (fake_vendor / "config.example.json").write_text(
+            json.dumps({
+                "foreground": {"mode": "video"},
+                "foregroundMemory": {},
+                "background": {},
+                "video": {},
+                "audio": {},
+                "tools": {"custom": {"http": []}},
+            }),
+            encoding="utf-8",
+        )
+        cfg = pineakeeper.build_headless_o5_config(port=8001, vendor_dir=fake_vendor)
+        names = {t["name"] for t in cfg["tools"]["custom"]["http"]}
+        self.assertIn("set_store_location", names)
+        self.assertIn("query_weather", names)
+        self.assertIn("query_weather", cfg["foreground"]["taskPrompt"])
+        self.assertIn("set_store_location", cfg["foreground"]["taskPrompt"])
 
 
 if __name__ == "__main__":

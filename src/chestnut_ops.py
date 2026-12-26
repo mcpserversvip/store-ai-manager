@@ -123,6 +123,9 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(stall_drafts)").fetchall()}
     if "ocr_score" not in cols:
         conn.execute("ALTER TABLE stall_drafts ADD COLUMN ocr_score REAL")
+    lcols = {r[1] for r in conn.execute("PRAGMA table_info(stall_stock_ledger)").fetchall()}
+    if "weather_summary" not in lcols:
+        conn.execute("ALTER TABLE stall_stock_ledger ADD COLUMN weather_summary TEXT NOT NULL DEFAULT ''")
 
 
 def _open_conn(db_path: Path) -> sqlite3.Connection:
@@ -565,6 +568,16 @@ def confirm_draft(
                        )"""
                 )
 
+            # 读取门店当日已缓存天气标签，随销售入账一并记录便于后续按天气复盘销量
+            weather_tag = ""
+            if row["kind"] == "sale":
+                try:
+                    from src import weather_store
+
+                    weather_tag = weather_store.current_sales_weather_tag(db_path, biz_date=row["biz_date"])
+                except Exception:
+                    weather_tag = ""
+
             for ln in lines:
                 grade = ln["grade"] or ""
                 bag_color = ln["bag_color"] or ""
@@ -577,13 +590,14 @@ def confirm_draft(
                 conn.execute(
                     """INSERT INTO stall_stock_ledger
                        (draft_id, line_no, biz_date, kind, variety_name, grade, bag_color,
-                        delta_base_qty, base_unit, pack_desc, amount_cents, customer, confirmed_by, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        delta_base_qty, base_unit, pack_desc, amount_cents, customer,
+                        confirmed_by, weather_summary, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         int(draft_id), int(ln["line_no"]), row["biz_date"], row["kind"],
                         ln["variety_name"], grade, bag_color, delta, ln["base_unit"], pack_desc,
                         int(ln["amount_cents"]), row["customer"], confirmed_by,
-                        now.isoformat(timespec="seconds"),
+                        weather_tag, now.isoformat(timespec="seconds"),
                     ),
                 )
 
@@ -634,6 +648,7 @@ def confirm_draft(
                                 "bag_color": bag_color or None,
                                 "pack_desc": pack_desc,
                                 "confirmed_by": confirmed_by,
+                                "weather": weather_tag or None,
                             },
                             ensure_ascii=False,
                         )
@@ -664,6 +679,7 @@ def confirm_draft(
         "ok": True,
         "idempotent": False,
         "draft": draft,
+        "weather_summary": weather_tag,
         "shortages": shortages,
         "stock_items": stock_after["items"],
     }

@@ -4,6 +4,8 @@
 *.pem
 feishu.json
 wake_word.json
+store_profile.json
+system_events.log
 faces.bin
 boss_voice_ref.wav
 tts_cache/

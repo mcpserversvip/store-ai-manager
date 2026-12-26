@@ -43,7 +43,7 @@ from board.pineakeeper_ui import (
     record_system_event,
 )
 from board.pineakeeper_web import DEFAULT_WEB_PORT, WebConsoleController
-from src import board_hw, chestnut_ops, face_id, feishu_notify, imu_guard, offline_tts, wake_word
+from src import board_hw, chestnut_ops, face_id, feishu_notify, imu_guard, offline_tts, wake_word, weather_store
 from src import db as legacy_db
 from src import jobs, lab_tools, receipt_flow, work_db
 
@@ -106,7 +106,10 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "5. 只有店长明确说出确认（如「确认」「确认入账」「没问题记上」）后，才调用 confirm_draft 完成正式入账与库存更新；"
         "如果店长说「取消」「不对」「作废」，调用 cancel_draft。闲聊、询价、旁人插话绝不建草稿也不确认！"
         "【拍单】店长说拍手写单或打印单时调用 request_capture(kind='receipt')，告知屏幕已切入拍单框。"
-        "【网页工作台控制】店长说「打开网页」「开启网页服务」「关掉网页」「关闭网页服务」「查网页口令」时，调用 set_web_service(action='open'|'close'|'status')；开启后清晰播报6位口令与网址。"
+        "【门店位置与当地天气（严禁瞎编天气）】"
+        "1. 店长说「把门店位置设为XX」「我们店在XX」「门店在XX市/县」时，调用 set_store_location(location='XX') 保存门店位置并拉取当地天气；"
+        "2. 店长问「今天天气怎么样」「查一下天气」「外面冷不冷/下雨吗」且没指定外地城市时，必须调用 query_weather（不传 location 参数，默认查门店位置当地天气），绝不调用 web_search；若工具提示尚未设置门店位置，礼貌引导店长说出所在城市或在屏上设置。"
+        "【网页工作台控制】店长说「打开网页」「开启网页服务」「关掉网页」「关闭网页服务」「查网页口令」「换新口令」「刷新网页口令」时，调用 set_web_service(action='open'|'close'|'rotate'|'status')；开启或刷新后清晰播报6位一次性口令（3分钟有效）与网址。"
         "【闭店值守控制（关闭须刷脸）】店长说「打开闭店值守」「开启夜间值守」「进入闭店模式」时，调用 set_patrol_mode(action='open')；店长说「关闭闭店值守」「解除闭店值守」「退出闭店」「关掉值守」时，必须调用 set_patrol_mode(action='close') 触发端侧员工人脸识别验证，绝不可未经工具核验就口头答应关闭。"
         "【实时人脸连续打卡（YOLO/人脸主动检测＋多人流畅流程）】"
         "1. 员工说「打开实时签到/签退」「我要打卡」「打开人脸打卡」时，调用 open_attendance（仅用户明确说模拟签到/模拟签退时传 sim_mode='sim_in'|'sim_out'）；"
@@ -183,6 +186,7 @@ def ensure_persistent_db(db_path: Path) -> Path:
     try:
         jobs.ensure_schema(conn)
         chestnut_ops.ensure_schema(conn)
+        weather_store.ensure_schema(conn)
         # 启用 SQLite WAL 并发读写模式 + 高频查询二级索引，避免网页/语音/主循环锁竞争
         try:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -379,17 +383,45 @@ def build_headless_o5_config(
         },
         {
             "name": "set_web_service",
-            "description": "开启、关闭或查询松果掌柜局域网网页工作台服务（开启后屏幕自动展示免密扫码二维码与6位登录口令）。",
+            "description": "开启、关闭、刷新一次性口令或查询松果掌柜局域网网页工作台服务（开启后屏幕自动展示免密扫码二维码与一次性3分钟6位登录口令）。",
             "url": f"{base_url}/tools/set_web_service",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "操作类型：open（打开网页服务）、close（关闭网页服务）或 status（查询状态）",
+                        "description": "操作类型：open（打开网页服务）、close（关闭网页服务）、rotate（刷新一次性6位口令）或 status（查询状态）",
                     },
                 },
                 "required": ["action"],
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "set_store_location",
+            "description": "设置门店所在城市或区县（如迁西、北京、杭州、成都），保存后以后查天气默认查门店当地，并立即获取当地天气。",
+            "url": f"{base_url}/tools/set_store_location",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {"type": "string", "description": "门店所在城市或区县名称，如迁西、北京、杭州"},
+                },
+                "required": ["location"],
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "query_weather",
+            "description": "查询天气信息。不传 location 时默认查询已设置的门店位置当地天气；传 refresh=true 时强制联网刷新。",
+            "url": f"{base_url}/tools/query_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {"type": "string", "description": "指定外地城市时填写；查本店/当地天气务必省略"},
+                    "refresh": {"type": "boolean", "description": "是否强制联网刷新当前天气，默认 false"},
+                },
             },
             "foreground": True,
             "background": False,
@@ -678,6 +710,8 @@ CHESTNUT_ROUTES = {
     "/tools/finish_attendance",
     "/tools/go_home",
     "/tools/sleep_voice",
+    "/tools/set_store_location",
+    "/tools/query_weather",
 }
 
 
@@ -835,6 +869,59 @@ def make_observable_lab_server(
                     date=args.get("date"),
                     days_ago=args.get("days_ago"),
                 )
+            if path == "/tools/set_store_location":
+                hook = (runtime_hooks or {}).get("set_store_location")
+                if hook is not None:
+                    return hook(args)
+                loc = str(args.get("location") or "").strip()
+                if not loc:
+                    return {"ok": False, "answer": "请告诉我门店所在的城市或区县名称。"}
+                prof = weather_store.save_store_location(db_target, loc)
+                try:
+                    wx = weather_store.refresh_store_weather(db_target)
+                    return {
+                        "ok": True,
+                        "profile": prof,
+                        "weather": wx,
+                        "answer": f"门店位置已设为{prof['display_name']}。{weather_store.format_voice_weather_answer(wx)}",
+                    }
+                except Exception:
+                    return {
+                        "ok": True,
+                        "profile": prof,
+                        "answer": f"门店位置已设为{prof['display_name']}，天气稍后自动更新。",
+                    }
+            if path == "/tools/query_weather":
+                hook = (runtime_hooks or {}).get("query_weather")
+                if hook is not None:
+                    return hook(args)
+                loc_over = str(args.get("location") or "").strip() or None
+                force_ref = bool(args.get("refresh", False))
+                if not loc_over:
+                    cur = weather_store.get_latest_weather(db_target)
+                    if not cur.get("configured"):
+                        return {
+                            "ok": False,
+                            "need_location": True,
+                            "answer": "还没有设置门店位置，请直接告诉我门店所在的城市，或者在首页点天气条去设置。",
+                        }
+                    if cur.get("has_weather") and not force_ref:
+                        return {
+                            "ok": True,
+                            "weather": cur,
+                            "cached": True,
+                            "answer": weather_store.format_voice_weather_answer(cur),
+                        }
+                try:
+                    wx = weather_store.refresh_store_weather(db_target, location_override=loc_over)
+                    return {
+                        "ok": True,
+                        "weather": wx,
+                        "cached": False,
+                        "answer": weather_store.format_voice_weather_answer(wx),
+                    }
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc), "answer": f"暂时查不到天气，请稍后再试。"}
             # /tools/query_store_stock
             return chestnut_ops.query_stock_summary(db_target, variety_query=args.get("variety"))
 
@@ -1331,6 +1418,10 @@ def run_app(
                 state.on_voice_event(route, ans or "已查询门店闭店值守状态")
             elif route == "/tools/send_feishu_report":
                 state.on_voice_event(route, ans or "已推送经营日报到飞书群")
+            elif route in ("/tools/set_store_location", "/tools/query_weather"):
+                state.refresh_weather_cache()
+                if ans:
+                    state.on_voice_event(route, ans)
             elif route in (
                 "/tools/set_web_service",
                 "/tools/set_patrol_mode",
@@ -1370,6 +1461,8 @@ def run_app(
                 _RENDERER.invalidate_catalog()
             if reason == "wake_config_updated":
                 _reload_wake_config()
+            if reason == "weather_updated":
+                state.refresh_weather_cache()
             state._reload_pending_receipts()
             state.refresh_metrics()
             if reason in ("web_confirm", "web_cancel", "demo_reset"):
@@ -1381,6 +1474,7 @@ def run_app(
                 "web_cancel": "网页端已取消待核草稿",
                 "catalog_updated": "网页端已更新板栗品种词典",
                 "wake_config_updated": "网页端已更新离线唤醒词配置",
+                "weather_updated": "网页端已更新门店位置与当地天气",
                 "demo_reset": "网页端已清空演示数据",
             }
             state.set_toast(tip_map.get(reason, "网页端数据已同步"), C_BLUE, duration=2.6)
@@ -1479,6 +1573,64 @@ def run_app(
         state.callbacks["on_stop_patrol_verify"] = _close_face_rec_safe
         state.callbacks["face_enroll"] = _req_face_enroll
         state.callbacks["face_remove"] = _do_face_remove
+
+        weather_op_lock = threading.Lock()
+
+        def _refresh_weather_async(*, silent: bool = False) -> None:
+            def _job():
+                if not weather_op_lock.acquire(blocking=False):
+                    return
+                try:
+                    state.weather_busy = True
+                    wx = weather_store.refresh_store_weather(target_db)
+                    state.refresh_weather_cache()
+                    if not silent:
+                        state.set_toast(f"{wx['location']}天气已更新：{wx['summary']}", C_GREEN, duration=2.8)
+                        audio.play("confirm")
+                except Exception as exc:
+                    state.refresh_weather_cache()
+                    if not silent:
+                        state.set_toast(f"刷新天气失败：{str(exc)[:22]}", C_RED, duration=3.0)
+                        audio.play("error")
+                finally:
+                    state.weather_busy = False
+                    weather_op_lock.release()
+
+            threading.Thread(target=_job, name="pineakeeper-weather-refresh", daemon=True).start()
+
+        def _set_store_location_async(location_name: str) -> None:
+            def _job():
+                with weather_op_lock:
+                    try:
+                        state.weather_busy = True
+                        prof = weather_store.save_store_location(target_db, location_name)
+                        try:
+                            wx = weather_store.refresh_store_weather(target_db)
+                            state.refresh_weather_cache()
+                            state.set_toast(
+                                f"门店位置已设为「{prof['display_name']}」· {wx['summary']}",
+                                C_GREEN,
+                                duration=3.2,
+                            )
+                            audio.play("confirm")
+                        except Exception:
+                            state.refresh_weather_cache()
+                            state.set_toast(
+                                f"已保存位置「{prof['display_name']}」，天气稍后自动更新",
+                                C_AMBER,
+                                duration=3.0,
+                            )
+                    except Exception as exc:
+                        state.refresh_weather_cache()
+                        state.set_toast(f"保存位置失败：{str(exc)[:22]}", C_RED, duration=3.0)
+                        audio.play("error")
+                    finally:
+                        state.weather_busy = False
+
+            threading.Thread(target=_job, name="pineakeeper-location-set", daemon=True).start()
+
+        state.callbacks["weather_refresh"] = lambda: _refresh_weather_async(silent=False)
+        state.callbacks["set_store_location"] = _set_store_location_async
 
         web_ctrl = WebConsoleController(
             target_db,
@@ -1930,7 +2082,25 @@ def run_app(
                     "running": True,
                     "url": url,
                     "pin": pin,
-                    "answer": f"网页服务已开启，网址 {url}，6位口令 {pin}，屏幕已显示扫码二维码。",
+                    "pin_state": ws.get("pin_state", "active"),
+                    "pin_remaining_sec": ws.get("pin_remaining_sec", 180),
+                    "answer": f"网页服务已开启，网址 {url}，一次性6位口令 {pin}，3分钟内单次有效，屏幕已显示扫码二维码。",
+                }
+            if act in ("rotate", "refresh", "new", "换新口令", "刷新口令"):
+                if not web_ctrl.is_running():
+                    return {"ok": False, "running": False, "answer": "网页服务尚未开启，请先说打开网页服务。"}
+                ws = web_ctrl.rotate_credentials()
+                state.web_status = dict(ws)
+                pin = str(ws.get("pin") or "")
+                state.set_toast(f"语音已换新口令：{pin}（3分钟一次性）", C_AMBER, duration=3.5)
+                return {
+                    "ok": True,
+                    "running": True,
+                    "url": ws.get("url", ""),
+                    "pin": pin,
+                    "pin_state": ws.get("pin_state", "active"),
+                    "pin_remaining_sec": ws.get("pin_remaining_sec", 180),
+                    "answer": f"已为您生成新的6位一次性口令 {pin}，3分钟内单次有效，旧设备会话已注销。",
                 }
             if act in ("close", "stop", "off", "disable", "关闭", "关掉"):
                 ws = web_ctrl.stop()
@@ -1942,12 +2112,21 @@ def run_app(
             ws = web_ctrl.status()
             state.web_status = dict(ws)
             if ws.get("running"):
+                ps = ws.get("pin_state", "active")
+                if ps == "used":
+                    pin_desc = "当前口令已使用失效，请说刷新口令或在屏上点击换新口令"
+                elif ps == "expired":
+                    pin_desc = "当前口令已超过3分钟过期，请说刷新口令或在屏上点击换新口令"
+                else:
+                    pin_desc = f"一次性口令 {ws.get('pin', '')}，剩余 {ws.get('pin_remaining_sec', 0)} 秒有效"
                 return {
                     "ok": True,
                     "running": True,
                     "url": ws.get("url", ""),
                     "pin": ws.get("pin", ""),
-                    "answer": f"网页服务当前已开启，网址 {ws.get('url', '')}，口令 {ws.get('pin', '')}，在线 {ws.get('active_sessions', 0)} 台设备。",
+                    "pin_state": ps,
+                    "pin_remaining_sec": ws.get("pin_remaining_sec", 0),
+                    "answer": f"网页服务当前已开启，网址 {ws.get('url', '')}，{pin_desc}，在线 {ws.get('active_sessions', 0)} 台设备。",
                 }
             return {"ok": True, "running": False, "answer": "局域网网页服务当前处于关闭状态。"}
 
@@ -2481,6 +2660,67 @@ def run_app(
             state.set_toast("语音已返回松果掌柜主页", C_BLUE, duration=2.0)
             return {"ok": True, "page": "home", "answer": "已返回主页。"}
 
+        def _hook_set_store_location(args: dict) -> dict:
+            loc = str(args.get("location") or "").strip()
+            if not loc:
+                return {"ok": False, "answer": "请告诉我门店所在的城市或区县名称。"}
+            try:
+                prof = weather_store.save_store_location(target_db, loc)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc), "answer": f"设置门店位置失败：{exc}"}
+            try:
+                wx = weather_store.refresh_store_weather(target_db)
+                state.refresh_weather_cache()
+                state.set_toast(f"门店位置已设为「{prof['display_name']}」· {wx['summary']}", C_GREEN, duration=3.5)
+                return {
+                    "ok": True,
+                    "profile": prof,
+                    "weather": wx,
+                    "answer": f"门店位置已设为{prof['display_name']}。{weather_store.format_voice_weather_answer(wx)}",
+                }
+            except Exception:
+                state.refresh_weather_cache()
+                state.set_toast(f"门店位置已设为「{prof['display_name']}」", C_GREEN, duration=3.0)
+                return {
+                    "ok": True,
+                    "profile": prof,
+                    "answer": f"门店位置已设为{prof['display_name']}，当地天气稍后会自动更新。",
+                }
+
+        def _hook_query_weather(args: dict) -> dict:
+            loc_over = str(args.get("location") or "").strip() or None
+            force_ref = bool(args.get("refresh", False))
+            if not loc_over:
+                cur = weather_store.get_latest_weather(target_db)
+                if not cur.get("configured"):
+                    if state.page != "patrol":
+                        _navigate_to_page("location")
+                    state.set_toast("尚未设置门店位置，请点选或语音告诉松果所在城市", C_AMBER, duration=3.4)
+                    return {
+                        "ok": False,
+                        "need_location": True,
+                        "answer": "还没有设置门店位置，已为您打开位置设置页；您可以点选城市，或直接告诉我店在哪个城市。",
+                    }
+                if cur.get("has_weather") and not force_ref:
+                    return {
+                        "ok": True,
+                        "weather": cur,
+                        "cached": True,
+                        "answer": weather_store.format_voice_weather_answer(cur),
+                    }
+            try:
+                wx = weather_store.refresh_store_weather(target_db, location_override=loc_over)
+                if not loc_over:
+                    state.refresh_weather_cache()
+                return {
+                    "ok": True,
+                    "weather": wx,
+                    "cached": False,
+                    "answer": weather_store.format_voice_weather_answer(wx),
+                }
+            except Exception as exc:
+                return {"ok": False, "error": str(exc), "answer": "暂时拉取不到天气信息，请稍后再试。"}
+
         runtime_hooks.update(
             {
                 "set_web_service": _hook_set_web_service,
@@ -2490,6 +2730,8 @@ def run_app(
                 "confirm_attendance": _hook_confirm_attendance,
                 "finish_attendance": _hook_finish_attendance,
                 "go_home": _hook_go_home,
+                "set_store_location": _hook_set_store_location,
+                "query_weather": _hook_query_weather,
             }
         )
 
@@ -2562,6 +2804,31 @@ def run_app(
         threading.Thread(
             target=_prewarm_o5_voice_clips,
             name="pineakeeper-wake-ack-init",
+            daemon=True,
+        ).start()
+
+        # 早(05-10点)/中(11-16点)/晚(17-23点) 门店天气自动定时更新线程（各时段最多查 1 次，失败退避 10 分钟）
+        def _weather_auto_scheduler() -> None:
+            # 启动后稍等 2 秒避开首帧渲染与唤醒模型加载尖峰
+            if stop_event.wait(timeout=2.0):
+                return
+            next_retry_after = 0.0
+            while state.running and not stop_event.is_set():
+                now_m = time.monotonic()
+                if now_m >= next_retry_after:
+                    try:
+                        with weather_op_lock:
+                            wx = weather_store.maybe_auto_refresh_weather(target_db)
+                        if wx is not None:
+                            state.refresh_weather_cache()
+                    except Exception:
+                        next_retry_after = time.monotonic() + 600.0
+                if stop_event.wait(timeout=300.0):
+                    break
+
+        threading.Thread(
+            target=_weather_auto_scheduler,
+            name="pineakeeper-weather-sched",
             daemon=True,
         ).start()
 

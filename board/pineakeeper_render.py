@@ -90,6 +90,9 @@ BUTTON_THEMES = {
     "web_toggle": ("solid", EMERALD, EMERALD_SOFT, "globe"),
     "web_rotate": ("card", AMBER, AMBER_SOFT, "refresh"),
     "web_refresh": ("card", SKY, SKY_SOFT, "swap"),
+    "loc_next_page": ("card", SLATE, SLATE_SOFT, "swap"),
+    "loc_refresh_now": ("solid", SKY, SKY_SOFT, "refresh"),
+    "loc_open_web": ("card", AMBER, AMBER_SOFT, "globe"),
 }
 
 _FONT_CANDIDATES = (
@@ -341,6 +344,11 @@ def _draw_icon(draw: ImageDraw.ImageDraw, kind: str, cx: int, cy: int, color, si
         draw.arc((cx - 7, cy - 4, cx + 7, cy + 5), start=0, end=180, fill=color, width=2)
         draw.line((cx, cy + 5, cx, cy + 9), fill=color, width=2)
         draw.line((cx - 4, cy + 9, cx + 4, cy + 9), fill=color, width=2)
+    elif kind == "weather":
+        # 太阳+云朵极简天气矢量图标
+        draw.ellipse((cx - 7, cy - 7, cx + 1, cy + 1), fill=AMBER)
+        draw.rounded_rectangle((cx - 4, cy - 1, cx + 9, cy + 7), radius=4, fill=color)
+        draw.ellipse((cx - 2, cy - 5, cx + 6, cy + 3), fill=color)
 
 
 def _draw_battery_pill(draw: ImageDraw.ImageDraw, x: int, y: int, battery: dict, font) -> int:
@@ -420,10 +428,11 @@ class ModernRenderer:
         dy = 2 if pressed else 0
         box = (r.x, r.y + dy, r.x + r.w, r.y + r.h + dy)
 
-        # 主页语音条透明点击热区（不重绘底卡，仅按压时叠加轻高亮边框）
-        if btn.id == "open_voice_modal":
+        # 主页语音条 / 天气条透明点击热区（不重绘底卡，仅按压时叠加轻高亮边框）
+        if btn.id in ("open_voice_modal", "weather_refresh", "go_location"):
             if pressed:
-                draw.rounded_rectangle((r.x, r.y, r.x + r.w, r.y + r.h), radius=16, outline=EMERALD, width=2)
+                out_c = EMERALD if btn.id == "open_voice_modal" else SKY
+                draw.rounded_rectangle((r.x, r.y, r.x + r.w, r.y + r.h), radius=14, outline=out_c, width=2)
             return
 
         # 语音全文弹窗 / 闲置倒计时弹窗内按钮由弹窗渲染函数统一在最顶层绘制
@@ -537,7 +546,15 @@ class ModernRenderer:
             return
 
         # 其余功能按钮按主题渲染
-        style, accent, soft_bg, icon = BUTTON_THEMES.get(btn.id, ("card", CHESTNUT, CHESTNUT_SOFT, "check"))
+        if btn.id.startswith("loc_pick_"):
+            is_cur = (btn.sublabel == "当前门店")
+            style, accent, soft_bg, icon = (
+                ("solid", EMERALD, EMERALD_SOFT, "check")
+                if is_cur
+                else ("card", CHESTNUT, CHESTNUT_SOFT, "check")
+            )
+        else:
+            style, accent, soft_bg, icon = BUTTON_THEMES.get(btn.id, ("card", CHESTNUT, CHESTNUT_SOFT, "check"))
         # 特例：库存页返回主页/品种页返回库存
         if btn.id == "go_stock" and state.page == "catalog":
             style = "card"
@@ -564,10 +581,10 @@ class ModernRenderer:
 
             f_title = self.fonts.get(20)
             f_sub = self.fonts.get(13)
-            draw.text((r.x + 80, r.y + dy + 22), btn.label, font=f_title, fill=INK)
+            draw.text((r.x + 80, r.y + dy + 18), btn.label, font=f_title, fill=INK)
             if btn.sublabel:
                 sub = _truncate(draw, btn.sublabel.replace("\n", " "), f_sub, r.w - 110)
-                draw.text((r.x + 80, r.y + dy + 54), sub, font=f_sub, fill=INK_SUB)
+                draw.text((r.x + 80, r.y + dy + 50), sub, font=f_sub, fill=INK_SUB)
             # 右侧轻巧矢量指示箭头
             _draw_icon(draw, "chevron_right", r.x + r.w - 22, r.y + dy + r.h // 2, accent if pressed else INK_FAINT)
 
@@ -645,6 +662,7 @@ class ModernRenderer:
             "catalog": "品种预设",
             "patrol": "闭店值守",
             "web": "网页工作台",
+            "location": "门店位置",
         }
         tag = page_tags.get(state.page, "")
         tag_w = _draw_pill(draw, 134, 20, tag, self.fonts.get(12), bg=SURFACE_ALT, fg=INK_SUB, pad_x=7, h=24)
@@ -666,6 +684,8 @@ class ModernRenderer:
             self._render_patrol(im, draw, state, now, camera_rgb, camera_size)
         elif state.page == "web":
             self._render_web(draw, state)
+        elif state.page == "location":
+            self._render_location(draw, state)
 
         # ── 3. 绘制所有现代圆角按钮（含按压即刻高亮） ──────────
         for btn in state.current_buttons():
@@ -777,28 +797,75 @@ class ModernRenderer:
         cw = 196
         for idx, (title, val, sub, accent, soft) in enumerate(cards):
             cx = 16 + idx * (cw + 10)
-            _draw_shadow_card(draw, (cx, 74, cx + cw, 178), radius=18, fill=SURFACE, outline=BORDER)
+            _draw_shadow_card(draw, (cx, 72, cx + cw, 164), radius=16, fill=SURFACE, outline=BORDER)
             # 顶部精致色点 + 标题
-            draw.ellipse((cx + 14, 88, cx + 22, 96), fill=accent)
-            draw.text((cx + 28, 84), title, font=self.fonts.get(13), fill=INK_SUB)
+            draw.ellipse((cx + 14, 84, cx + 22, 92), fill=accent)
+            draw.text((cx + 28, 80), title, font=self.fonts.get(13), fill=INK_SUB)
             # 醒目主数据
-            val_txt = _truncate(draw, val, self.fonts.get(25), cw - 24)
-            draw.text((cx + 14, 109), val_txt, font=self.fonts.get(25), fill=ROSE if accent == ROSE else INK)
+            val_txt = _truncate(draw, val, self.fonts.get(24), cw - 24)
+            draw.text((cx + 14, 102), val_txt, font=self.fonts.get(24), fill=ROSE if accent == ROSE else INK)
             # 底部柔和胶囊副标签
             sub_txt = _truncate(draw, sub, self.fonts.get(12), cw - 36)
-            _draw_pill(draw, cx + 14, 146, sub_txt, self.fonts.get(12), bg=soft, fg=accent, pad_x=8, h=22)
+            _draw_pill(draw, cx + 14, 136, sub_txt, self.fonts.get(12), bg=soft, fg=accent, pad_x=8, h=22)
 
-        # 实时语音互动条 (16, 190, 624, 238)：超长时自动平滑单次滚动，点击整条弹窗查看全文
+        # 当日门店天气条 (16, 172, 624, 212)：支持手动刷新，未设位置点击自动跳位置设置页
+        wx = state.weather or {}
+        wx_conf = bool(wx.get("configured"))
+        wx_bg = SURFACE if wx_conf else AMBER_SOFT
+        wx_out = BORDER if wx_conf else AMBER
+        _draw_shadow_card(draw, (16, 172, 624, 212), radius=14, fill=wx_bg, outline=wx_out, shadow=False)
+        _draw_icon(draw, "weather", 36, 192, SKY if wx_conf else AMBER, size=18)
+        if not wx_conf:
+            draw.text(
+                (56, 183),
+                "未设置门店位置 · 点击刷新/此处前往设置当地天气",
+                font=self.fonts.get(14),
+                fill=CHESTNUT,
+            )
+            _draw_pill(draw, 542, 180, "去设置", self.fonts.get(12), bg=SURFACE, fg=CHESTNUT, pad_x=10, h=24)
+        else:
+            loc_lbl = _truncate(draw, str(wx.get("location") or ""), self.fonts.get(13), 82)
+            w_loc = _draw_pill(draw, 52, 180, loc_lbl, self.fonts.get(13), bg=SKY_SOFT, fg=SKY_DARK, pad_x=9, h=24)
+            if state.weather_busy:
+                wx_line = "正在刷新当地实时天气…"
+            elif wx.get("has_weather"):
+                slot_zh = wx.get("slot_zh") or ""
+                hum = f" · 湿{wx['humidity']}%" if wx.get("humidity") is not None else ""
+                tag_s = f"[{slot_zh}] " if slot_zh else ""
+                wx_line = f"{tag_s}{wx.get('summary', '')}{hum}"
+            else:
+                wx_line = "点击右侧刷新获取当地天气（早/中/晚自动更新）"
+            text_x = 52 + w_loc + 12
+            draw.text(
+                (text_x, 183),
+                _truncate(draw, wx_line, self.fonts.get(14), 540 - text_x),
+                font=self.fonts.get(14),
+                fill=INK if wx.get("has_weather") else INK_SUB,
+            )
+            ref_lbl = "刷新中" if state.weather_busy else "刷新"
+            _draw_pill(
+                draw,
+                554,
+                180,
+                ref_lbl,
+                self.fonts.get(12),
+                bg=SKY_SOFT if not state.weather_busy else AMBER_SOFT,
+                fg=SKY_DARK if not state.weather_busy else AMBER,
+                pad_x=10,
+                h=24,
+            )
+
+        # 实时语音互动条 (16, 220, 624, 264)：超长时自动平滑单次滚动，点击整条弹窗查看全文
         hi = now < state.voice_highlight_until
         bar_bg = EMERALD_SOFT if hi else SURFACE
         bar_out = EMERALD if hi else BORDER
-        _draw_shadow_card(draw, (16, 190, 624, 238), radius=16, fill=bar_bg, outline=bar_out, outline_w=2 if hi else 1, shadow=False)
-        _draw_voice_waves(draw, 32, 214, active=(state.voice_state == "online"), t=now, color=EMERALD if hi else CHESTNUT)
+        _draw_shadow_card(draw, (16, 220, 624, 264), radius=14, fill=bar_bg, outline=bar_out, outline_w=2 if hi else 1, shadow=False)
+        _draw_voice_waves(draw, 32, 242, active=(state.voice_state == "online"), t=now, color=EMERALD if hi else CHESTNUT)
 
         clean_ticker = state.voice_ticker.lstrip("🎙 ").strip()
         f_tick = self.fonts.get(15)
         txt_col = EMERALD_DARK if hi else INK_MID
-        clip_x, clip_y, clip_w, clip_h = 54, 198, 492, 32
+        clip_x, clip_y, clip_w, clip_h = 54, 226, 492, 32
         full_w = float(draw.textlength(clean_ticker, font=f_tick))
         is_overflow = full_w > float(clip_w)
         elapsed = now - float(state.voice_ticker_updated_at)
@@ -812,15 +879,15 @@ class ModernRenderer:
             im.paste(strip, (clip_x, clip_y), strip)
         else:
             shown = _truncate(draw, clean_ticker, f_tick, clip_w)
-            draw.text((clip_x, 204), shown, font=f_tick, fill=txt_col)
+            draw.text((clip_x, 232), shown, font=f_tick, fill=txt_col)
 
         # 右侧「全文」提示胶囊（纯中文字体+矢量箭头，零缺字方框，引导点击弹窗查看完整内容）
         pill_lbl = "全文" if is_overflow else "详情"
         pill_bg = (209, 250, 229) if (hi and is_overflow) else (CHESTNUT_SOFT if is_overflow else SURFACE_ALT)
         pill_fg = EMERALD_DARK if (hi and is_overflow) else (CHESTNUT if is_overflow else INK_SUB)
-        draw.rounded_rectangle((556, 202, 614, 226), radius=12, fill=pill_bg)
-        draw.text((566, 207), pill_lbl, font=self.fonts.get(12), fill=pill_fg)
-        draw.line((598, 210, 603, 214, 598, 218), fill=pill_fg, width=2)
+        draw.rounded_rectangle((556, 230, 614, 254), radius=12, fill=pill_bg)
+        draw.text((566, 235), pill_lbl, font=self.fonts.get(12), fill=pill_fg)
+        draw.line((598, 238, 603, 242, 598, 246), fill=pill_fg, width=2)
 
     def _render_voice_modal(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState, now: float) -> None:
         """渲染主页完整语音播报居中弹窗（暖白圆角卡片 + 自动折行全文；外层遮罩由 render 局部绘制）。"""
@@ -1445,22 +1512,93 @@ class ModernRenderer:
                         y0 = oy + r_i * cell
                         draw.rectangle((x0, y0, x0 + cell - 1, y0 + cell - 1), fill=INK)
 
-        # 二维码右侧：6 位口令大字展示
+        # 二维码右侧：6 位一次性口令（3 分钟倒计时 / 已使用 / 已过期状态清晰标识）
         pin = str(ws.get("pin") or "------")
+        pin_state = str(ws.get("pin_state") or "active")
+        rem_sec = max(0, int(ws.get("pin_remaining_sec") or 0))
         pin_fmt = f"{pin[:3]} {pin[3:]}" if len(pin) == 6 else pin
-        draw.text((242, 134), "电脑登录 6 位口令", font=self.fonts.get(13), fill=INK_SUB)
-        draw.rounded_rectangle((240, 158, 398, 214), radius=12, fill=CHESTNUT_SOFT, outline=CHESTNUT, width=1)
-        pw = draw.textlength(pin_fmt, font=self.fonts.get(28))
-        draw.text((240 + (158 - pw) / 2, 170), pin_fmt, font=self.fonts.get(28), fill=CHESTNUT)
+        draw.text((242, 128), "电脑一次性 6 位口令", font=self.fonts.get(13), fill=INK_SUB)
+        if pin_state == "used":
+            draw.rounded_rectangle((240, 150, 398, 204), radius=12, fill=ROSE_SOFT, outline=ROSE, width=1)
+            u_txt = "已使用失效"
+            uw = draw.textlength(u_txt, font=self.fonts.get(22))
+            draw.text((240 + (158 - uw) / 2, 165), u_txt, font=self.fonts.get(22), fill=ROSE)
+            _draw_pill(draw, 240, 210, "请点右侧【换新口令】", self.fonts.get(12), bg=ROSE_SOFT, fg=ROSE, pad_x=8, h=22)
+        elif pin_state == "expired":
+            draw.rounded_rectangle((240, 150, 398, 204), radius=12, fill=ROSE_SOFT, outline=ROSE, width=1)
+            e_txt = "已过期失效"
+            ew = draw.textlength(e_txt, font=self.fonts.get(22))
+            draw.text((240 + (158 - ew) / 2, 165), e_txt, font=self.fonts.get(22), fill=ROSE)
+            _draw_pill(draw, 240, 210, "超3分钟 · 请换新口令", self.fonts.get(12), bg=ROSE_SOFT, fg=ROSE, pad_x=8, h=22)
+        else:
+            draw.rounded_rectangle((240, 150, 398, 204), radius=12, fill=CHESTNUT_SOFT, outline=CHESTNUT, width=1)
+            pw = draw.textlength(pin_fmt, font=self.fonts.get(28))
+            draw.text((240 + (158 - pw) / 2, 162), pin_fmt, font=self.fonts.get(28), fill=CHESTNUT)
+            mm, ss = divmod(rem_sec, 60)
+            low_t = rem_sec <= 30
+            _draw_pill(
+                draw,
+                240,
+                210,
+                f"单次有效 · 剩 {mm:02d}:{ss:02d}",
+                self.fonts.get(12),
+                bg=AMBER_SOFT if low_t else EMERALD_SOFT,
+                fg=AMBER if low_t else EMERALD_DARK,
+                pad_x=8,
+                h=22,
+            )
 
-        draw.text((242, 232), "手机扫码自动登录", font=self.fonts.get(14), fill=EMERALD_DARK)
-        draw.text((242, 256), "免输 IP 与口令", font=self.fonts.get(13), fill=INK_SUB)
-        draw.text((242, 286), "换新口令将立刻", font=self.fonts.get(12), fill=INK_SUB)
-        draw.text((242, 304), "注销全部已连设备", font=self.fonts.get(12), fill=INK_SUB)
+        draw.text((242, 242), "手机扫码自动登录", font=self.fonts.get(14), fill=EMERALD_DARK)
+        draw.text((242, 264), "免输 IP 与口令", font=self.fonts.get(13), fill=INK_SUB)
+        draw.text((242, 290), "口令用一次或3分过期", font=self.fonts.get(12), fill=INK_SUB)
+        draw.text((242, 308), "需点【换新口令】刷新", font=self.fonts.get(12), fill=INK_SUB)
 
         # 底部清晰展示局域网网址
         url_txt = str(ws.get("url") or "")
         draw.rounded_rectangle((32, 342, 398, 396), radius=12, fill=SURFACE_ALT, outline=BORDER, width=1)
         draw.text((44, 349), "局域网访问地址（同 Wi-Fi）", font=self.fonts.get(12), fill=INK_SUB)
         draw.text((44, 369), _truncate(draw, url_txt, self.fonts.get(16), 342), font=self.fonts.get(16), fill=SKY_DARK)
-        draw.text((34, 412), "支持导出对账 CSV · 品种词典编辑 · 一键重置演示库", font=self.fonts.get(13), fill=INK_SUB)
+        draw.text((34, 412), "支持导出对账 CSV · 门店位置设置 · 一键重置演示库", font=self.fonts.get(13), fill=INK_SUB)
+
+    def _render_location(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState) -> None:
+        wx = state.weather or {}
+        conf = bool(wx.get("configured"))
+        _draw_shadow_card(draw, (16, 72, 624, 196), radius=16, fill=SURFACE, outline=EMERALD if conf else AMBER)
+        _draw_icon(draw, "weather", 40, 98, SKY if conf else AMBER, size=20)
+        draw.text((60, 86), "门店位置与当地天气", font=self.fonts.get(19), fill=INK)
+        if conf:
+            loc_tag = f"当前位置：{wx.get('display_name') or wx.get('location')}"
+            _draw_pill(draw, 248, 86, _truncate(draw, loc_tag, self.fonts.get(12), 200), self.fonts.get(12), bg=EMERALD_SOFT, fg=EMERALD_DARK, dot_color=EMERALD, h=24)
+        else:
+            _draw_pill(draw, 248, 86, "尚未设置门店位置", self.fonts.get(12), bg=AMBER_SOFT, fg=AMBER, dot_color=AMBER, h=24)
+
+        draw.line((30, 120, 610, 120), fill=BORDER, width=1)
+        if conf and wx.get("has_weather"):
+            hum = f" · 湿度 {wx['humidity']}%" if wx.get("humidity") is not None else ""
+            f_time = str(wx.get("fetched_at") or "")[11:16]
+            line1 = f"当日天气：{wx.get('summary', '')}{hum}" + (f"（{f_time} 更新）" if f_time else "")
+            draw.text((32, 130), _truncate(draw, line1, self.fonts.get(15), 576), font=self.fonts.get(15), fill=INK)
+        elif conf:
+            draw.text((32, 130), "位置已保存，点击下方【立即刷新天气】拉取当地实时天气", font=self.fonts.get(14), fill=INK_MID)
+        else:
+            draw.text((32, 130), "请点选下方城市，或直接语音说「把门店位置设为迁西」/ 网页自定义", font=self.fonts.get(14), fill=CHESTNUT)
+
+        # 早 / 中 / 晚 自动查询状态胶囊
+        slots = set(wx.get("today_slots") or ())
+        draw.text((32, 164), "每日自动查询：", font=self.fonts.get(13), fill=INK_SUB)
+        px = 132
+        for code, lbl in (("morning", "早 05-10点"), ("noon", "中 11-16点"), ("evening", "晚 17-23点")):
+            done = code in slots
+            txt = f"{lbl} 已查" if done else f"{lbl} 待查"
+            px += _draw_pill(
+                draw,
+                px,
+                160,
+                txt,
+                self.fonts.get(12),
+                bg=EMERALD_SOFT if done else SURFACE_ALT,
+                fg=EMERALD_DARK if done else INK_SUB,
+                dot_color=EMERALD if done else INK_FAINT,
+                pad_x=8,
+                h=24,
+            ) + 8

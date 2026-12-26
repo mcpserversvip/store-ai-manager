@@ -434,7 +434,7 @@ def _db_file_signature(db_path: Path) -> tuple[int, int, int, int]:
 class PineaKeeperState:
     """松果掌柜统一触屏状态机（与显示/相机驱动解耦，便于单测和实机一致运行）。"""
 
-    PAGES = ("home", "attendance", "receipt", "patrol", "stock", "catalog", "web")
+    PAGES = ("home", "attendance", "receipt", "patrol", "stock", "catalog", "web", "location")
 
     def __init__(
         self,
@@ -470,7 +470,19 @@ class PineaKeeperState:
             "qr_url": "",
             "pin": "",
             "active_sessions": 0,
+            "pin_state": "off",
+            "pin_used": False,
+            "pin_remaining_sec": 0,
+            "pin_ttl_sec": 180,
         }
+        # 门店位置与当日天气缓存（纯本地读取 <1ms，主页展示 + 早/中/晚自动更新）
+        from src import weather_store
+
+        self.weather: dict = weather_store.get_latest_weather(
+            self.db_path, biz_date=self._now_fn().date().isoformat()
+        )
+        self.weather_busy: bool = False
+        self.location_page_offset: int = 0
         # 六轴 IMU（ST LSM6DSOW）状态：拍单稳拍提示 + 闭店物理防搬动守护
         self.imu_available: bool = False
         self.imu_steady: bool = True
@@ -580,6 +592,16 @@ class PineaKeeperState:
             self._metrics_sig = sig
             return dict(self.metrics)
 
+    def refresh_weather_cache(self) -> dict:
+        """从本地配置与 SQLite 极速同步门店位置与最新天气快照（不触发网络请求）。"""
+        from src import weather_store
+
+        day = self.now_dt().date().isoformat()
+        wx = weather_store.get_latest_weather(self.db_path, biz_date=day)
+        with self._lock:
+            self.weather = wx
+            return dict(self.weather)
+
     def prune_expired_ripples(self, now: Optional[float] = None) -> bool:
         """清理已结束的水波纹并返回是否仍有活跃水波纹，防止静止页永远停在高帧率。"""
         t = self._clock() if now is None else now
@@ -595,6 +617,7 @@ class PineaKeeperState:
         with self._lock:
             bat = self.battery or {}
             ws = self.web_status or {}
+            wx = self.weather or {}
             return (
                 self.page,
                 self.now_dt().strftime("%Y-%m-%d %H:%M"),
@@ -613,6 +636,16 @@ class PineaKeeperState:
                 bool(ws.get("running")),
                 ws.get("pin"),
                 ws.get("active_sessions"),
+                ws.get("pin_state") if self.page == "web" else "",
+                ws.get("pin_remaining_sec") if self.page == "web" else 0,
+                bool(wx.get("configured")),
+                wx.get("location"),
+                wx.get("summary"),
+                wx.get("slot"),
+                wx.get("fetched_at"),
+                tuple(wx.get("today_slots") or ()),
+                self.weather_busy,
+                self.location_page_offset,
                 self.stock_page_offset,
                 self.catalog_page_offset,
                 self.patrol_auto_running,
@@ -960,14 +993,20 @@ class PineaKeeperState:
                     hit_rect=Rect(512, 0, 128, 68),
                 )
             )
+            # 首页门店天气条 (16, 172, 608, 40)：未设位置点任意处直接跳转位置设置；已设位置左侧切位置、右侧/主体手动刷新
+            if self.weather.get("configured"):
+                btns.append(Button("go_location", "换位置", Rect(16, 172, 134, 40), C_CARD, C_BLUE_HI, tone="tap"))
+                btns.append(Button("weather_refresh", "刷新天气", Rect(150, 172, 474, 40), C_CARD, C_BLUE_HI, tone="tap"))
+            else:
+                btns.append(Button("weather_refresh", "设置门店位置", Rect(16, 172, 608, 40), C_CARD, C_AMBER_HI, tone="tap"))
             # 实时语音字幕条点击热区（点击弹窗查看完整语音文字）
-            btns.append(Button("open_voice_modal", "", Rect(16, 190, 608, 48), C_CARD, C_GREEN_HI, tone="tap"))
-            # 底部 2x2 大按钮网格（每块 298x98px，2.8寸小屏极易点击）
+            btns.append(Button("open_voice_modal", "", Rect(16, 220, 608, 44), C_CARD, C_GREEN_HI, tone="tap"))
+            # 底部 2x2 大按钮网格（每块 298x90px，2.8寸小屏极易点击）
             btns.extend([
-                Button("go_attendance", "实时打卡", Rect(16, 250, 298, 98), C_BLUE, C_BLUE_HI, "端侧NPU人脸识别签到", tone="tap"),
-                Button("go_receipt", "拍单/核账", Rect(326, 250, 298, 98), C_GREEN, C_GREEN_HI, "手写打印双拍·语音录单", tone="tap"),
-                Button("go_stock", "门店库存", Rect(16, 360, 298, 98), C_AMBER, C_AMBER_HI, "板栗品种·大中小标·袋色", tone="tap"),
-                Button("go_patrol", "闭店值守", Rect(326, 360, 298, 98), C_PURPLE, C_PURPLE_HI, "双帧巡检防误报", tone="tap"),
+                Button("go_attendance", "实时打卡", Rect(16, 274, 298, 90), C_BLUE, C_BLUE_HI, "端侧NPU人脸识别签到", tone="tap"),
+                Button("go_receipt", "拍单/核账", Rect(326, 274, 298, 90), C_GREEN, C_GREEN_HI, "手写打印双拍·语音录单", tone="tap"),
+                Button("go_stock", "门店库存", Rect(16, 374, 298, 90), C_AMBER, C_AMBER_HI, "板栗品种·大中小标·袋色", tone="tap"),
+                Button("go_patrol", "闭店值守", Rect(326, 374, 298, 90), C_PURPLE, C_PURPLE_HI, "双帧巡检防误报", tone="tap"),
             ])
             return btns
 
@@ -1156,6 +1195,45 @@ class PineaKeeperState:
                     f"已连 {int(self.web_status.get('active_sessions', 0))} 台设备",
                     tone="tap",
                 ),
+            ])
+        elif self.page == "location":
+            from src import weather_store
+
+            presets = weather_store.PRESET_LOCATIONS
+            total = len(presets)
+            off = (self.location_page_offset % max(1, total))
+            page_cities = [presets[(off + i) % total] for i in range(min(8, total))]
+            cur_loc = str(self.weather.get("location") or "")
+            for idx, city in enumerate(page_cities):
+                row = idx // 4
+                col = idx % 4
+                cx = 16 + col * 154
+                cy = 208 + row * 82
+                is_cur = (city["name"] == cur_loc)
+                btns.append(
+                    Button(
+                        f"loc_pick_{idx}",
+                        city["name"],
+                        Rect(cx, cy, 144, 72),
+                        C_GREEN if is_cur else C_CARD,
+                        C_GREEN_HI if is_cur else C_BLUE_HI,
+                        "当前门店" if is_cur else city["display_name"],
+                        tone="confirm" if is_cur else "tap",
+                    )
+                )
+            btns.extend([
+                Button("loc_next_page", "换一批城市", Rect(16, 378, 194, 82), C_SLATE, C_SLATE_HI, "切换常用城市", tone="tap"),
+                Button(
+                    "loc_refresh_now",
+                    "刷新中..." if self.weather_busy else "立即刷新天气",
+                    Rect(222, 378, 196, 82),
+                    C_BLUE if not self.weather_busy else C_SLATE,
+                    C_BLUE_HI,
+                    "更新当前时段天气",
+                    enabled=not self.weather_busy,
+                    tone="tap",
+                ),
+                Button("loc_open_web", "网页自定义", Rect(430, 378, 194, 82), C_AMBER, C_AMBER_HI, "任意国内区县", tone="tap"),
             ])
         return btns
 
@@ -1416,6 +1494,99 @@ class PineaKeeperState:
                     cb()
             self.set_toast("已返回松果掌柜主页", C_BLUE, duration=1.5)
             return {"event": "nav", "page": "home"}
+
+        if bid == "weather_refresh":
+            if not self.weather.get("configured"):
+                self.page = "location"
+                self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+                self.set_toast("尚未设置门店位置，请先选择或语音/网页设置位置", C_AMBER, duration=3.0)
+                return {"event": "nav", "page": "location", "reason": "location_unset"}
+            if self.weather_busy:
+                self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+                self.set_toast("正在刷新门店天气，请稍候…", C_BLUE, duration=1.8)
+                return {"event": "weather_busy"}
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            cb = self.callbacks.get("weather_refresh")
+            if cb:
+                self.weather_busy = True
+                self.set_toast(f"正在刷新「{self.weather.get('location')}」天气…", C_BLUE, duration=2.2)
+                cb()
+                return {"event": "weather_refresh_requested", "location": self.weather.get("location")}
+            self.refresh_weather_cache()
+            self.set_toast("已刷新本地天气缓存", C_BLUE, duration=2.0)
+            return {"event": "weather_refreshed", "location": self.weather.get("location")}
+
+        if bid == "go_location":
+            self.page = "location"
+            self.refresh_weather_cache()
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            return {"event": "nav", "page": "location"}
+
+        if bid == "loc_open_web":
+            self.page = "web"
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            cb = self.callbacks.get("web_status")
+            if cb:
+                self.web_status = dict(cb())
+            self.set_toast("开启网页后可在「设备设置」输入任意区县", C_BLUE, duration=2.6)
+            return {"event": "nav", "page": "web"}
+
+        if bid == "loc_next_page":
+            from src import weather_store
+
+            self.location_page_offset = (self.location_page_offset + 8) % max(1, len(weather_store.PRESET_LOCATIONS))
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            return {"event": "loc_page", "offset": self.location_page_offset}
+
+        if bid == "loc_refresh_now":
+            if not self.weather.get("configured"):
+                self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+                self.set_toast("请先点选上方城市设置门店位置", C_AMBER, duration=2.4)
+                return {"event": "weather_need_location"}
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            cb = self.callbacks.get("weather_refresh")
+            if cb:
+                self.weather_busy = True
+                self.set_toast(f"正在拉取「{self.weather.get('location')}」最新天气…", C_BLUE, duration=2.4)
+                cb()
+                return {"event": "weather_refresh_requested", "location": self.weather.get("location")}
+            self.refresh_weather_cache()
+            self.set_toast("已同步本地天气", C_BLUE, duration=2.0)
+            return {"event": "weather_refreshed", "location": self.weather.get("location")}
+
+        if bid.startswith("loc_pick_"):
+            from src import weather_store
+
+            try:
+                idx = int(bid.removeprefix("loc_pick_"))
+            except ValueError:
+                return {"event": "noop"}
+            presets = weather_store.PRESET_LOCATIONS
+            city = presets[(self.location_page_offset + idx) % len(presets)]
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="confirm")
+            cb = self.callbacks.get("set_store_location")
+            if cb:
+                self.weather_busy = True
+                self.weather = {
+                    **self.weather,
+                    "configured": True,
+                    "location": city["name"],
+                    "display_name": city["display_name"],
+                }
+                self.set_toast(f"门店位置已设为「{city['display_name']}」，正在获取天气…", C_GREEN, duration=2.8)
+                cb(city["name"])
+                return {"event": "location_selected", "location": city["name"]}
+            weather_store.save_store_location(
+                self.db_path,
+                city["name"],
+                latitude=city["latitude"],
+                longitude=city["longitude"],
+                display_name=city["display_name"],
+                now_fn=self._now_fn,
+            )
+            self.refresh_weather_cache()
+            self.set_toast(f"门店位置已设为「{city['display_name']}」", C_GREEN, duration=2.6)
+            return {"event": "location_selected", "location": city["name"]}
 
         if bid in ("go_attendance", "go_receipt", "go_patrol", "go_stock", "go_catalog", "go_web"):
             target = bid.removeprefix("go_")

@@ -85,6 +85,51 @@ class PineaKeeperWebTests(unittest.TestCase):
         self.assertNotEqual(tok1, tok2)
         self.assertEqual(len(pin2), 6)
 
+    def test_auth_manager_pin_one_time_and_three_minute_expiry(self):
+        now = [500.0]
+        auth = pineakeeper_web.WebAuthManager(clock=lambda: now[0])
+        pin1 = auth.pin
+
+        # 初始状态为 active，剩余 180 秒
+        st0 = auth.pin_status()
+        self.assertEqual(st0["pin_state"], "active")
+        self.assertEqual(st0["pin_remaining_sec"], 180)
+
+        # 第一次使用成功登录 → 口令立即标记已使用失效
+        ok1, sid1 = auth.login_with_pin(pin1)
+        self.assertTrue(ok1)
+        self.assertTrue(auth.is_valid_session(sid1))
+        st_used = auth.pin_status()
+        self.assertEqual(st_used["pin_state"], "used")
+        self.assertTrue(st_used["pin_used"])
+        self.assertEqual(st_used["pin_remaining_sec"], 0)
+
+        # 第二次再用同一个口令必须被拒绝，要求刷新换新口令
+        ok2, err2 = auth.login_with_pin(pin1)
+        self.assertFalse(ok2)
+        self.assertIn("已使用", err2)
+
+        # 刷新换新口令后恢复 active，且超过 3 分钟（180s）未使用自动过期失效
+        pin2, _ = auth.rotate()
+        self.assertEqual(auth.pin_status()["pin_state"], "active")
+        now[0] += 181.0
+        st_exp = auth.pin_status()
+        self.assertEqual(st_exp["pin_state"], "expired")
+        self.assertEqual(st_exp["pin_remaining_sec"], 0)
+        ok_exp, err_exp = auth.login_with_pin(pin2)
+        self.assertFalse(ok_exp)
+        self.assertIn("3 分钟", err_exp)
+
+        # 再次换新口令后，在有效期内可正常单次登录
+        pin3, _ = auth.rotate()
+        now[0] += 60.0
+        self.assertEqual(auth.pin_status()["pin_remaining_sec"], 120)
+        ok3, sid3 = auth.login_with_pin(pin3)
+        self.assertTrue(ok3)
+        self.assertTrue(auth.is_valid_session(sid3))
+        ok3_again, _ = auth.login_with_pin(pin3)
+        self.assertFalse(ok3_again)
+
     def test_web_console_e2e_qr_login_crud_export_catalog_and_reset(self):
         changes: list[str] = []
         buf = pineakeeper.ScreenMirrorBuffer()
@@ -229,13 +274,19 @@ class PineaKeeperWebTests(unittest.TestCase):
             im_off = renderer.render(state)
             self.assertEqual(im_off.size, (640, 480))
 
-            # 点【开启网页服务】→ 渲染含 QR 码与 6 位口令的页面
+            # 点【开启网页服务】→ 渲染含 QR 码与 6 位口令的页面（覆盖 active / used / expired 三种状态）
             btn_tog = next(b for b in state.current_buttons() if b.id == "web_toggle")
             r2 = state.tap(btn_tog.rect.x + 10, btn_tog.rect.y + 10)
             self.assertTrue(r2["running"])
             self.assertEqual(len(state.web_status["pin"]), 6)
+            self.assertEqual(state.web_status["pin_state"], "active")
             im_on = renderer.render(state)
             self.assertEqual(im_on.size, (640, 480))
+
+            state.web_status = {**state.web_status, "pin_state": "used", "pin_used": True, "pin_remaining_sec": 0}
+            self.assertEqual(renderer.render(state).size, (640, 480))
+            state.web_status = {**state.web_status, "pin_state": "expired", "pin_used": False, "pin_remaining_sec": 0}
+            self.assertEqual(renderer.render(state).size, (640, 480))
         finally:
             ctrl.stop()
 

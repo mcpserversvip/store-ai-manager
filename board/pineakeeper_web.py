@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
-from src import chestnut_ops, feishu_notify, wake_word
+from src import chestnut_ops, feishu_notify, wake_word, weather_store
 
 SHANGHAI = timezone(timedelta(hours=8))
 DEFAULT_WEB_PORT = 8088
@@ -327,13 +327,14 @@ def detect_lan_ip() -> str:
     return "127.0.0.1"
 
 
-# ── 双轨鉴权管理（扫码自动登录 + 6 位数字口令 + 防爆破）──────────
+# ── 双轨鉴权管理（扫码自动登录 + 6 位一次性3分钟口令 + 防爆破）──────────
 class WebAuthManager:
-    """管理设备屏幕 6 位动态口令、扫码免输令牌与 HttpOnly 会话。"""
+    """管理设备屏幕 6 位一次性动态口令（3 分钟有效）、扫码免输令牌与 HttpOnly 会话。"""
 
     COOKIE_NAME = "pk_session"
     MAX_FAILS = 5
     LOCK_SECONDS = 60.0
+    PIN_TTL_SECONDS = 180.0
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic):
         self._lock = threading.Lock()
@@ -343,17 +344,52 @@ class WebAuthManager:
         self._sessions: dict[str, float] = {}
         self._fail_count: int = 0
         self._locked_until: float = 0.0
+        self._pin_created_at: float = 0.0
+        self._pin_used: bool = False
+        self._pin_used_at: float = 0.0
         self.rotate()
 
     def rotate(self) -> tuple[str, str]:
-        """轮换 6 位口令与扫码令牌，并立即踢出全部已登录会话。"""
+        """轮换 6 位一次性口令与扫码令牌，并立即踢出全部已登录会话。"""
         with self._lock:
+            now = self._clock()
             self.pin = f"{secrets.randbelow(1_000_000):06d}"
             self.qr_token = secrets.token_hex(8)
             self._sessions.clear()
             self._fail_count = 0
             self._locked_until = 0.0
+            self._pin_created_at = now
+            self._pin_used = False
+            self._pin_used_at = 0.0
             return self.pin, self.qr_token
+
+    def pin_status(self) -> dict[str, Any]:
+        """返回当前 6 位口令的一次性状态与 3 分钟倒计时剩余秒数。"""
+        now = self._clock()
+        with self._lock:
+            ttl = int(self.PIN_TTL_SECONDS)
+            if self._pin_used:
+                return {
+                    "pin_state": "used",
+                    "pin_used": True,
+                    "pin_remaining_sec": 0,
+                    "pin_ttl_sec": ttl,
+                }
+            elapsed = max(0.0, now - self._pin_created_at)
+            rem = max(0, int(self.PIN_TTL_SECONDS - elapsed + 0.999))
+            if elapsed >= self.PIN_TTL_SECONDS:
+                return {
+                    "pin_state": "expired",
+                    "pin_used": False,
+                    "pin_remaining_sec": 0,
+                    "pin_ttl_sec": ttl,
+                }
+            return {
+                "pin_state": "active",
+                "pin_used": False,
+                "pin_remaining_sec": rem,
+                "pin_ttl_sec": ttl,
+            }
 
     def clear_sessions(self) -> None:
         with self._lock:
@@ -370,9 +406,15 @@ class WebAuthManager:
             if now < self._locked_until:
                 left = max(1, int(self._locked_until - now))
                 return False, f"口令错误次数过多，请 {left} 秒后重试或扫码登录"
+            if self._pin_used:
+                return False, "该 6 位口令已使用失效，请在松果 CAM 点击【换新口令】重新生成"
+            if (now - self._pin_created_at) >= self.PIN_TTL_SECONDS:
+                return False, "该 6 位口令已超过 3 分钟有效期，请在松果 CAM 点击【换新口令】重新生成"
             if cleaned and secrets.compare_digest(cleaned, self.pin):
                 self._fail_count = 0
                 self._locked_until = 0.0
+                self._pin_used = True
+                self._pin_used_at = now
                 sid = secrets.token_urlsafe(24)
                 self._sessions[sid] = now
                 return True, sid
@@ -424,7 +466,7 @@ def query_ledger_rows(
     sql = """
         SELECT move_id, draft_id, line_no, biz_date, kind, variety_name, grade,
                bag_color, delta_base_qty, base_unit, pack_desc, amount_cents,
-               customer, confirmed_by, created_at
+               customer, confirmed_by, COALESCE(weather_summary, '') AS weather_summary, created_at
         FROM stall_stock_ledger
         WHERE 1=1
     """
@@ -437,8 +479,8 @@ def query_ledger_rows(
         params.append(kind)
     if q and q.strip():
         like = f"%{q.strip()}%"
-        sql += " AND (variety_name LIKE ? OR COALESCE(customer,'') LIKE ? OR COALESCE(grade,'') LIKE ? OR COALESCE(bag_color,'') LIKE ?)"
-        params.extend([like, like, like, like])
+        sql += " AND (variety_name LIKE ? OR COALESCE(customer,'') LIKE ? OR COALESCE(grade,'') LIKE ? OR COALESCE(bag_color,'') LIKE ? OR COALESCE(weather_summary,'') LIKE ?)"
+        params.extend([like, like, like, like, like])
     sql += " ORDER BY move_id DESC LIMIT ?"
     params.append(int(limit))
     with closing(_open_ro_conn(db_path)) as conn:
@@ -457,7 +499,7 @@ def build_ledger_csv(rows: list[dict]) -> bytes:
     writer = csv.writer(buf)
     writer.writerow([
         "日期", "记录时间", "类型", "客户", "板栗品种", "规格", "口袋颜色",
-        "包装与换算", "库存变动", "基准单位", "金额(元)", "确认方式", "草稿编号",
+        "包装与换算", "库存变动", "基准单位", "金额(元)", "确认方式", "当时天气", "草稿编号",
     ])
     confirm_map = {
         "voice_2step": "语音二次确认",
@@ -479,6 +521,7 @@ def build_ledger_csv(rows: list[dict]) -> bytes:
             r.get("base_unit", "斤"),
             f"{float(r.get('amount_yuan') or 0):.2f}",
             confirm_map.get(r.get("confirmed_by", ""), r.get("confirmed_by", "")),
+            r.get("weather_summary") or "",
             f"#{r.get('draft_id', '')}",
         ])
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
@@ -593,10 +636,12 @@ def query_overview(
                 last_patrol = f"{p['status']} · {p['detail'] or ''}".strip(" ·")
 
     dev = dict(device_status or {})
+    wx = weather_store.get_latest_weather(db_path, biz_date=day)
     return {
         "ok": True,
         "date": day,
         "voice_state": voice_state,
+        "weather": wx,
         "battery": dev.get("battery") or {"available": False, "percent": None, "charging": False, "low": False},
         "fill_light": dev.get("fill_light") or {"available": False, "mode": "off"},
         "confirmed_sales_yuan": round(int(sales_row["cents"] or 0) / 100.0, 2),
@@ -646,12 +691,12 @@ _LOGIN_HTML = """<!doctype html>
       </div>
     </div>
     <form id="login-form">
-      <label for="pin">请输入松果 CAM 屏幕上的 6 位访问口令</label>
+      <label for="pin">请输入松果 CAM 屏幕上的 6 位一次性口令</label>
       <input id="pin" name="pin" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="••••••" autofocus required>
       <button type="submit">登录工作台</button>
     </form>
     <div id="err" class="err" role="alert"></div>
-    <p class="tip">提示：也可直接使用手机相机或微信扫描松果 CAM「网页服务」屏幕上的二维码，自动免输口令进入。</p>
+    <p class="tip">安全说明：6 位电脑登录口令为<strong>一次性</strong>且 <strong>3 分钟内有效</strong>；使用一次或超期即自动作废，请在松果 CAM 点击【换新口令】刷新。手机端也可直接扫码免输口令进入。</p>
   </main>
   <script>
     const form = document.getElementById('login-form');
@@ -801,6 +846,7 @@ _APP_HTML = r"""<!doctype html>
       </div>
     </div>
     <div class="head-tools">
+      <button type="button" id="store-weather-pill" class="pill pill-sky" style="cursor:pointer;border:none;" title="点击前往门店位置与天气设置">天气 --</button>
       <span id="device-bat-pill" class="pill pill-green" hidden aria-label="设备电池电量">电量 --</span>
       <input id="biz-date" type="date" aria-label="业务日期">
       <a id="export-csv-btn" class="btn-link btn-primary" href="/api/export.csv">导出对账单 CSV</a>
@@ -867,7 +913,7 @@ _APP_HTML = r"""<!doctype html>
         <table>
           <caption id="ledger-cap" class="sr-only">板栗档口进销存流水明细</caption>
           <thead>
-            <tr><th>时间 / 单号</th><th>类型</th><th>客户</th><th>品种与规格</th><th>包装换算</th><th>库存变动</th><th>金额(元)</th><th>确认方式</th></tr>
+            <tr><th>时间 / 单号</th><th>类型</th><th>客户</th><th>品种与规格</th><th>包装换算</th><th>库存变动</th><th>金额(元)</th><th>当时天气</th><th>确认方式</th></tr>
           </thead>
           <tbody id="ledger-tbody"></tbody>
         </table>
@@ -1037,6 +1083,39 @@ _APP_HTML = r"""<!doctype html>
         <button type="button" class="btn-primary btn-sm" id="wk-save-btn">保存唤醒设置并热生效</button>
         <button type="button" class="btn-sm" id="wk-reset-btn">恢复默认（你好松果 / 松果掌柜）</button>
       </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <h2>门店位置与天气联动设置（早 / 中 / 晚各查一次）</h2>
+        <span id="wx-status-pill" class="pill pill-amber">未设位置</span>
+      </div>
+      <p style="font-size:12.5px;color:var(--sub);margin-bottom:12px;">设置门店所在城市或区县后，语音查天气默认查门店当地，系统每天早（05-10点）/ 中（11-16点）/ 晚（17-23点）各自动查一次，销售入账也会自动记录当时天气。</p>
+      <form id="weather-form">
+        <div class="grid-form" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="wx-location">门店所在城市 / 区县</label>
+            <input id="wx-location" placeholder="如：迁西、北京、杭州、成都" autocomplete="off">
+          </div>
+          <div class="field">
+            <label>当前天气与今日早/中/晚快照</label>
+            <div id="wx-summary-box" style="padding:8px 11px;border-radius:10px;background:#FAF8F4;border:1px solid var(--border);font-size:13px;color:var(--mid);">尚未设置门店位置</div>
+          </div>
+        </div>
+        <div class="head-tools" style="margin-bottom:12px;gap:6px;flex-wrap:wrap;" id="wx-presets">
+          <button type="button" class="btn-sm wx-preset-btn" data-loc="迁西">迁西</button>
+          <button type="button" class="btn-sm wx-preset-btn" data-loc="北京">北京</button>
+          <button type="button" class="btn-sm wx-preset-btn" data-loc="上海">上海</button>
+          <button type="button" class="btn-sm wx-preset-btn" data-loc="杭州">杭州</button>
+          <button type="button" class="btn-sm wx-preset-btn" data-loc="广州">广州</button>
+          <button type="button" class="btn-sm wx-preset-btn" data-loc="深圳">深圳</button>
+          <button type="button" class="btn-sm wx-preset-btn" data-loc="成都">成都</button>
+          <button type="button" class="btn-sm wx-preset-btn" data-loc="南京">南京</button>
+        </div>
+        <div class="draft-actions">
+          <button type="submit" class="btn-primary btn-sm">保存门店位置并拉取天气</button>
+          <button type="button" class="btn-green btn-sm" id="wx-refresh-btn">立即手动刷新天气</button>
+        </div>
+      </form>
     </div>
     <div class="card">
       <div class="card-head">
@@ -1235,6 +1314,19 @@ async function loadOverview(){
   document.getElementById('kpi-voice-sub').textContent = `设备语音：${d.voice_state}`;
   document.getElementById('kpi-staff').textContent = `${d.clocked_in} 人`;
   document.getElementById('kpi-patrol-sub').textContent = `最近巡检：${d.last_patrol}`;
+  const wxPill = document.getElementById('store-weather-pill');
+  if (d.weather && d.weather.configured){
+    const wtxt = d.weather.has_weather
+      ? `${d.weather.location} ${d.weather.summary}`
+      : `${d.weather.location} · 待刷新`;
+    wxPill.textContent = wtxt;
+    wxPill.className = 'pill pill-sky';
+    wxPill.title = '点击管理门店位置或手动刷新天气';
+  } else {
+    wxPill.textContent = '未设门店位置 · 点击设置';
+    wxPill.className = 'pill pill-amber';
+    wxPill.title = '尚未设置门店位置，点击去设置';
+  }
   const batEl = document.getElementById('device-bat-pill');
   if (d.battery && d.battery.available && d.battery.percent !== null){
     batEl.hidden = false;
@@ -1289,7 +1381,7 @@ async function loadLedger(){
   const res = await api(`/api/ledger?date=${encodeURIComponent(d)}&kind=${encodeURIComponent(k)}&q=${encodeURIComponent(q)}`);
   const tb = document.getElementById('ledger-tbody');
   if (!res.rows.length){
-    tb.innerHTML = '<tr><td colspan="8" class="empty">当前筛选条件下暂无流水记录</td></tr>';
+    tb.innerHTML = '<tr><td colspan="9" class="empty">当前筛选条件下暂无流水记录</td></tr>';
     return;
   }
   const cmap = {voice_2step:'语音确认',touch:'触屏确认',web:'网页确认',cli:'命令行'};
@@ -1301,6 +1393,7 @@ async function loadLedger(){
     <td data-label="包装换算">${esc(r.pack_desc)}</td>
     <td data-label="库存变动"><strong>${r.delta_base_qty>0?'+':''}${r.delta_base_qty}${esc(r.base_unit)}</strong></td>
     <td data-label="金额">¥${Number(r.amount_yuan).toFixed(2)}</td>
+    <td data-label="当时天气">${r.weather_summary ? `<span class="pill pill-sky">${esc(r.weather_summary)}</span>` : '—'}</td>
     <td data-label="确认方式">${esc(cmap[r.confirmed_by]||r.confirmed_by)}</td>
   </tr>`).join('');
 }
@@ -1530,7 +1623,31 @@ function loadCurrentView(){
   else if (state.currentView === 'drafts') loadDrafts();
   else if (state.currentView === 'catalog') loadCatalog();
   else if (state.currentView === 'logs') loadLogs();
-  else if (state.currentView === 'device'){ loadWakeConfig(); loadFeishuStatus(); }
+  else if (state.currentView === 'device'){ loadWeatherStatus(); loadWakeConfig(); loadFeishuStatus(); }
+}
+
+async function loadWeatherStatus(){
+  try{
+    const res = await api('/api/weather?date=' + encodeURIComponent(dateEl.value));
+    const wx = res.weather || {};
+    const pill = document.getElementById('wx-status-pill');
+    const inp = document.getElementById('wx-location');
+    const box = document.getElementById('wx-summary-box');
+    if (wx.location && document.activeElement !== inp) inp.value = wx.location;
+    if (wx.configured){
+      pill.textContent = wx.display_name || wx.location;
+      pill.className = 'pill pill-green';
+      const slots = (wx.today_slots || []).map(s => ({morning:'早',noon:'中',evening:'晚'}[s]||s));
+      const slotTxt = slots.length ? `今日已查：${slots.join('/')}` : '今日尚未拉取';
+      box.textContent = wx.has_weather
+        ? `${wx.summary} · ${slotTxt}${wx.fetched_at ? ' · ' + wx.fetched_at.slice(11,16) : ''}`
+        : `已设位置「${wx.display_name || wx.location}」，点击下方立即刷新天气`;
+    } else {
+      pill.textContent = '未设位置';
+      pill.className = 'pill pill-amber';
+      box.textContent = '尚未设置门店位置（可在下方快捷点选或输入任意国内城市/区县）';
+    }
+  }catch(err){ /* ignore */ }
 }
 
 function syncManualKind(){
@@ -1555,6 +1672,32 @@ async function sendFeishuDailyReport(){
     toast(r.summary || '经营日报已推送到飞书群');
   }catch(err){ toast(err.message); }
 }
+document.getElementById('store-weather-pill').addEventListener('click', () => switchView('device'));
+document.querySelectorAll('.wx-preset-btn').forEach(b => b.addEventListener('click', () => {
+  document.getElementById('wx-location').value = b.dataset.loc;
+}));
+document.getElementById('weather-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const loc = document.getElementById('wx-location').value.trim();
+  if (!loc) return toast('请先输入或点选门店所在城市');
+  try{
+    const r = await api('/api/weather/location', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({location: loc})
+    });
+    toast(r.message || `门店位置已设为「${loc}」`);
+    loadWeatherStatus();
+    loadOverview();
+  }catch(err){ toast(err.message); }
+});
+document.getElementById('wx-refresh-btn').addEventListener('click', async () => {
+  try{
+    const r = await api('/api/weather/refresh', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    toast(r.message || '天气已刷新');
+    loadWeatherStatus();
+    loadOverview();
+  }catch(err){ toast(err.message); }
+});
 document.getElementById('quick-feishu-report-btn').addEventListener('click', sendFeishuDailyReport);
 document.getElementById('fs-report-btn').addEventListener('click', sendFeishuDailyReport);
 document.getElementById('feishu-form').addEventListener('submit', async (e) => {
@@ -1971,6 +2114,18 @@ def make_web_console_server(
                 self._send_json(200, {"ok": True, "wake": wake_word.load_config(db_path)})
                 return
 
+            if path == "/api/weather":
+                day = (qs.get("date") or [None])[0] or None
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "weather": weather_store.get_latest_weather(db_path, biz_date=day),
+                        "presets": weather_store.PRESET_LOCATIONS,
+                    },
+                )
+                return
+
             if path.startswith("/api/evidence/"):
                 fname = path[len("/api/evidence/"):]
                 ev = feishu_notify.safe_evidence_path(db_path, fname)
@@ -2149,6 +2304,48 @@ def make_web_console_server(
                     self._send_json(200, {"ok": True, "phrase": phrase, "pinyin": py, "default_gate": gate})
                     return
 
+                if path == "/api/weather/location":
+                    loc = str(body.get("location") or "").strip()
+                    prof = weather_store.save_store_location(
+                        db_path,
+                        loc,
+                        store_name=body.get("store_name"),
+                    )
+                    wx_err = ""
+                    if body.get("fetch_weather", True):
+                        try:
+                            weather_store.refresh_store_weather(db_path)
+                        except Exception as exc:
+                            wx_err = str(exc)
+                    if on_data_change:
+                        on_data_change("weather_updated")
+                    latest = weather_store.get_latest_weather(db_path)
+                    msg = f"门店位置已设为「{prof['display_name']}」"
+                    if latest.get("has_weather"):
+                        msg += f"，当前 {latest['summary']}"
+                    elif wx_err:
+                        msg += "（位置已存，天气稍后自动重试）"
+                    self._send_json(200, {"ok": True, "profile": prof, "weather": latest, "message": msg})
+                    return
+
+                if path == "/api/weather/refresh":
+                    prof = weather_store.load_store_profile(db_path)
+                    if not prof.get("location"):
+                        self._send_json(400, {"ok": False, "need_location": True, "error": "尚未设置门店位置，请先设置所在城市"})
+                        return
+                    wx = weather_store.refresh_store_weather(db_path)
+                    if on_data_change:
+                        on_data_change("weather_updated")
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "weather": weather_store.get_latest_weather(db_path),
+                            "message": f"{wx['location']}天气已更新：{wx['summary']}",
+                        },
+                    )
+                    return
+
                 if path == "/api/feishu/config":
                     feishu_notify.save_config(
                         db_path,
@@ -2288,6 +2485,12 @@ class WebConsoleController:
     def status(self) -> dict:
         running = self._server is not None
         base_url = f"http://{self.host_ip}:{self.port}"
+        ps = self.auth.pin_status() if running else {
+            "pin_state": "off",
+            "pin_used": False,
+            "pin_remaining_sec": 0,
+            "pin_ttl_sec": int(self.auth.PIN_TTL_SECONDS),
+        }
         return {
             "running": running,
             "host_ip": self.host_ip,
@@ -2296,4 +2499,5 @@ class WebConsoleController:
             "qr_url": f"{base_url}/?token={self.auth.qr_token}" if running else "",
             "pin": self.auth.pin if running else "",
             "active_sessions": self.auth.active_sessions(),
+            **ps,
         }
