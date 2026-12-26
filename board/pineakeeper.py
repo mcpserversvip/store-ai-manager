@@ -1849,14 +1849,16 @@ def run_app(
                     _on_stage(f"① 已拍下 {shot_size[0]}×{shot_size[1]} 原图（可移开纸单）")
                     state.set_toast("已锁存高清原图，可移开单据，识别中...", C_BLUE, duration=2.4)
                     draft = chestnut_ops.scan_document_to_draft(
-                        str(shot), db_path=target_db, kind="sale", on_stage=_on_stage
+                        str(shot), db_path=target_db, kind="sale", ttl_seconds=180, on_stage=_on_stage
                     )
                     state.receipt_preview_mode = False
                     state._reload_pending_receipts()
                     state.refresh_metrics()
                     src_tag = "打印单" if draft.get("source") == "camera_printed" else "手写单"
+                    n_ln = len(draft.get("lines") or [])
+                    cnt_part = f"（共{n_ln}笔）" if n_ln > 1 else ""
                     jev_part = f"·Jev {draft['ocr_score']:.2f}" if draft.get("ocr_score") is not None else ""
-                    state.receipt_last_msg = f"{src_tag}#{draft['draft_id']}{jev_part}已生成，可语音或点屏整单确认"
+                    state.receipt_last_msg = f"{src_tag}#{draft['draft_id']}{cnt_part}{jev_part}已生成，点【整单确认】一次入账"
                     state.set_toast(state.receipt_last_msg, C_GREEN, duration=3.8)
                     audio.play("confirm")
                 except Exception as exc:

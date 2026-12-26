@@ -267,6 +267,55 @@ class ChestnutOpsTests(unittest.TestCase):
         with self.assertRaises(chestnut_ops.StallOpError):
             chestnut_ops.confirm_draft(self.db, draft["draft_id"], confirmed_by="touch", now_fn=lambda: self.now)
 
+    def test_scan_single_page_multiple_entries_one_click_confirm_and_vlm_retry(self):
+        """验证一页多笔不同客户账目一次性拍照抽取、VLM 偶发空返回自动重试、以及单次整单确认分客户入账。"""
+        from unittest import mock
+        from board import pineakeeper_web
+        from src.clients import minicpm
+
+        vlm_attempts = [0]
+
+        def fake_ocr(_img, prompt="Text Recognition:"):
+            return "内江 李三哥 107 200元"
+
+        def fake_jev(_img, text):
+            return 0.003 if "107" in text else 0.18
+
+        def fake_vision(_prompt, _imgs, model=None, max_tokens=2048):
+            self.assertGreaterEqual(max_tokens, 2048)
+            vlm_attempts[0] += 1
+            if vlm_attempts[0] == 1:
+                raise RuntimeError("视觉调用返回空 content")
+            return (
+                '{"raw_text":"李三哥 勾7 200斤 1600元\\n老王 迁西大标 6袋50斤装 900元\\n张姐 冰板栗 100斤 1200元",'
+                '"doc_type":"handwritten","doc_no":null,"customer":null,'
+                '"lines":['
+                '{"customer":"李三哥","variety":"勾7","qty":200,"unit":"斤","amount":1600},'
+                '{"customer":"老王","variety":"迁西板栗","grade":"大标","qty":6,"unit":"袋","bag_weight_jin":50,"amount":900},'
+                '{"customer":"张姐","variety":"冰板栗","qty":100,"unit":"斤","amount":1200}'
+                ']}'
+            )
+
+        with mock.patch.object(minicpm, "ocr", side_effect=fake_ocr), \
+             mock.patch.object(minicpm, "jev_score", side_effect=fake_jev), \
+             mock.patch.object(minicpm, "ask_vision", side_effect=fake_vision):
+            draft = chestnut_ops.scan_document_to_draft(
+                "multi_page.jpg", db_path=self.db, now_fn=lambda: self.now
+            )
+
+        self.assertEqual(vlm_attempts[0], 2)
+        self.assertEqual(len(draft["lines"]), 3)
+        self.assertEqual([ln["customer"] for ln in draft["lines"]], ["李三哥", "老王", "张姐"])
+        self.assertAlmostEqual(draft["total_amount_yuan"], 3700.0)
+        self.assertIn("共3笔", draft["summary"])
+        # Jev=0.18 仅软提示，整单确认一次将 3 笔按各自客户全部入账
+        res = chestnut_ops.confirm_draft(self.db, draft["draft_id"], confirmed_by="touch", now_fn=lambda: self.now)
+        self.assertTrue(res["ok"])
+        rows = pineakeeper_web.query_ledger_rows(self.db, biz_date=self.now.date().isoformat())
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({r["customer"] for r in rows}, {"李三哥", "老王", "张姐"})
+        self.assertAlmostEqual(sum(r["amount_yuan"] for r in rows), 3700.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1151,14 +1151,17 @@ class ModernRenderer:
         row = state.current_pending_receipt()
 
         if draft is not None and not state.receipt_busy and not state.receipt_preview_mode:
-            # 现代纯白大字整单核对卡
-            has_warn = bool(draft.get("warnings"))
-            accent = AMBER if has_warn else (EMERALD if draft["kind"] == "sale" else SKY)
-            soft = AMBER_SOFT if has_warn else (EMERALD_SOFT if draft["kind"] == "sale" else SKY_SOFT)
+            # 现代纯白大字整单核对卡（区分「硬拦截：算术/校验错」与「软提示：Jev偏低仍可直接确认」）
+            lines_all = draft.get("lines") or []
+            hard_probs = [f"第{ln.get('line_no', i+1)}行：{ln['problem']}" for i, ln in enumerate(lines_all) if ln.get("problem")]
+            has_hard_block = bool(hard_probs)
+            has_soft_warn = bool(draft.get("warnings")) and not has_hard_block
+            accent = ROSE if has_hard_block else (AMBER if has_soft_warn else (EMERALD if draft["kind"] == "sale" else SKY))
+            soft = ROSE_SOFT if has_hard_block else (AMBER_SOFT if has_soft_warn else (EMERALD_SOFT if draft["kind"] == "sale" else SKY_SOFT))
             _draw_shadow_card(draw, (vx, vy, vx + vw, vy + vh), radius=18, fill=SURFACE, outline=accent, outline_w=2)
 
             src_map = {"voice": "语音录入", "camera_handwritten": "手写单", "camera_printed": "打印单", "touch": "触屏"}
-            kind_lbl = "销售草稿" if draft["kind"] == "sale" else "库房取货"
+            kind_lbl = f"{len(lines_all)}笔销售" if (draft["kind"] == "sale" and len(lines_all) > 1) else ("销售草稿" if draft["kind"] == "sale" else "库房取货")
             hdr_txt = f"{src_map.get(draft.get('source'), '草稿')} · {kind_lbl} #{draft['draft_id']}"
             w_pill = _draw_pill(draw, vx + 14, vy + 14, hdr_txt, self.fonts.get(13), bg=soft, fg=accent, dot_color=accent, h=26)
             jev_score = draft.get("ocr_score")
@@ -1184,44 +1187,71 @@ class ModernRenderer:
                     jev_w += 8
                 except (TypeError, ValueError):
                     jev_w = 0
-            cust = f"客户：{draft['customer']}" if draft.get("customer") else ("入门店现货" if draft["kind"] == "pickup" else "散客")
+            distinct_custs = {str(ln.get("customer") or "").strip() for ln in lines_all if str(ln.get("customer") or "").strip()}
+            multi_cust = len(distinct_custs) > 1
+            if multi_cust:
+                cust = f"多客户({len(distinct_custs)}位)"
+            else:
+                cust = f"客户：{draft['customer']}" if draft.get("customer") else ("入门店现货" if draft["kind"] == "pickup" else "散客")
             avail_cust_w = max(36, vw - w_pill - 34 - jev_w)
             draw.text((vx + 22 + w_pill, vy + 19), _truncate(draw, cust, self.fonts.get(13), avail_cust_w), font=self.fonts.get(13), fill=INK_SUB)
             draw.line((vx + 14, vy + 50, vx + vw - 14, vy + 50), fill=BORDER, width=1)
 
-            ly = vy + 60
-            for ln in draft["lines"][:3]:
-                # 每行明细：品种 + 规格/袋色胶囊 + 换算数量 + 金额
-                name_txt = ln["variety_name"]
-                draw.text((vx + 16, ly), name_txt, font=self.fonts.get(17), fill=ROSE if ln.get("problem") else INK)
-                px = vx + 16 + int(draw.textlength(name_txt, font=self.fonts.get(17))) + 8
-                if ln.get("grade"):
-                    px += _draw_pill(draw, px, ly + 1, ln["grade"], self.fonts.get(11), bg=CHESTNUT_SOFT, fg=CHESTNUT, pad_x=6, h=20) + 5
-                if ln.get("bag_color"):
+            # 一页多笔自动紧凑排版（<=3 笔用宽松行距，>=4 笔紧凑展示最多 4 笔 + 剩余笔数提示）
+            compact = len(lines_all) >= 4
+            max_show = 4 if compact else 3
+            step_y = 40 if compact else 54
+            ly = vy + (55 if compact else 60)
+            for ln in lines_all[:max_show]:
+                px = vx + 16
+                if multi_cust and ln.get("customer"):
+                    c_lbl = _truncate(draw, str(ln["customer"]), self.fonts.get(11), 78)
+                    px += _draw_pill(draw, px, ly + (0 if compact else 1), c_lbl, self.fonts.get(11), bg=SKY_SOFT, fg=SKY_DARK, pad_x=6, h=19) + 5
+                name_font = self.fonts.get(15 if compact else 17)
+                name_txt = _truncate(draw, ln["variety_name"], name_font, max(70, vx + vw - 110 - px))
+                draw.text((px, ly), name_txt, font=name_font, fill=ROSE if ln.get("problem") else INK)
+                px += int(draw.textlength(name_txt, font=name_font)) + 6
+                if ln.get("grade") and px < vx + vw - 115:
+                    px += _draw_pill(draw, px, ly + (0 if compact else 1), ln["grade"], self.fonts.get(11), bg=CHESTNUT_SOFT, fg=CHESTNUT, pad_x=5, h=19) + 4
+                if ln.get("bag_color") and px < vx + vw - 95:
                     bc_bg, bc_fg = BAG_COLOR_STYLES.get(ln["bag_color"], (SLATE_SOFT, SLATE))
-                    _draw_pill(draw, px, ly + 1, ln["bag_color"], self.fonts.get(11), bg=bc_bg, fg=bc_fg, dot_color=bc_fg, pad_x=6, h=20)
+                    _draw_pill(draw, px, ly + (0 if compact else 1), ln["bag_color"], self.fonts.get(11), bg=bc_bg, fg=bc_fg, dot_color=bc_fg, pad_x=5, h=19)
 
                 qty_s = (
                     f"{ln['pack_qty']:g}袋 × {ln['bag_weight_jin']:g}斤 = {ln['base_qty']:g}斤"
                     if ln.get("pack_unit") == "袋" and ln.get("bag_weight_jin")
                     else f"{ln['base_qty']:g} {ln['base_unit']}"
                 )
-                draw.text((vx + 16, ly + 26), qty_s, font=self.fonts.get(14), fill=INK_SUB)
+                draw.text((vx + 16, ly + (19 if compact else 26)), qty_s, font=self.fonts.get(12 if compact else 14), fill=INK_SUB)
                 if draft["kind"] == "sale":
+                    amt_font = self.fonts.get(15 if compact else 17)
                     amt_s = f"¥{ln['amount_cents']/100:,.2f}"
-                    aw = draw.textlength(amt_s, font=self.fonts.get(17))
-                    draw.text((vx + vw - 16 - aw, ly + 22), amt_s, font=self.fonts.get(17), fill=EMERALD_DARK)
-                ly += 54
+                    aw = draw.textlength(amt_s, font=amt_font)
+                    draw.text((vx + vw - 16 - aw, ly + (16 if compact else 22)), amt_s, font=amt_font, fill=EMERALD_DARK)
+                ly += step_y
 
-            # 底部汇总栏
-            draw.rounded_rectangle((vx + 12, vy + vh - 68, vx + vw - 12, vy + vh - 12), radius=12, fill=ROSE_SOFT if has_warn else SURFACE_ALT)
-            if has_warn:
-                draw.text((vx + 22, vy + vh - 58), _truncate(draw, f"拦截：{draft['warnings'][0]}", self.fonts.get(13), vw - 44), font=self.fonts.get(13), fill=ROSE)
+            if len(lines_all) > max_show:
+                more_txt = f"…还有 {len(lines_all) - max_show} 笔（整单确认将全部一次性入账）"
+                draw.text((vx + 16, vy + vh - 86), more_txt, font=self.fonts.get(12), fill=CHESTNUT)
+
+            # 底部汇总栏：硬拦截红底禁入账 / 软提示琥珀底可直接确认 / 正常浅灰底
+            foot_bg = ROSE_SOFT if has_hard_block else (AMBER_SOFT if has_soft_warn else SURFACE_ALT)
+            draw.rounded_rectangle((vx + 12, vy + vh - 68, vx + vw - 12, vy + vh - 12), radius=12, fill=foot_bg)
+            if has_hard_block:
+                draw.text((vx + 22, vy + vh - 58), _truncate(draw, f"拦截：{hard_probs[0]}", self.fonts.get(13), vw - 44), font=self.fonts.get(13), fill=ROSE)
                 draw.text((vx + 22, vy + vh - 34), "请核对或取消，算术不符禁止入账", font=self.fonts.get(12), fill=INK_SUB)
             else:
-                tot = f"合计 {draft['total_base_qty']:g} 斤  ·  ¥{draft['total_amount_yuan']:,.2f}" if draft["kind"] == "sale" else f"合计入库 {draft['total_base_qty']:g} 斤（不计销售额）"
-                draw.text((vx + 22, vy + vh - 58), tot, font=self.fonts.get(15), fill=INK)
-                draw.text((vx + 22, vy + vh - 34), "可直接说「确认入账」或点右侧【整单确认】", font=self.fonts.get(12), fill=CHESTNUT)
+                cnt_s = f"共{len(lines_all)}笔 · " if len(lines_all) > 1 else ""
+                tot = (
+                    f"{cnt_s}合计 {draft['total_base_qty']:g} 斤 · ¥{draft['total_amount_yuan']:,.2f}"
+                    if draft["kind"] == "sale"
+                    else f"{cnt_s}合计入库 {draft['total_base_qty']:g} 斤（不计销售额）"
+                )
+                draw.text((vx + 22, vy + vh - 58), _truncate(draw, tot, self.fonts.get(15), vw - 44), font=self.fonts.get(15), fill=INK)
+                if has_soft_warn:
+                    draw.text((vx + 22, vy + vh - 34), "提示：Jev 偏低，核对无误可直接点【整单确认】", font=self.fonts.get(12), fill=AMBER)
+                else:
+                    draw.text((vx + 22, vy + vh - 34), "可直接说「确认入账」或点右侧【整单确认】", font=self.fonts.get(12), fill=CHESTNUT)
 
         elif row is not None and not state.receipt_busy and not state.receipt_preview_mode:
             has_prob = bool(row.get("problem"))
