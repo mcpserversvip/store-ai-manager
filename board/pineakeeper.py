@@ -35,6 +35,7 @@ from board.pineakeeper_ui import (
     C_BLUE,
     C_GREEN,
     C_RED,
+    C_SLATE,
     SCREEN_H,
     SCREEN_W,
     PineaKeeperState,
@@ -99,6 +100,9 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "5. 只有店长明确说出确认（如「确认」「确认入账」「没问题记上」）后，才调用 confirm_draft 完成正式入账与库存更新；"
         "如果店长说「取消」「不对」「作废」，调用 cancel_draft。闲聊、询价、旁人插话绝不建草稿也不确认！"
         "【拍单】店长说拍手写单或打印单时调用 request_capture(kind='receipt')，告知屏幕已切入拍单框。"
+        "【网页工作台控制】店长说「打开网页」「开启网页服务」「关掉网页」「关闭网页服务」「查网页口令」时，调用 set_web_service(action='open'|'close'|'status')；开启后清晰播报6位口令与网址。"
+        "【闭店值守控制（关闭须刷脸）】店长说「打开闭店值守」「开启夜间值守」「进入闭店模式」时，调用 set_patrol_mode(action='open')；店长说「关闭闭店值守」「解除闭店值守」「退出闭店」「关掉值守」时，必须调用 set_patrol_mode(action='close') 触发端侧员工人脸识别验证，绝不可未经工具核验就口头答应关闭。"
+        "【实时人脸打卡】员工说「我要打卡」「打开人脸打卡」「准备签到」「准备签退」时调用 open_attendance；员工说「确认签到」「确认打卡」「确认签退」「帮我签到/签退」时调用 confirm_attendance(direction='in'|'out') 完成端侧人脸核验与落库；仅当用户明确说「模拟签到/模拟签退」演示时才传 sim_mode='sim_in'|'sim_out'，否则绝不伪造时段。"
         "【飞书日报】店长说把今天经营日报或账单汇总发到飞书群时，调用 send_feishu_report（问今天时省略 date 参数）。"
         "【休眠省流】店长说「先休息」「退下」「休眠」「没事了挂吧」时，调用 sleep_voice，简短告别即可。"
         "【工具调用与口播节奏】仅在需要查新数据或执行新操作时调用工具；普通打招呼、闲聊、复述确认或刚查过的数据不要重复调用工具，避免播报中途停顿。"
@@ -342,6 +346,84 @@ def build_headless_o5_config(
             "background": False,
         },
         {
+            "name": "set_web_service",
+            "description": "开启、关闭或查询松果掌柜局域网网页工作台服务（开启后屏幕自动展示免密扫码二维码与6位登录口令）。",
+            "url": f"{base_url}/tools/set_web_service",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "操作类型：open（打开网页服务）、close（关闭网页服务）或 status（查询状态）",
+                    },
+                },
+                "required": ["action"],
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "set_patrol_mode",
+            "description": "开启、关闭或查询闭店值守模式（含六轴防搬动与定时双帧巡检）。注意：关闭闭店值守必须经过端侧员工人脸识别验证，未通过则拒绝关闭。",
+            "url": f"{base_url}/tools/set_patrol_mode",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "操作类型：open（开启闭店值守）、close（验证员工人脸并关闭闭店值守）或 status（查询状态）",
+                    },
+                    "sim_night": {
+                        "type": "boolean",
+                        "description": "仅当用户明确要求模拟闭店演示时传 true，默认省略",
+                    },
+                },
+                "required": ["action"],
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "open_attendance",
+            "description": "打开实时人脸打卡页面并启动端侧 NPU 人脸识别，汇报当前是否识别到已录入员工。",
+            "url": f"{base_url}/tools/open_attendance",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string",
+                        "description": "打卡方向：in（签到/上班）或 out（签退/下班），可省略",
+                    },
+                    "sim_mode": {
+                        "type": "string",
+                        "description": "仅当用户明确要求模拟时段演示时传 sim_in 或 sim_out，恢复真实时段传 real，默认省略",
+                    },
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "confirm_attendance",
+            "description": "在员工正对镜头并通过端侧 NPU 人脸核验后，完成本人签到或签退并正式落库；未录入人脸、非本人或非打卡时段一律拦截。",
+            "url": f"{base_url}/tools/confirm_attendance",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string",
+                        "description": "打卡方向：in（签到/上班，默认）或 out（签退/下班）",
+                    },
+                    "sim_mode": {
+                        "type": "string",
+                        "description": "仅当用户明确要求模拟时段演示时传 sim_in 或 sim_out，默认省略",
+                    },
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
             "name": "sleep_voice",
             "description": "当店长说先休息、退下、休眠、没事了挂吧时调用，回复告别语后自动断连进入离线省流待唤醒模式。",
             "url": f"{base_url}/tools/sleep_voice",
@@ -524,6 +606,10 @@ CHESTNUT_ROUTES = {
     "/tools/query_attendance",
     "/tools/query_patrol_status",
     "/tools/send_feishu_report",
+    "/tools/set_web_service",
+    "/tools/set_patrol_mode",
+    "/tools/open_attendance",
+    "/tools/confirm_attendance",
     "/tools/sleep_voice",
 }
 
@@ -533,6 +619,7 @@ def make_observable_lab_server(
     *,
     port: int = 8001,
     on_tool_call=None,
+    runtime_hooks: Optional[dict] = None,
 ):
     """在 lab_tools 本地回环服务基础上增加板栗两阶段进销存工具与实时 UI 回调。"""
     server = lab_tools.make_lab_server(db_path, db_path, port=port)
@@ -654,6 +741,17 @@ def make_observable_lab_server(
                     return {"ok": False, "answer": str(exc)}
             if path == "/tools/sleep_voice":
                 return {"ok": True, "sleep": True, "answer": "好的，我先进入省流待命，有事随时喊我。"}
+            if path in (
+                "/tools/set_web_service",
+                "/tools/set_patrol_mode",
+                "/tools/open_attendance",
+                "/tools/confirm_attendance",
+            ):
+                hook_key = path.removeprefix("/tools/")
+                hook = (runtime_hooks or {}).get(hook_key)
+                if callable(hook):
+                    return hook(args)
+                return {"ok": False, "answer": "当前运行模式未挂载设备实时控制服务。"}
             if path == "/tools/query_attendance":
                 return chestnut_ops.query_attendance_summary(
                     db_target,
@@ -1041,7 +1139,7 @@ def run_app(
                 and bool(wake_cfg_box["cfg"].get("enabled"))
                 and wake_ctrl is not None
                 and wake_ctrl.available
-                and state.page not in ("patrol", "attendance")
+                and not state.boss_voice_busy
             )
 
         def _enter_standby_locked(*, update_ticker: bool = False) -> str:
@@ -1078,7 +1176,7 @@ def run_app(
 
         def _on_wake_triggered(phrase: str, score: float) -> None:
             with voice_mode_lock:
-                if not state.running or stop_event.is_set() or state.page in ("patrol", "attendance"):
+                if not state.running or stop_event.is_set() or state.boss_voice_busy:
                     return
                 if voice.is_active():
                     return
@@ -1118,17 +1216,19 @@ def run_app(
                     name="pineakeeper-wake-ack-prewarm",
                     daemon=True,
                 ).start()
-                if not voice.is_active() and state.page not in ("patrol", "attendance"):
+                if not voice.is_active() and not state.boss_voice_busy:
                     if new_cfg.get("enabled") and wake_ctrl.available:
                         wake_ctrl.reload(new_cfg)
                         state.voice_state = "standby"
                         state.voice_ticker = f"喊「{state.wake_primary_phrase}」唤醒对话，或点顶栏直接开启"
                     else:
                         wake_ctrl.stop()
-                        if not new_cfg.get("enabled") and start_voice:
+                        if not new_cfg.get("enabled") and start_voice and state.page != "patrol":
                             _activate_o5_locked(from_wake=False)
                         else:
                             state.voice_state = "paused"
+
+        runtime_hooks: dict = {}
 
         # 挂载本地 HTTP 工具服务（实时推送 O5 工具结果到屏幕看板与核对卡）
         def _on_tool_call(route: str, payload: dict) -> None:
@@ -1141,7 +1241,8 @@ def run_app(
             if route in ("/tools/draft_sale_order", "/tools/draft_warehouse_pickup"):
                 if payload.get("ok"):
                     state.receipt_preview_mode = False
-                    state.on_voice_event(route, ans, auto_page="receipt")
+                    auto_p = None if state.page == "patrol" else "receipt"
+                    state.on_voice_event(route, ans, auto_page=auto_p)
                 else:
                     state.on_voice_event(route, ans or "请补充每袋斤数或金额")
             elif route in ("/tools/confirm_draft", "/tools/cancel_draft"):
@@ -1160,19 +1261,32 @@ def run_app(
                 state.on_voice_event(route, ans or "已查询门店闭店值守状态")
             elif route == "/tools/send_feishu_report":
                 state.on_voice_event(route, ans or "已推送经营日报到飞书群")
+            elif route in (
+                "/tools/set_web_service",
+                "/tools/set_patrol_mode",
+                "/tools/open_attendance",
+                "/tools/confirm_attendance",
+            ):
+                if ans:
+                    state.on_voice_event(route, ans)
             elif route == "/tools/pending":
                 state.on_voice_event(route, ans or f"待核 {payload.get('pending_count')} 笔")
             elif route == "/tools/ledger":
                 state.on_voice_event(route, ans or "已查询今日销售")
             elif route == "/tools/request_capture":
-                state.receipt_preview_mode = True
-                state.on_voice_event(route, ans or "已登记拍单，请对准绿框拍照", auto_page="receipt")
+                if state.page == "patrol":
+                    state.on_voice_event(route, ans or "当前处于闭店值守，请先刷脸解除值守后再拍单")
+                else:
+                    state.receipt_preview_mode = True
+                    state.on_voice_event(route, ans or "已登记拍单，请对准绿框拍照", auto_page="receipt")
             elif route == "/tools/stock_status":
                 state.on_voice_event(route, ans or "已查询货位可售状态")
             elif route == "/tools/draft_reservation":
                 state.on_voice_event(route, ans or "已生成留货草稿，请在屏上确认")
 
-        server = make_observable_lab_server(target_db, port=port, on_tool_call=_on_tool_call)
+        server = make_observable_lab_server(
+            target_db, port=port, on_tool_call=_on_tool_call, runtime_hooks=runtime_hooks
+        )
         server.auth.grant(grant_seconds)
         server_thread = threading.Thread(target=server.serve_forever, name="pineakeeper-http", daemon=True)
         server_thread.start()
@@ -1212,6 +1326,9 @@ def run_app(
         state.fill_light_mode = fill_light.mode
         state.key_available = key_watcher.available
         state.face_engine_available = face_rec.available
+        state.has_enrolled_face_file = face_rec.has_saved_faces_file()
+        face_frame_event = threading.Event()
+        patrol_voice_verify_in_progress = [False]
         vs_alarm = alarm_speaker.voice_status()
         state.offline_tts_ready = alarm_speaker.any_ready()
         state.boss_voice_cloned = vs_alarm["engine"] == "voxcpm2_cloned"
@@ -1222,20 +1339,29 @@ def run_app(
             target_db, sh, draft_summary=summary
         )
 
-        def _on_enter_attendance():
-            with voice_mode_lock:
-                if wake_ctrl is not None and wake_ctrl.is_active():
-                    wake_ctrl.pause()
-                    if not voice.is_active():
-                        state.voice_state = "paused"
-            if face_rec.available:
-                face_rec.open()
+        def _open_face_rec_safe() -> bool:
+            if not face_rec.available:
+                return False
+            with cam_lock:
+                ok = face_rec.open()
                 state.enrolled_staff_ids = face_rec.enrolled_ids
+                state.has_enrolled_face_file = face_rec.has_saved_faces_file()
+                return ok
+
+        def _close_face_rec_safe() -> None:
+            if face_rec is None:
+                return
+            with cam_lock:
+                if state.page == "attendance" or (state.page == "patrol" and state.patrol_verify_active):
+                    return
+                face_rec.close()
+
+        def _on_enter_attendance():
+            _open_face_rec_safe()
 
         def _on_leave_attendance():
             face_enroll_req["staff_id"] = None
-            if face_rec is not None:
-                face_rec.close()
+            _close_face_rec_safe()
             with voice_mode_lock:
                 if not voice.is_active() and _can_run_wake():
                     _enter_standby_locked()
@@ -1245,13 +1371,17 @@ def run_app(
 
         def _do_face_remove(staff_id: str) -> dict:
             if face_rec is not None and face_rec.available:
-                res = face_rec.remove(staff_id)
-                state.enrolled_staff_ids = face_rec.enrolled_ids
-                return res
+                with cam_lock:
+                    res = face_rec.remove(staff_id)
+                    state.enrolled_staff_ids = face_rec.enrolled_ids
+                    state.has_enrolled_face_file = face_rec.has_saved_faces_file()
+                    return res
             return {"ok": False, "enrolled_ids": []}
 
         state.callbacks["on_enter_attendance"] = _on_enter_attendance
         state.callbacks["on_leave_attendance"] = _on_leave_attendance
+        state.callbacks["on_start_patrol_verify"] = _open_face_rec_safe
+        state.callbacks["on_stop_patrol_verify"] = _close_face_rec_safe
         state.callbacks["face_enroll"] = _req_face_enroll
         state.callbacks["face_remove"] = _do_face_remove
 
@@ -1472,6 +1602,11 @@ def run_app(
                             ev_path = None
                     if fill_light is not None:
                         fill_light.trigger_alert_strobe()
+                    if voice is not None and voice.is_active():
+                        with voice_mode_lock:
+                            if voice.is_active():
+                                voice.stop()
+                                _enter_standby_locked(update_ticker=False)
                     spoken = alarm_speaker.speak_alarm("intrusion") if alarm_speaker is not None else "off"
                     if spoken != "playing":
                         audio.play("error")
@@ -1499,14 +1634,23 @@ def run_app(
         patrol_stop = threading.Event()
         patrol_thread_holder: dict[str, Optional[threading.Thread]] = {"t": None}
 
-        def _toggle_patrol_auto(running: bool, *, sim_night: bool = False):
+        def _toggle_patrol_auto(running: bool, *, sim_night: bool = False, delay_first_sec: float = 0.0):
             if not running:
                 patrol_stop.set()
                 return
             patrol_stop.clear()
 
             def _loop():
+                if delay_first_sec > 0:
+                    end_d = time.monotonic() + float(delay_first_sec)
+                    while time.monotonic() < end_d:
+                        if patrol_stop.is_set() or stop_event.is_set() or state.page != "patrol":
+                            return
+                        time.sleep(0.25)
                 while not patrol_stop.is_set() and not stop_event.is_set() and state.page == "patrol":
+                    if state.patrol_verify_active:
+                        time.sleep(0.5)
+                        continue
                     _run_patrol_once(sim_night=state.patrol_sim_night)
                     state.refresh_metrics()
                     for _ in range(60):
@@ -1527,9 +1671,12 @@ def run_app(
 
             def _job():
                 try:
-                    # 闭店页已暂停 O5；额外兜底确保语音停止释放麦克风
-                    if voice is not None and voice.is_active():
-                        voice.stop()
+                    # 录音独占板载麦克风：先暂停唤醒与 O5
+                    with voice_mode_lock:
+                        if wake_ctrl is not None:
+                            wake_ctrl.pause()
+                        if voice is not None and voice.is_active():
+                            voice.stop()
                     res = alarm_speaker.record_and_clone_boss_voice(duration_sec=5)
                     st_v = alarm_speaker.voice_status()
                     state.offline_tts_ready = alarm_speaker.any_ready()
@@ -1546,6 +1693,9 @@ def run_app(
                         audio.play("error")
                 finally:
                     state.boss_voice_busy = False
+                    with voice_mode_lock:
+                        if not voice.is_active() and _can_run_wake():
+                            _enter_standby_locked(update_ticker=False)
 
             threading.Thread(target=_job, name="pineakeeper-vox-clone", daemon=True).start()
 
@@ -1564,11 +1714,12 @@ def run_app(
         if imu_reader.available:
             state.imu_patrol_status = f"{imu_reader.chip_name} 物理防搬动就绪"
 
-        def _on_enter_patrol():
-            with voice_mode_lock:
-                if wake_ctrl is not None:
-                    wake_ctrl.pause()
-                voice.stop()
+        def _on_enter_patrol(*, stop_voice_now: bool = True):
+            if stop_voice_now:
+                with voice_mode_lock:
+                    voice.stop()
+                    # 闭店页停 O5 省流并释放外放给告警语音，但保留离线唤醒词待命（喊唤醒词可触发刷脸解除）
+                    _enter_standby_locked(update_ticker=False)
             if imu_reader.available:
                 # 不立刻抓手拿点屏时的歪角度，待放稳静置 1.5s 后自动锁定静置基准
                 tamper_guard.arm(None)
@@ -1577,6 +1728,8 @@ def run_app(
         def _on_leave_patrol():
             patrol_stop.set()
             tamper_guard.disarm()
+            state.patrol_verify_active = False
+            _close_face_rec_safe()
             if fill_light is not None:
                 fill_light.stop_strobe()
             if alarm_speaker is not None:
@@ -1585,15 +1738,339 @@ def run_app(
                 state.imu_patrol_status = f"{imu_reader.chip_name} 物理防搬动待命"
             if start_voice:
                 with voice_mode_lock:
-                    if wake_cfg_box["cfg"].get("enabled") and wake_ctrl is not None and wake_ctrl.available:
-                        _enter_standby_locked(update_ticker=True)
-                    else:
-                        _activate_o5_locked(from_wake=False)
+                    if not voice.is_active():
+                        if wake_cfg_box["cfg"].get("enabled") and wake_ctrl is not None and wake_ctrl.available:
+                            _enter_standby_locked(update_ticker=True)
+                        else:
+                            _activate_o5_locked(from_wake=False)
 
         def _on_leave_receipt():
             if fill_light is not None:
                 fill_light.set_active(False)
             gesture_guard.reset_cooldown(time.monotonic())
+
+        def _navigate_to_page(target: str) -> None:
+            prev = state.page
+            if prev == target:
+                return
+            state.page = target
+            state.voice_modal_open = False
+            if prev == "receipt":
+                _on_leave_receipt()
+            elif prev == "attendance":
+                state.attendance_faces = []
+                state.attendance_matched_staff_id = None
+                state.attendance_matched_score = 0.0
+                _on_leave_attendance()
+            if target == "attendance":
+                _on_enter_attendance()
+            elif target == "web":
+                state.web_status = web_ctrl.status()
+            elif target == "receipt":
+                state._reload_pending_receipts()
+                state.receipt_preview_mode = False
+
+        def _wait_fresh_face_frame(*, max_wait: float = 2.0, require_face: bool = True) -> None:
+            t0 = time.monotonic()
+            deadline = t0 + max(0.3, float(max_wait))
+            seen_fresh = False
+            while time.monotonic() < deadline and state.running and not stop_event.is_set():
+                face_frame_event.clear()
+                if state.attendance_face_updated_at > t0:
+                    seen_fresh = True
+                    if not require_face or state.attendance_faces:
+                        return
+                    if (time.monotonic() - t0) >= 1.2:
+                        return
+                face_frame_event.wait(timeout=0.12)
+            if not seen_fresh and state.attendance_face_updated_at > t0:
+                return
+
+        def _hook_set_web_service(args: dict) -> dict:
+            act = str(args.get("action") or "status").strip().lower()
+            if act in ("open", "start", "on", "enable", "开启", "打开"):
+                try:
+                    ws = web_ctrl.start()
+                    state.web_status = dict(ws)
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc), "answer": f"开启网页服务失败：{exc}"}
+                if state.page != "patrol":
+                    _navigate_to_page("web")
+                url = str(ws.get("url") or "")
+                pin = str(ws.get("pin") or "")
+                state.set_toast(f"语音已开启网页服务 · 口令 {pin}", C_GREEN, duration=3.5)
+                return {
+                    "ok": True,
+                    "running": True,
+                    "url": url,
+                    "pin": pin,
+                    "answer": f"网页服务已开启，网址 {url}，6位口令 {pin}，屏幕已显示扫码二维码。",
+                }
+            if act in ("close", "stop", "off", "disable", "关闭", "关掉"):
+                ws = web_ctrl.stop()
+                state.web_status = dict(ws)
+                if state.page == "web":
+                    _navigate_to_page("home")
+                state.set_toast("语音已关闭局域网网页服务", C_SLATE, duration=3.0)
+                return {"ok": True, "running": False, "answer": "局域网网页服务已关闭，外部端口已释放。"}
+            ws = web_ctrl.status()
+            state.web_status = dict(ws)
+            if ws.get("running"):
+                return {
+                    "ok": True,
+                    "running": True,
+                    "url": ws.get("url", ""),
+                    "pin": ws.get("pin", ""),
+                    "answer": f"网页服务当前已开启，网址 {ws.get('url', '')}，口令 {ws.get('pin', '')}，在线 {ws.get('active_sessions', 0)} 台设备。",
+                }
+            return {"ok": True, "running": False, "answer": "局域网网页服务当前处于关闭状态。"}
+
+        def _hook_set_patrol_mode(args: dict) -> dict:
+            act = str(args.get("action") or "status").strip().lower()
+            if act in ("open", "start", "on", "enable", "开启", "打开", "进入"):
+                if args.get("sim_night") is True:
+                    state.patrol_sim_night = True
+                prev = state.page
+                if prev != "patrol":
+                    state.page = "patrol"
+                    state.voice_modal_open = False
+                    if prev == "receipt":
+                        _on_leave_receipt()
+                    elif prev == "attendance":
+                        state.attendance_faces = []
+                        state.attendance_matched_staff_id = None
+                        state.attendance_matched_score = 0.0
+                        _on_leave_attendance()
+                    _on_enter_patrol(stop_voice_now=False)
+                if not state.patrol_auto_running:
+                    state.patrol_auto_running = True
+                    _toggle_patrol_auto(True, sim_night=state.patrol_sim_night, delay_first_sec=4.5)
+                state.patrol_last_msg = "语音已开启闭店值守（六轴防搬动 + 定时巡检）"
+                state.set_toast("已开启闭店值守，放稳设备即可守护", C_BLUE, duration=3.5)
+                # 让 O5 说完确认语后平滑切回离线待唤醒省流，同时释放外放给告警语音
+                if wake_cfg_box["cfg"].get("enabled") and wake_ctrl is not None and wake_ctrl.available:
+                    sleep_requested_at[0] = time.monotonic() + 4.4
+                return {
+                    "ok": True,
+                    "patrol_active": True,
+                    "answer": "已开启闭店值守，请放稳设备；如需关闭，喊我并验证员工人脸即可解除。",
+                }
+
+            if act in ("close", "stop", "off", "disable", "关闭", "解除", "退出", "关掉"):
+                if state.page != "patrol" and not state.patrol_auto_running:
+                    return {"ok": True, "patrol_active": False, "answer": "当前未开启闭店值守。"}
+                if not face_rec.available:
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "patrol_active": True,
+                        "reason": "face_engine_unavailable",
+                        "answer": "当前设备端侧人脸引擎不可用，无法进行人脸核验。",
+                    }
+                patrol_voice_verify_in_progress[0] = True
+                try:
+                    _open_face_rec_safe()
+                    if not state.enrolled_staff_ids:
+                        state.cancel_patrol_face_verify()
+                        return {
+                            "ok": False,
+                            "verified": False,
+                            "patrol_active": True,
+                            "reason": "no_enrolled_faces",
+                            "answer": "当前尚未录入任何员工人脸，无法通过人脸验证关闭闭店值守，请先在实时打卡中录入员工人脸。",
+                        }
+                    state.start_patrol_face_verify(
+                        duration=20.0,
+                        msg="语音请求关闭闭店值守 · 请已录入员工正对镜头验证",
+                    )
+                    _wait_fresh_face_frame(max_wait=2.2, require_face=True)
+                    with state._lock:
+                        faces_snap = list(state.attendance_faces)
+                        enrolled_snap = set(state.enrolled_staff_ids)
+                    verdict = face_id.evaluate_staff_face_verification(
+                        faces=faces_snap, enrolled_ids=enrolled_snap
+                    )
+                    if verdict["verified"]:
+                        sid = str(verdict["staff_id"])
+                        conf = verdict.get("confidence")
+                        res = state.disarm_patrol_verified(staff_id=sid, confidence=conf, via="voice")
+                        pct = int(round(float(conf or 0.0) * 100))
+                        return {
+                            "ok": True,
+                            "verified": True,
+                            "patrol_active": False,
+                            "staff_id": sid,
+                            "staff_name": res["staff_name"],
+                            "confidence": conf,
+                            "answer": f"员工人脸验证通过，识别为{res['staff_name']}，相似度百分之{pct}，已关闭闭店值守并返回主页。",
+                        }
+                    if verdict["reason"] == "face_unregistered":
+                        face_id.record_patrol_disarm_audit(
+                            target_db,
+                            verified=False,
+                            staff_id=None,
+                            reason=str(verdict["detail"]),
+                            confidence=verdict.get("confidence"),
+                            moment=state.now_dt(),
+                            via="voice",
+                        )
+                        state.refresh_metrics()
+                        state.patrol_verify_msg = "验证未通过：未录入员工人脸，拒绝关闭"
+                        state.set_toast("人脸核验未通过 · 拒绝关闭闭店值守", C_RED, duration=3.5)
+                        return {
+                            "ok": False,
+                            "verified": False,
+                            "patrol_active": True,
+                            "reason": "face_unregistered",
+                            "answer": "验证未通过，镜头前不是已录入员工人脸，拒绝关闭闭店值守。请由已录入员工正对镜头验证。",
+                        }
+                    if verdict["reason"] == "multiple_faces":
+                        state.patrol_verify_msg = str(verdict["detail"])
+                        return {
+                            "ok": False,
+                            "verified": False,
+                            "patrol_active": True,
+                            "reason": "multiple_faces",
+                            "verify_open": True,
+                            "answer": "镜头前检测到多张人脸，请仅由一位已录入员工正对镜头验证。",
+                        }
+                    state.patrol_verify_msg = "请已录入员工正对镜头，识别通过后自动解除"
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "patrol_active": True,
+                        "reason": "no_face",
+                        "verify_open": True,
+                        "answer": "已打开员工人脸验证画面，请正对镜头，识别通过后将自动关闭闭店值守。",
+                    }
+                finally:
+                    patrol_voice_verify_in_progress[0] = False
+
+            armed = state.page == "patrol" or state.patrol_auto_running
+            return {
+                "ok": True,
+                "patrol_active": armed,
+                "answer": "闭店值守当前正在运行中。" if armed else "闭店值守当前未开启。",
+            }
+
+        def _hook_open_attendance(args: dict) -> dict:
+            if state.page == "patrol":
+                return {
+                    "ok": False,
+                    "error": "patrol_armed",
+                    "answer": "当前处于闭店值守状态，请先通过员工人脸验证关闭闭店值守后再打卡。",
+                }
+            sim_m = args.get("sim_mode")
+            if sim_m in ("real", "sim_in", "sim_out"):
+                state.attendance_sim_mode = sim_m
+            _navigate_to_page("attendance")
+            _wait_fresh_face_frame(max_wait=1.8, require_face=True)
+            with state._lock:
+                mid = state.attendance_matched_staff_id
+                mscore = state.attendance_matched_score
+                p_cnt = state.attendance_person_count
+                has_enr = bool(state.enrolled_staff_ids)
+            d_raw = str(args.get("direction") or "").strip().lower()
+            act_hint = "确认签退" if d_raw in ("out", "sign_out", "clock_out", "签退", "下班") else "确认签到"
+            if mid:
+                sname = state.staff_name_by_id(mid)
+                pct = int(round(mscore * 100))
+                return {
+                    "ok": True,
+                    "page": "attendance",
+                    "matched_staff_id": mid,
+                    "matched_staff_name": sname,
+                    "confidence": round(mscore, 3),
+                    "answer": f"已打开人脸打卡，识别到{sname}，相似度百分之{pct}，请说「{act_hint}」完成打卡。",
+                }
+            if has_enr and p_cnt == 1:
+                return {
+                    "ok": True,
+                    "page": "attendance",
+                    "matched_staff_id": None,
+                    "answer": "已打开人脸打卡，当前镜头前为未录入人脸，禁止代打卡，请本人正对镜头或先在屏幕顶栏录入人脸。",
+                }
+            return {
+                "ok": True,
+                "page": "attendance",
+                "matched_staff_id": None,
+                "answer": f"已打开人脸打卡界面，请单人正对镜头识别人脸，识别通过后说「{act_hint}」。",
+            }
+
+        def _hook_confirm_attendance(args: dict) -> dict:
+            if state.page == "patrol":
+                return {
+                    "ok": False,
+                    "error": "patrol_armed",
+                    "answer": "当前处于闭店值守状态，请先通过员工人脸验证关闭闭店值守后再打卡。",
+                }
+            d_raw = str(args.get("direction") or "in").strip().lower()
+            direction = "out" if d_raw in ("out", "sign_out", "clock_out", "签退", "下班") else "in"
+            action_zh = "签退" if direction == "out" else "签到"
+            sim_m = args.get("sim_mode")
+            if sim_m in ("real", "sim_in", "sim_out"):
+                state.attendance_sim_mode = sim_m
+            if state.page != "attendance":
+                _navigate_to_page("attendance")
+                _wait_fresh_face_frame(max_wait=2.2, require_face=True)
+            elif (time.monotonic() - state.attendance_face_updated_at) > 0.8:
+                _wait_fresh_face_frame(max_wait=1.2, require_face=True)
+            out = state.execute_attendance_punch(direction=direction, via="voice")
+            res = out["result"]
+            staff = out["staff"]
+            verdict = out["verdict"]
+            if res.get("recorded"):
+                _navigate_to_page("home")
+                sim_tag = "模拟时段" if out["is_sim"] else ""
+                conf = verdict.get("confidence")
+                conf_part = f"相似度百分之{int(round(float(conf) * 100))}，" if conf is not None else ""
+                return {
+                    "ok": True,
+                    "recorded": True,
+                    "staff_id": staff["id"],
+                    "staff_name": staff["name"],
+                    "direction": direction,
+                    "confidence": conf,
+                    "answer": f"{sim_tag}人脸核验通过，{staff['name']}{action_zh}成功，{conf_part}当前今日在岗{state.metrics['clocked_in']}人。",
+                }
+            if res.get("duplicate"):
+                return {
+                    "ok": False,
+                    "recorded": False,
+                    "duplicate": True,
+                    "answer": f"{staff['name']}今日已完成{action_zh}，无需重复打卡。",
+                }
+            reason = str(res.get("reason") or verdict.get("reason") or "")
+            if reason == "outside_window":
+                hm = out["moment"].strftime("%H点%M分")
+                return {
+                    "ok": False,
+                    "recorded": False,
+                    "reason": reason,
+                    "answer": f"当前{hm}不在考勤时段内，签到为4点45至6点，签退为16点30至17点30；如需演示请说模拟{action_zh}。",
+                }
+            if reason in ("face_unregistered", "face_mismatch"):
+                return {
+                    "ok": False,
+                    "recorded": False,
+                    "reason": reason,
+                    "answer": f"{action_zh}拦截：{verdict['detail']}。",
+                }
+            return {
+                "ok": False,
+                "recorded": False,
+                "reason": reason,
+                "answer": f"{action_zh}拦截：未检测到单人正脸，请单人正对镜头后再说确认{action_zh}。",
+            }
+
+        runtime_hooks.update(
+            {
+                "set_web_service": _hook_set_web_service,
+                "set_patrol_mode": _hook_set_patrol_mode,
+                "open_attendance": _hook_open_attendance,
+                "confirm_attendance": _hook_confirm_attendance,
+            }
+        )
 
         def _handle_tamper_evidence_and_vlm(alert_id: int, detail: str):
             def _job():
@@ -1738,6 +2215,11 @@ def run_app(
                             state.imu_patrol_status = f"物理防搬动告警 · {evt['detail']}"
                             state.patrol_last_msg = f"[六轴告警] {evt['detail']}，正在高清抓拍并推飞书..."
                             state.set_toast(f"防搬动告警：{evt['detail']}", C_RED, duration=4.0)
+                            if voice is not None and voice.is_active():
+                                with voice_mode_lock:
+                                    if voice.is_active():
+                                        voice.stop()
+                                        _enter_standby_locked(update_ticker=False)
                             spoken = alarm_speaker.speak_alarm("tamper") if alarm_speaker is not None else "off"
                             if spoken != "playing":
                                 audio.play("error")
@@ -1749,11 +2231,16 @@ def run_app(
                             else:
                                 state.imu_patrol_status = f"{imu_reader.chip_name} 静置守护中 · 偏移 {tamper_guard.last_tilt_deg:.1f}°"
 
-            # 3. 实时取景（打卡页 640x480 26.8FPS；拍单页 1920x1080 所见即所得，点按瞬间零延迟锁存当前高清帧）
+            # 3. 实时取景（打卡/闭店人脸验证 640x480；拍单 1600x900 所见即所得）
             cam_frame = None
             yolo_boxes = []
+            patrol_verifying = state.page == "patrol" and state.patrol_verify_active
+            if patrol_verifying and not patrol_voice_verify_in_progress[0] and state.patrol_verify_until > 0 and now > state.patrol_verify_until:
+                state.cancel_patrol_face_verify(toast="员工人脸验证超时，继续保持闭店值守")
+                patrol_verifying = False
             need_preview = (
                 state.page == "attendance"
+                or patrol_verifying
                 or (
                     state.page == "receipt"
                     and (
@@ -1763,6 +2250,7 @@ def run_app(
                     and (not state.receipt_busy or receipt_capture_req.is_set())
                 )
             )
+            auto_disarm_candidate = None
             with cam_lock:
                 if fill_light is not None:
                     fill_light.set_active(bool(need_preview and state.page == "receipt" and not state.receipt_busy))
@@ -1788,24 +2276,45 @@ def run_app(
                             else:
                                 cam_frame = raw_frame
                                 if face_rec is not None and face_rec.available:
-                                    pend_sid = face_enroll_req.get("staff_id")
-                                    if pend_sid:
-                                        face_enroll_req["staff_id"] = None
-                                        eres = face_rec.enroll(cam_frame, pend_sid)
-                                        if eres.get("ok"):
-                                            state.enrolled_staff_ids = face_rec.enrolled_ids
-                                            sname = state.staff_name_by_id(pend_sid)
-                                            msg = f"已录入 {pend_sid} {sname} 人脸特征（纯本地存储）"
-                                            state.attendance_last_msg = msg
-                                            state.set_toast(msg, C_GREEN, duration=3.2)
-                                            audio.play("confirm")
-                                        else:
-                                            emsg = f"人脸录入未完成：{eres.get('error', '请重试')}"
-                                            state.attendance_last_msg = emsg
-                                            state.set_toast(emsg, C_RED, duration=3.2)
-                                            audio.play("error")
+                                    if state.page == "attendance":
+                                        pend_sid = face_enroll_req.get("staff_id")
+                                        if pend_sid:
+                                            face_enroll_req["staff_id"] = None
+                                            eres = face_rec.enroll(cam_frame, pend_sid)
+                                            if eres.get("ok"):
+                                                state.enrolled_staff_ids = face_rec.enrolled_ids
+                                                state.has_enrolled_face_file = face_rec.has_saved_faces_file()
+                                                sname = state.staff_name_by_id(pend_sid)
+                                                msg = f"已录入 {pend_sid} {sname} 人脸特征（纯本地存储）"
+                                                state.attendance_last_msg = msg
+                                                state.set_toast(msg, C_GREEN, duration=3.2)
+                                                audio.play("confirm")
+                                            else:
+                                                emsg = f"人脸录入未完成：{eres.get('error', '请重试')}"
+                                                state.attendance_last_msg = emsg
+                                                state.set_toast(emsg, C_RED, duration=3.2)
+                                                audio.play("error")
                                     faces_out, _ = face_rec.recognize_frame(cam_frame)
+                                    state.enrolled_staff_ids = face_rec.enrolled_ids
                                     state.update_attendance_faces(faces_out)
+                                    face_frame_event.set()
+                                    # 闭店刷脸核验窗开启时，连续 2 帧稳定识别到已录入员工即自动解除值守
+                                    if patrol_verifying and not patrol_voice_verify_in_progress[0]:
+                                        ver = face_id.evaluate_staff_face_verification(
+                                            faces=faces_out, enrolled_ids=state.enrolled_staff_ids
+                                        )
+                                        if ver["verified"]:
+                                            sid_v = str(ver["staff_id"])
+                                            if state.patrol_verify_last_sid == sid_v:
+                                                state.patrol_verify_streak += 1
+                                            else:
+                                                state.patrol_verify_last_sid = sid_v
+                                                state.patrol_verify_streak = 1
+                                            if state.patrol_verify_streak >= 2:
+                                                auto_disarm_candidate = (sid_v, ver.get("confidence"))
+                                        else:
+                                            state.patrol_verify_streak = 0
+                                            state.patrol_verify_last_sid = None
                                 else:
                                     det = _ensure_yolo()
                                     if det is not None:
@@ -1828,6 +2337,10 @@ def run_app(
                         _close_preview_cam()
                 else:
                     _close_preview_cam()
+            if auto_disarm_candidate is not None:
+                sid_d, conf_d = auto_disarm_candidate
+                state.disarm_patrol_verified(staff_id=sid_d, confidence=conf_d, via="face_auto")
+                audio.play("confirm")
 
             # 4. 智能自适应帧率渲染并推屏（动效/取景/触控 25~40FPS；纯静止待唤醒页降为 ~3FPS，释放整颗 CPU 给离线唤醒）
             now_r = time.monotonic()

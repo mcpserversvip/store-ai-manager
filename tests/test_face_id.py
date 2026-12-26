@@ -155,6 +155,102 @@ class FaceIdAttendanceTests(unittest.TestCase):
             self.assertEqual(ev_rm["event"], "face_removed")
             self.assertEqual(removed_events, ["S002"])
 
+    def test_patrol_disarm_employee_face_verification_and_audit(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = pineakeeper.ensure_persistent_db(Path(td) / "store.db")
+            clk = FakeClock()
+            fixed_now = datetime(2026, 12, 26, 7, 5, 0, tzinfo=SHANGHAI)
+
+            # 1. 纯逻辑验证：未录人脸 / 无人 / 多人 / 陌生人一律拒绝，已录员工通过
+            self.assertEqual(
+                face_id.evaluate_staff_face_verification(faces=[], enrolled_ids=set())["reason"],
+                "no_enrolled_faces",
+            )
+            self.assertEqual(
+                face_id.evaluate_staff_face_verification(faces=[], enrolled_ids={"S001"})["reason"],
+                "no_face",
+            )
+            self.assertEqual(
+                face_id.evaluate_staff_face_verification(
+                    faces=[
+                        {"box": (10, 10, 80, 80), "staff_id": "S001", "score": 0.9, "known": True},
+                        {"box": (150, 10, 80, 80), "staff_id": None, "score": 0.2, "known": False},
+                    ],
+                    enrolled_ids={"S001"},
+                )["reason"],
+                "multiple_faces",
+            )
+            v_stranger = face_id.evaluate_staff_face_verification(
+                faces=[{"box": (10, 10, 80, 80), "staff_id": None, "score": 0.41, "known": False}],
+                enrolled_ids={"S001"},
+            )
+            self.assertFalse(v_stranger["verified"])
+            self.assertEqual(v_stranger["reason"], "face_unregistered")
+
+            v_ok = face_id.evaluate_staff_face_verification(
+                faces=[{"box": (10, 10, 80, 80), "staff_id": "S001", "score": 0.91, "known": True}],
+                enrolled_ids={"S001"},
+            )
+            self.assertTrue(v_ok["verified"])
+            self.assertEqual(v_ok["staff_id"], "S001")
+
+            # 2. 状态机闭店值守退出必须刷员工脸：陌生人被拒留守并写审计，员工刷脸通过解除回主页
+            st = pineakeeper_ui.PineaKeeperState(
+                db,
+                roster=[{"id": "S001", "name": "员工一"}],
+                clock=clk,
+                now_fn=lambda: fixed_now,
+                debounce_sec=0.2,
+            )
+            st.enrolled_staff_ids = {"S001"}
+            left_events: list[str] = []
+            st.callbacks["on_leave_patrol"] = lambda: left_events.append("left_patrol")
+
+            gx, gy = _btn_center(st, "go_patrol")
+            st.tap(gx, gy)
+            self.assertEqual(st.page, "patrol")
+
+            # 点【返回】触发刷脸验证，绝不直接退出闭店值守
+            clk.advance(0.5)
+            hx, hy = _btn_center(st, "go_home")
+            ev_req = st.tap(hx, hy)
+            self.assertEqual(ev_req["event"], "patrol_verify_required")
+            self.assertEqual(st.page, "patrol")
+            self.assertTrue(st.patrol_verify_active)
+            self.assertEqual(left_events, [])
+
+            # 陌生人刷脸点解除 -> 拒绝并写 disarm_denied 审计，仍留在闭店值守
+            st.update_attendance_faces([
+                {"box": (120, 70, 140, 160), "staff_id": None, "score": 0.36, "known": False}
+            ])
+            clk.advance(0.5)
+            dx, dy = _btn_center(st, "pat_confirm_disarm")
+            ev_den = st.tap(dx, dy)
+            self.assertEqual(ev_den["event"], "patrol_disarm_denied")
+            self.assertEqual(st.page, "patrol")
+            self.assertEqual(left_events, [])
+
+            # 渲染闭店刷脸核验页无异常
+            renderer = pineakeeper_render.ModernRenderer()
+            im = renderer.render(st, camera_rgb=bytes(640 * 480 * 3), camera_size=(640, 480))
+            self.assertEqual(im.size, (640, 480))
+
+            # 已录入员工 S001 刷脸通过 -> 解除值守返回主页并写 disarmed 审计
+            st.update_attendance_faces([
+                {"box": (120, 70, 140, 160), "staff_id": "S001", "score": 0.93, "known": True, "points": [160, 120, 210, 120]}
+            ])
+            clk.advance(0.5)
+            ev_ok = st.tap(dx, dy)
+            self.assertEqual(ev_ok["event"], "patrol_disarmed")
+            self.assertEqual(st.page, "home")
+            self.assertFalse(st.patrol_verify_active)
+            self.assertEqual(left_events, ["left_patrol"])
+
+            with closing(sqlite3.connect(db)) as c:
+                rows = c.execute("SELECT status, detail FROM patrol_checks ORDER BY id ASC").fetchall()
+            self.assertEqual([r[0] for r in rows], ["disarm_denied", "disarmed"])
+            self.assertIn("员工一", rows[1][1])
+
 
 if __name__ == "__main__":
     unittest.main()

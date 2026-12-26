@@ -746,6 +746,139 @@ class PineaKeeperTests(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2)
 
+    def test_voice_control_tools_web_patrol_and_face_attendance(self):
+        # 1. 验证 O5 配置已暴露网页开关、闭店值守（含刷脸解除）、人脸打卡开启与确认 4 个语音工具
+        fake_vendor = self.root / "vendor_ctrl"
+        fake_vendor.mkdir()
+        (fake_vendor / "config.example.json").write_text(
+            json.dumps({
+                "foreground": {"mode": "video", "voice": "builtin:zh-female-calm.wav"},
+                "foregroundMemory": {"enabled": True, "prewarm": True},
+                "background": {"enabled": True},
+                "video": {"enabled": True},
+                "audio": {"echoCancel": True},
+                "tools": {"custom": {"http": []}},
+            }),
+            encoding="utf-8",
+        )
+        cfg = pineakeeper.build_headless_o5_config(port=8123, vendor_dir=fake_vendor)
+        tool_names = {t["name"] for t in cfg["tools"]["custom"]["http"]}
+        for name in ("set_web_service", "set_patrol_mode", "open_attendance", "confirm_attendance"):
+            self.assertIn(name, tool_names)
+        prompt = cfg["foreground"]["taskPrompt"]
+        self.assertIn("set_web_service", prompt)
+        self.assertIn("set_patrol_mode", prompt)
+        self.assertIn("open_attendance", prompt)
+        self.assertIn("confirm_attendance", prompt)
+
+        # 2. 通过本地 HTTP 工具服务验证网页开关、闭店值守刷脸关闭、语音开启与确认人脸打卡全链路
+        web_running = [False]
+        self.state.enrolled_staff_ids = {"S001"}
+
+        def hook_web(args: dict) -> dict:
+            act = str(args.get("action") or "status").lower()
+            if act == "open":
+                web_running[0] = True
+                self.state.page = "web"
+                return {"ok": True, "running": True, "pin": "123456", "answer": "网页服务已开启，口令 123456"}
+            if act == "close":
+                web_running[0] = False
+                if self.state.page == "web":
+                    self.state.page = "home"
+                return {"ok": True, "running": False, "answer": "网页服务已关闭"}
+            return {"ok": True, "running": web_running[0], "answer": "状态查询完成"}
+
+        def hook_patrol(args: dict) -> dict:
+            act = str(args.get("action") or "status").lower()
+            if act == "open":
+                self.state.page = "patrol"
+                self.state.patrol_auto_running = True
+                return {"ok": True, "patrol_active": True, "answer": "已开启闭店值守"}
+            if act == "close":
+                res = self.state.try_patrol_disarm(via="voice", record_denial=True)
+                if res.get("ok"):
+                    return {"ok": True, "verified": True, "patrol_active": False, "answer": res["message"]}
+                return {"ok": False, "verified": False, "patrol_active": True, "reason": res["reason"], "answer": res["detail"]}
+            return {"ok": True, "patrol_active": self.state.page == "patrol", "answer": "查询完成"}
+
+        def hook_open_att(args: dict) -> dict:
+            self.state.page = "attendance"
+            return {"ok": True, "page": "attendance", "answer": "已打开人脸打卡"}
+
+        def hook_confirm_att(args: dict) -> dict:
+            d = "out" if args.get("direction") == "out" else "in"
+            out = self.state.execute_attendance_punch(direction=d, via="voice")
+            if out["result"].get("recorded"):
+                self.state.page = "home"
+                return {"ok": True, "recorded": True, "answer": out["message"]}
+            return {"ok": False, "recorded": False, "reason": out["result"].get("reason"), "answer": out["message"]}
+
+        srv = pineakeeper.make_observable_lab_server(
+            self.db_path,
+            port=0,
+            on_tool_call=lambda r, p: self.state.on_voice_event(r, p.get("answer", "")),
+            runtime_hooks={
+                "set_web_service": hook_web,
+                "set_patrol_mode": hook_patrol,
+                "open_attendance": hook_open_att,
+                "confirm_attendance": hook_confirm_att,
+            },
+        )
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def post(path: str, body: dict) -> dict:
+                r = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(r, timeout=3) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            # 语音开/关网页服务
+            w_open = post("/tools/set_web_service", {"action": "open"})
+            self.assertTrue(w_open["ok"] and w_open["running"])
+            self.assertEqual(self.state.page, "web")
+            w_close = post("/tools/set_web_service", {"action": "close"})
+            self.assertTrue(w_close["ok"] and not w_close["running"])
+            self.assertEqual(self.state.page, "home")
+
+            # 语音开闭店值守 -> 陌生人语音关值守被拒 -> 员工刷脸语音关值守通过
+            p_open = post("/tools/set_patrol_mode", {"action": "open"})
+            self.assertTrue(p_open["ok"] and p_open["patrol_active"])
+            self.assertEqual(self.state.page, "patrol")
+            self.state.update_attendance_faces([{"box": (10, 10, 90, 90), "staff_id": None, "score": 0.3, "known": False}])
+            p_deny = post("/tools/set_patrol_mode", {"action": "close"})
+            self.assertFalse(p_deny["ok"])
+            self.assertEqual(p_deny["reason"], "face_unregistered")
+            self.assertEqual(self.state.page, "patrol")
+            self.state.update_attendance_faces([{"box": (10, 10, 90, 90), "staff_id": "S001", "score": 0.92, "known": True}])
+            p_ok = post("/tools/set_patrol_mode", {"action": "close"})
+            self.assertTrue(p_ok["ok"] and p_ok["verified"])
+            self.assertEqual(self.state.page, "home")
+
+            # 语音开启并确认人脸打卡（先拦截陌生人，再放行本人并自动回主页）
+            a_open = post("/tools/open_attendance", {"direction": "in"})
+            self.assertTrue(a_open["ok"])
+            self.assertEqual(self.state.page, "attendance")
+            self.state.update_attendance_faces([{"box": (10, 10, 90, 90), "staff_id": None, "score": 0.31, "known": False}])
+            a_deny = post("/tools/confirm_attendance", {"direction": "in"})
+            self.assertFalse(a_deny["ok"])
+            self.assertEqual(a_deny["reason"], "face_unregistered")
+            self.assertEqual(self.state.metrics["clocked_in"], 0)
+            self.state.update_attendance_faces([{"box": (10, 10, 90, 90), "staff_id": "S001", "score": 0.93, "known": True}])
+            a_ok = post("/tools/confirm_attendance", {"direction": "in"})
+            self.assertTrue(a_ok["ok"] and a_ok["recorded"])
+            self.assertEqual(self.state.metrics["clocked_in"], 1)
+            self.assertEqual(self.state.page, "home")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

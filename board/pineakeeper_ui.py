@@ -432,10 +432,12 @@ class PineaKeeperState:
         self.attendance_sim_mode: str = "real"  # real | sim_in | sim_out
         self.attendance_person_count: int = 0
         self.face_engine_available: bool = False
+        self.has_enrolled_face_file: bool = False
         self.enrolled_staff_ids: set[str] = set()
         self.attendance_faces: list[dict] = []
         self.attendance_matched_staff_id: Optional[str] = None
         self.attendance_matched_score: float = 0.0
+        self.attendance_face_updated_at: float = 0.0
         self.attendance_last_msg: str = "请正对镜头（支持端侧人脸识别）后点击确认"
 
         self.receipt_busy: bool = False
@@ -451,6 +453,11 @@ class PineaKeeperState:
 
         self.patrol_auto_running: bool = False
         self.patrol_sim_night: bool = False
+        self.patrol_verify_active: bool = False
+        self.patrol_verify_until: float = 0.0
+        self.patrol_verify_msg: str = "请由已录入员工正对镜头验证人脸"
+        self.patrol_verify_streak: int = 0
+        self.patrol_verify_last_sid: Optional[str] = None
         self.offline_tts_ready: bool = False
         self.boss_voice_cloned: bool = False
         self.boss_voice_busy: bool = False
@@ -527,11 +534,139 @@ class PineaKeeperState:
                 return str(p.get("name") or staff_id)
         return str(staff_id)
 
+    def has_any_enrolled_faces(self) -> bool:
+        return bool(self.enrolled_staff_ids) or bool(self.has_enrolled_face_file)
+
+    def start_patrol_face_verify(
+        self,
+        *,
+        duration: float = 20.0,
+        msg: str = "关闭闭店值守需验证员工人脸，请单人正对镜头",
+    ) -> None:
+        with self._lock:
+            self.patrol_verify_active = True
+            self.patrol_verify_until = self._clock() + float(duration)
+            self.patrol_verify_msg = msg
+            self.patrol_verify_streak = 0
+            self.patrol_verify_last_sid = None
+            self.attendance_faces = []
+            self.attendance_person_count = 0
+            self.attendance_matched_staff_id = None
+            self.attendance_matched_score = 0.0
+            cb = self.callbacks.get("on_start_patrol_verify")
+        if cb:
+            cb()
+
+    def cancel_patrol_face_verify(self, *, toast: Optional[str] = None) -> None:
+        with self._lock:
+            was_active = self.patrol_verify_active
+            self.patrol_verify_active = False
+            self.patrol_verify_until = 0.0
+            self.patrol_verify_streak = 0
+            self.patrol_verify_last_sid = None
+            self.attendance_faces = []
+            self.attendance_person_count = 0
+            self.attendance_matched_staff_id = None
+            self.attendance_matched_score = 0.0
+            cb = self.callbacks.get("on_stop_patrol_verify") if was_active else None
+        if cb:
+            cb()
+        if toast:
+            self.set_toast(toast, C_AMBER, duration=2.6)
+
+    def disarm_patrol_verified(
+        self,
+        *,
+        staff_id: str,
+        confidence: Optional[float] = None,
+        via: str = "voice",
+    ) -> dict:
+        """员工人脸核验通过后，正式解除闭店值守、写入审计日志并返回主页。"""
+        from src import face_id
+
+        sname = self.staff_name_by_id(staff_id)
+        audit = face_id.record_patrol_disarm_audit(
+            self.db_path,
+            verified=True,
+            staff_id=staff_id,
+            staff_name=sname,
+            confidence=confidence,
+            moment=self.now_dt(),
+            via=via,
+        )
+        with self._lock:
+            self.patrol_verify_active = False
+            self.patrol_verify_until = 0.0
+            self.patrol_verify_streak = 0
+            self.patrol_verify_last_sid = None
+            self.patrol_auto_running = False
+            self.attendance_faces = []
+            self.attendance_person_count = 0
+            self.attendance_matched_staff_id = None
+            self.attendance_matched_score = 0.0
+            self.page = "home"
+            cb = self.callbacks.get("on_leave_patrol")
+        if cb:
+            cb()
+        self.refresh_metrics()
+        pct = f" {int(round(confidence * 100))}%" if confidence is not None else ""
+        msg = f"人脸验证通过（{sname}{pct}），已关闭闭店值守"
+        self.patrol_last_msg = msg
+        self.set_toast(msg, C_GREEN, duration=3.6)
+        return {
+            "event": "patrol_disarmed",
+            "ok": True,
+            "verified": True,
+            "staff_id": staff_id,
+            "staff_name": sname,
+            "confidence": confidence,
+            "audit": audit,
+            "message": msg,
+        }
+
+    def try_patrol_disarm(self, *, via: str = "touch", record_denial: bool = True) -> dict:
+        """按当前实时人脸帧尝试核验并关闭闭店值守。"""
+        from src import face_id
+
+        with self._lock:
+            faces = list(self.attendance_faces)
+            enrolled = set(self.enrolled_staff_ids)
+        verdict = face_id.evaluate_staff_face_verification(faces=faces, enrolled_ids=enrolled)
+        if verdict["verified"]:
+            return self.disarm_patrol_verified(
+                staff_id=str(verdict["staff_id"]),
+                confidence=verdict.get("confidence"),
+                via=via,
+            )
+        if record_denial and verdict["reason"] == "face_unregistered":
+            face_id.record_patrol_disarm_audit(
+                self.db_path,
+                verified=False,
+                staff_id=None,
+                reason=str(verdict["detail"]),
+                confidence=verdict.get("confidence"),
+                moment=self.now_dt(),
+                via=via,
+            )
+            self.refresh_metrics()
+        self.patrol_verify_msg = str(verdict["detail"])
+        tcol = C_RED if verdict["reason"] in ("face_unregistered", "multiple_faces") else C_AMBER
+        self.set_toast(str(verdict["detail"]), tcol, duration=3.2)
+        return {
+            "event": "patrol_disarm_denied",
+            "ok": False,
+            "verified": False,
+            "reason": verdict["reason"],
+            "detail": verdict["detail"],
+            "verdict": verdict,
+        }
+
     def update_attendance_faces(self, faces: list[dict]) -> None:
         """更新端侧 NPU 人脸检测与身份匹配结果；单人识别成功时自动锁定对应员工工号。"""
         with self._lock:
             self.attendance_faces = list(faces)
             self.attendance_person_count = len(faces)
+            self.attendance_face_updated_at = self._clock()
             if len(faces) == 1 and faces[0].get("known") and faces[0].get("staff_id"):
                 matched_id = str(faces[0]["staff_id"])
                 self.attendance_matched_staff_id = matched_id
@@ -702,32 +837,55 @@ class PineaKeeperState:
                        enabled=not self.receipt_busy, tone="tap"),
             ])
         elif self.page == "patrol":
-            clone_lbl = "克隆中..." if self.boss_voice_busy else ("已录店长声" if self.boss_voice_cloned else "录店长声")
-            btns.append(
-                Button(
-                    "pat_clone_voice",
-                    clone_lbl,
-                    Rect(268, 10, 98, 46),
-                    C_GREEN if self.boss_voice_cloned else C_BLUE,
-                    C_GREEN_HI if self.boss_voice_cloned else C_BLUE_HI,
-                    enabled=not self.boss_voice_busy,
-                    tone="tap",
-                    hit_rect=Rect(260, 0, 110, 68),
+            if self.patrol_verify_active:
+                matched = bool(self.attendance_matched_staff_id)
+                btns.extend([
+                    Button(
+                        "pat_confirm_disarm",
+                        "验证解除值守",
+                        Rect(428, 118, 198, 134),
+                        C_GREEN if matched else C_AMBER,
+                        C_GREEN_HI if matched else C_AMBER_HI,
+                        "员工本人正对镜头" if not matched else f"已识别 {self.staff_name_by_id(self.attendance_matched_staff_id)}",
+                        tone="confirm",
+                    ),
+                    Button(
+                        "pat_cancel_verify",
+                        "取消验证",
+                        Rect(428, 274, 198, 108),
+                        C_SLATE,
+                        C_SLATE_HI,
+                        "继续保持闭店值守",
+                        tone="tap",
+                    ),
+                ])
+            else:
+                clone_lbl = "克隆中..." if self.boss_voice_busy else ("已录店长声" if self.boss_voice_cloned else "录店长声")
+                btns.append(
+                    Button(
+                        "pat_clone_voice",
+                        clone_lbl,
+                        Rect(268, 10, 98, 46),
+                        C_GREEN if self.boss_voice_cloned else C_BLUE,
+                        C_GREEN_HI if self.boss_voice_cloned else C_BLUE_HI,
+                        enabled=not self.boss_voice_busy,
+                        tone="tap",
+                        hit_rect=Rect(260, 0, 110, 68),
+                    )
                 )
-            )
-            sim_lbl = "模拟闭店:开" if self.patrol_sim_night else "真实时段"
-            auto_lbl = "停止定时值守" if self.patrol_auto_running else "开启定时值守"
-            btns.extend([
-                Button("pat_once", "立即巡检一次", Rect(24, 336, 190, 118), C_BLUE, C_BLUE_HI, "单次双帧复核", tone="shutter"),
-                Button("pat_toggle_auto", auto_lbl, Rect(226, 336, 190, 118),
-                       C_RED if self.patrol_auto_running else C_PURPLE,
-                       C_RED_HI if self.patrol_auto_running else C_PURPLE_HI,
-                       "每1分钟抽样", tone="tap"),
-                Button("pat_toggle_sim", sim_lbl, Rect(428, 336, 190, 118),
-                       C_AMBER if self.patrol_sim_night else C_SLATE,
-                       C_AMBER_HI if self.patrol_sim_night else C_SLATE_HI,
-                       "不改系统时钟", tone="tap"),
-            ])
+                sim_lbl = "模拟闭店:开" if self.patrol_sim_night else "真实时段"
+                auto_lbl = "停止定时值守" if self.patrol_auto_running else "开启定时值守"
+                btns.extend([
+                    Button("pat_once", "立即巡检一次", Rect(24, 336, 190, 118), C_BLUE, C_BLUE_HI, "单次双帧复核", tone="shutter"),
+                    Button("pat_toggle_auto", auto_lbl, Rect(226, 336, 190, 118),
+                           C_RED if self.patrol_auto_running else C_PURPLE,
+                           C_RED_HI if self.patrol_auto_running else C_PURPLE_HI,
+                           "每1分钟抽样", tone="tap"),
+                    Button("pat_toggle_sim", sim_lbl, Rect(428, 336, 190, 118),
+                           C_AMBER if self.patrol_sim_night else C_SLATE,
+                           C_AMBER_HI if self.patrol_sim_night else C_SLATE_HI,
+                           "不改系统时钟", tone="tap"),
+                ])
         elif self.page == "stock":
             if self.enable_stock:
                 btns.extend([
@@ -945,11 +1103,22 @@ class PineaKeeperState:
 
         if bid == "go_home":
             prev = self.page
+            # 闭店值守已录入员工人脸时，退出值守必须经过端侧人脸验证防误关/防入侵者强退
+            if prev == "patrol" and self.has_any_enrolled_faces():
+                if not self.patrol_verify_active:
+                    self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+                    self.start_patrol_face_verify()
+                    self.set_toast("关闭闭店值守需验证员工人脸，请正对镜头", C_AMBER, duration=3.0)
+                    return {"event": "patrol_verify_required", "page": "patrol"}
+                res = self.try_patrol_disarm(via="touch", record_denial=True)
+                self._emit_feedback(x, y, btn=btn, ok=bool(res.get("ok")), tone="confirm" if res.get("ok") else "error")
+                return res
             self.page = "home"
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
             self.refresh_metrics()
             if prev == "patrol":
                 self.patrol_auto_running = False
+                self.patrol_verify_active = False
                 cb = self.callbacks.get("on_leave_patrol")
                 if cb:
                     cb()
@@ -1152,6 +1321,16 @@ class PineaKeeperState:
             return {"event": "receipt_next", "count": len(self.stall_drafts_list) + len(self.receipt_pending_list)}
 
         # 4. 闭店值守动作
+        if bid == "pat_confirm_disarm":
+            res = self.try_patrol_disarm(via="touch", record_denial=True)
+            self._emit_feedback(x, y, btn=btn, ok=bool(res.get("ok")), tone="confirm" if res.get("ok") else "error")
+            return res
+
+        if bid == "pat_cancel_verify":
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            self.cancel_patrol_face_verify(toast="已取消验证，继续保持闭店值守")
+            return {"event": "patrol_verify_cancelled"}
+
         if bid == "pat_clone_voice":
             cb = self.callbacks.get("pat_clone_voice")
             if cb:
@@ -1179,6 +1358,11 @@ class PineaKeeperState:
             return {"event": "patrol_once_noop"}
 
         if bid == "pat_toggle_auto":
+            if self.patrol_auto_running and self.has_any_enrolled_faces():
+                self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+                self.start_patrol_face_verify(msg="关闭定时闭店值守需验证员工人脸，请正对镜头")
+                self.set_toast("停止闭店值守需员工人脸验证，请正对镜头", C_AMBER, duration=3.0)
+                return {"event": "patrol_verify_required", "page": "patrol"}
             self.patrol_auto_running = not self.patrol_auto_running
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
             cb = self.callbacks.get("patrol_toggle_auto")
@@ -1216,17 +1400,30 @@ class PineaKeeperState:
 
         return {"event": "unknown", "button": bid}
 
-    def _do_attendance_punch(self, btn: Button, x: int, y: int, direction: str) -> dict:
+    def execute_attendance_punch(
+        self,
+        direction: str = "in",
+        *,
+        via: str = "touch",
+        sim_mode: Optional[str] = None,
+    ) -> dict:
+        """统一执行人脸考勤核验与签到/签退落库（触屏与 O5 语音共用，绝不绕过人脸核验）。"""
         from src import face_id, receipt_flow
         from src.modules import attendance
 
+        if sim_mode in ("real", "sim_in", "sim_out"):
+            self.attendance_sim_mode = sim_mode
         staff = self.active_staff()
         moment, is_sim = self.attendance_effective_time()
+        with self._lock:
+            faces = list(self.attendance_faces)
+            enrolled = set(self.enrolled_staff_ids)
+            p_cnt = int(self.attendance_person_count)
         verdict = face_id.evaluate_face_attendance(
             staff["id"],
-            faces=self.attendance_faces,
-            enrolled_ids=self.enrolled_staff_ids,
-            fallback_person_count=self.attendance_person_count,
+            faces=faces,
+            enrolled_ids=enrolled,
+            fallback_person_count=p_cnt,
         )
         action_zh = "签到" if direction == "in" else "签退"
         if verdict["mode"] == "face_id" and not verdict["allowed"] and verdict["reason"] in ("face_unregistered", "face_mismatch"):
@@ -1238,12 +1435,20 @@ class PineaKeeperState:
                 moment=moment,
                 confidence=verdict.get("confidence"),
             )
-            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
             msg = f"{action_zh}拦截：{verdict['detail']}"
             self.attendance_last_msg = msg
             self.set_toast(msg, C_RED, duration=3.5)
             self.refresh_metrics()
-            return {"event": "attendance_punch", "result": res}
+            return {
+                "event": "attendance_punch",
+                "result": res,
+                "verdict": verdict,
+                "staff": staff,
+                "is_sim": is_sim,
+                "moment": moment,
+                "ok": False,
+                "message": msg,
+            }
 
         present = bool(verdict["allowed"])
         face_conf = verdict.get("confidence")
@@ -1262,19 +1467,18 @@ class PineaKeeperState:
                     confidence=face_conf,
                 )
         sim_tag = "[模拟]" if is_sim else ""
+        ok = False
         if res.get("recorded"):
-            self._emit_feedback(x, y, btn=btn, ok=True, tone="confirm")
+            ok = True
             face_tag = f" 人脸{int(round(face_conf * 100))}%" if face_conf is not None else ""
             msg = f"{sim_tag}{staff['name']}{action_zh}成功（{res['status']} {res['clock_time'][:5]}{face_tag}）"
             self.attendance_last_msg = msg
             self.set_toast(msg, C_GREEN, duration=3.5)
         elif res.get("duplicate"):
-            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
             msg = f"{staff['name']}今日已{action_zh}，不重复写入"
             self.attendance_last_msg = msg
             self.set_toast(msg, C_AMBER, duration=3.0)
         else:
-            self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
             reason_zh = {
                 "outside_window": "非打卡时段",
                 "absent": "未检测到单人在场",
@@ -1288,7 +1492,22 @@ class PineaKeeperState:
             self.attendance_last_msg = msg
             self.set_toast(msg, C_RED, duration=3.2)
         self.refresh_metrics()
-        return {"event": "attendance_punch", "result": res}
+        return {
+            "event": "attendance_punch",
+            "result": res,
+            "verdict": verdict,
+            "staff": staff,
+            "is_sim": is_sim,
+            "moment": moment,
+            "ok": ok,
+            "message": msg,
+        }
+
+    def _do_attendance_punch(self, btn: Button, x: int, y: int, direction: str) -> dict:
+        out = self.execute_attendance_punch(direction=direction, via="touch")
+        ok = bool(out.get("ok"))
+        self._emit_feedback(x, y, btn=btn, ok=ok, tone="confirm" if ok else "error")
+        return {"event": "attendance_punch", "result": out["result"]}
 
     def _reload_pending_receipts(self) -> list[dict]:
         from src import chestnut_ops, receipt_flow

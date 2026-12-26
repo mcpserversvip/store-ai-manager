@@ -116,6 +116,112 @@ def evaluate_face_attendance(
     }
 
 
+def evaluate_staff_face_verification(
+    *,
+    faces: list[dict],
+    enrolled_ids: set[str],
+) -> dict:
+    """员工身份人脸核验（用于关闭闭店值守等敏感安全操作，要求至少已录入 1 名员工人脸且画面单人命中）。"""
+    if not enrolled_ids:
+        return {
+            "verified": False,
+            "reason": "no_enrolled_faces",
+            "detail": "尚未录入任何员工人脸，请先在【实时打卡】录入员工人脸",
+            "staff_id": None,
+            "confidence": None,
+        }
+    n_faces = len(faces)
+    if n_faces == 0:
+        return {
+            "verified": False,
+            "reason": "no_face",
+            "detail": "未检测到正脸，请由已录入员工正对镜头验证",
+            "staff_id": None,
+            "confidence": None,
+        }
+    if n_faces > 1:
+        return {
+            "verified": False,
+            "reason": "multiple_faces",
+            "detail": f"检测到 {n_faces} 张人脸，请仅由一位员工正对镜头验证",
+            "staff_id": None,
+            "confidence": None,
+        }
+    f0 = faces[0]
+    score = round(float(f0.get("score") or 0.0), 3)
+    matched = str(f0.get("staff_id") or "").strip()
+    if not f0.get("known") or not matched or matched not in enrolled_ids:
+        return {
+            "verified": False,
+            "reason": "face_unregistered",
+            "detail": "未识别到已录入员工人脸，拒绝关闭闭店值守",
+            "staff_id": None,
+            "confidence": score,
+        }
+    return {
+        "verified": True,
+        "reason": None,
+        "detail": f"员工人脸核验通过（{matched} · {int(round(score * 100))}%）",
+        "staff_id": matched,
+        "confidence": score,
+    }
+
+
+def record_patrol_disarm_audit(
+    db_path: Path,
+    *,
+    verified: bool,
+    staff_id: Optional[str],
+    staff_name: str = "",
+    reason: str = "",
+    confidence: Optional[float] = None,
+    moment: datetime,
+    via: str = "voice",
+) -> dict:
+    """将闭店值守人脸核验解除（通过或拒绝）真实记入 patrol_checks 审计日志。"""
+    ts = moment.replace(microsecond=0).isoformat()
+    night = moment.date().isoformat()
+    via_zh = {"voice": "语音", "face_auto": "刷脸", "touch": "触屏"}.get(via, via or "触屏")
+    if verified:
+        status = "disarmed"
+        pct = f" {int(round(confidence * 100))}%" if confidence is not None else ""
+        who = f"{staff_id or ''} {staff_name}".strip() or "已录入员工"
+        detail = f"[人脸核验解除·{via_zh}] {who}{pct} 验证通过，已关闭闭店值守"
+    else:
+        status = "disarm_denied"
+        pct = f" ({int(round(confidence * 100))}%)" if confidence is not None else ""
+        detail = f"[人脸核验拦截·{via_zh}] {reason or '未录入人脸'}{pct}，拒绝关闭闭店值守"
+    with closing(sqlite3.connect(Path(db_path), timeout=10)) as c:
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS patrol_checks(
+                 id INTEGER PRIMARY KEY,
+                 ts TEXT NOT NULL,
+                 night TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 detail TEXT NOT NULL,
+                 alert_id INTEGER UNIQUE REFERENCES alerts(id),
+                 feishu TEXT NOT NULL DEFAULT 'off',
+                 voice TEXT NOT NULL DEFAULT 'off',
+                 played_at TEXT
+               )"""
+        )
+        cur = c.execute(
+            "INSERT INTO patrol_checks(ts, night, status, detail, alert_id, feishu, voice) "
+            "VALUES (?, ?, ?, ?, NULL, 'off', 'off')",
+            (ts, night, status, detail),
+        )
+        c.commit()
+        cid = int(cur.lastrowid)
+    return {
+        "check_id": cid,
+        "ts": ts,
+        "night": night,
+        "status": status,
+        "detail": detail,
+        "verified": bool(verified),
+    }
+
+
 def record_face_rejection(
     db_path: Path,
     *,
@@ -190,6 +296,12 @@ class BoardFaceRecognizer:
     @property
     def enrolled_ids(self) -> set[str]:
         return set(self._enrolled)
+
+    def has_saved_faces_file(self) -> bool:
+        try:
+            return self.faces_path.is_file() and self.faces_path.stat().st_size > 0
+        except OSError:
+            return False
 
     def _refresh_labels(self) -> set[str]:
         if self._rec is None:

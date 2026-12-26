@@ -1409,9 +1409,11 @@ async function loadLogs(){
     const thumb = r.image_url
       ? `<button type="button" class="btn-sm ev-open-btn" data-url="${esc(r.image_url)}" data-title="告警 #${esc(r.alert_id||'')} · ${esc(r.ts||'')}" data-sub="${esc(r.detail||'')}" style="padding:2px;border-radius:8px;overflow:hidden;"><img src="${esc(r.image_url)}" alt="高清抓拍" style="width:68px;height:38px;object-fit:cover;display:block;border-radius:6px;"></button>`
       : '<span style="color:var(--sub)">—</span>';
+    const stMap = {alert:['pill-rose','告警'],clear:['pill-green','正常'],disarmed:['pill-green','人脸解除'],disarm_denied:['pill-rose','刷脸拦截'],outside_window:['pill-sky','非闭店窗']};
+    const sm = stMap[r.status] || ['pill-amber', r.status || ''];
     return `<tr>
     <th scope="row">${esc(r.ts||'')}</th>
-    <td data-label="状态"><span class="pill ${r.status==='alert'?'pill-rose':(r.status==='clear'?'pill-green':'pill-amber')}">${esc(r.status)}</span></td>
+    <td data-label="状态"><span class="pill ${sm[0]}">${esc(sm[1])}</span></td>
     <td data-label="判定摘要">${esc(r.detail||'')}</td>
     <td data-label="告警号">${r.alert_id?'#'+r.alert_id:'—'}</td>
     <td data-label="高清抓拍">${thumb}</td>

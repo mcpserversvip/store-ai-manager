@@ -76,6 +76,8 @@ BUTTON_THEMES = {
     "pat_once": ("solid", SKY, SKY_SOFT, "camera"),
     "pat_toggle_auto": ("solid", VIOLET, VIOLET_SOFT, "patrol"),
     "pat_toggle_sim": ("card", AMBER, AMBER_SOFT, "clock"),
+    "pat_confirm_disarm": ("solid", EMERALD, EMERALD_SOFT, "check"),
+    "pat_cancel_verify": ("card", SLATE, SLATE_SOFT, "close"),
     "go_catalog": ("card", VIOLET, VIOLET_SOFT, "catalog"),
     "stk_count": ("solid", SKY, SKY_SOFT, "camera"),
     "stk_next": ("card", SLATE, SLATE_SOFT, "swap"),
@@ -656,7 +658,7 @@ class ModernRenderer:
         elif state.page == "catalog":
             self._render_catalog(draw, state)
         elif state.page == "patrol":
-            self._render_patrol(draw, state)
+            self._render_patrol(im, draw, state, now, camera_rgb, camera_size)
         elif state.page == "web":
             self._render_web(draw, state)
 
@@ -1181,13 +1183,81 @@ class ModernRenderer:
 
         draw.text((34, 326), f"共预设 {len(varieties)} 个品种（第 {off//4 + 1} 页），已自动同步至 O5 语音与 OCR 引擎", font=self.fonts.get(12), fill=INK_SUB)
 
-    def _render_patrol(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState) -> None:
+    def _render_patrol(
+        self,
+        im: Image.Image,
+        draw: ImageDraw.ImageDraw,
+        state: PineaKeeperState,
+        now: float,
+        camera_rgb: Optional[bytes] = None,
+        camera_size: Optional[tuple[int, int]] = None,
+    ) -> None:
+        if state.patrol_verify_active:
+            vx, vy, vw, vh = 16, 70, 400, 300
+            faces = state.attendance_faces or []
+            p_cnt = state.attendance_person_count
+            matched_id = state.attendance_matched_staff_id
+            if matched_id:
+                border_c = EMERALD
+            elif p_cnt > 1 or (p_cnt == 1 and not matched_id):
+                border_c = ROSE
+            else:
+                border_c = AMBER
+            self._paste_camera_preview(im, draw, (vx, vy, vx + vw, vy + vh), camera_rgb, camera_size, border_color=border_c)
+            if faces and camera_size:
+                sx, sy = vw / float(camera_size[0]), vh / float(camera_size[1])
+                for fc in faces:
+                    bx, by, bw, bh = fc["box"]
+                    rx1, ry1 = vx + int(bx * sx), vy + int(by * sy)
+                    rx2, ry2 = rx1 + max(16, int(bw * sx)), ry1 + max(16, int(bh * sy))
+                    known = bool(fc.get("known") and fc.get("staff_id"))
+                    box_col = EMERALD if known else ROSE
+                    draw.rounded_rectangle((rx1, ry1, rx2, ry2), radius=10, outline=box_col, width=3)
+                    pts = fc.get("points") or []
+                    for pi in range(0, len(pts) - 1, 2):
+                        px, py = vx + int(pts[pi] * sx), vy + int(pts[pi + 1] * sy)
+                        draw.ellipse((px - 2, py - 2, px + 2, py + 2), fill=box_col)
+                    if known:
+                        sid = str(fc["staff_id"])
+                        sname = state.staff_name_by_id(sid)
+                        pct = int(round(float(fc.get("score") or 0.0) * 100))
+                        tag_txt = f"{sid} {sname} · {pct}%"
+                    else:
+                        tag_txt = "未录入人员 · 拒绝解除"
+                    ty = max(vy + 44, ry1 - 24)
+                    _draw_pill(draw, max(vx + 6, min(vx + vw - 140, rx1)), ty, tag_txt, self.fonts.get(12), bg=DARK_GLASS, fg=SURFACE, dot_color=box_col, pad_x=7, h=22)
+
+            if matched_id:
+                sname = state.staff_name_by_id(matched_id)
+                pct = int(round(state.attendance_matched_score * 100))
+                pill_txt = f"核验通过 {matched_id} {sname} ({pct}%) · 正在解除"
+                dot_c = EMERALD
+            elif p_cnt == 1:
+                pill_txt = "未录入员工人脸 · 拒绝关闭闭店值守"
+                dot_c = ROSE
+            elif p_cnt > 1:
+                pill_txt = f"检测到 {p_cnt} 人 · 请单人正对镜头验证"
+                dot_c = ROSE
+            else:
+                pill_txt = "关闭闭店值守 · 请已录入员工正对镜头"
+                dot_c = AMBER
+            draw.rounded_rectangle((vx + 10, vy + 10, vx + vw - 10, vy + 40), radius=15, fill=DARK_GLASS)
+            draw.ellipse((vx + 22, vy + 20, vx + 32, vy + 30), fill=dot_c)
+            draw.text((vx + 40, vy + 17), _truncate(draw, pill_txt, self.fonts.get(13), vw - 60), font=self.fonts.get(13), fill=SURFACE)
+
+            _draw_shadow_card(draw, (16, 382, 416, 458), radius=16, fill=SURFACE, outline=AMBER, outline_w=2)
+            rem_s = max(0, int(round(state.patrol_verify_until - now))) if state.patrol_verify_until > 0 else 0
+            w_p = _draw_pill(draw, 28, 392, "员工人脸核验解除", self.fonts.get(12), bg=AMBER_SOFT, fg=AMBER, pad_x=8, h=22)
+            _draw_pill(draw, 28 + w_p + 6, 392, f"剩余 {rem_s}s", self.fonts.get(12), bg=SLATE_SOFT, fg=INK_SUB, pad_x=8, h=22)
+            draw.text((28, 424), _truncate(draw, state.patrol_verify_msg, self.fonts.get(14), 374), font=self.fonts.get(14), fill=INK)
+            return
+
         _draw_shadow_card(draw, (16, 70, 624, 322), radius=18, fill=SURFACE, outline=BORDER)
         ic_cx, ic_cy = 52, 108
         draw.ellipse((ic_cx - 20, ic_cy - 20, ic_cx + 20, ic_cy + 20), fill=VIOLET_SOFT)
         _draw_icon(draw, "patrol", ic_cx, ic_cy, VIOLET, size=20)
         draw.text((86, 94), "闭店自主值守", font=self.fonts.get(20), fill=INK)
-        status_txt = "运行中 · 每1分钟抽样" if state.patrol_auto_running else "待命 · 语音已暂停释放"
+        status_txt = "运行中 · 每1分钟抽样" if state.patrol_auto_running else "待命 · 喊唤醒词刷脸可关"
         _draw_pill(
             draw, 224, 96, status_txt, self.fonts.get(12),
             bg=EMERALD_SOFT if state.patrol_auto_running else SLATE_SOFT,
