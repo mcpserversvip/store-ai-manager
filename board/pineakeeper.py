@@ -60,6 +60,7 @@ O5_MIC_ANA_GAIN_DEFAULT = 54
 O5_OUTPUT_VOLUME = 32
 # 长时间未使用自动省电返回主页阈值（秒）
 ATTENDANCE_NO_FACE_IDLE_SEC = 45.0
+ATTENDANCE_IDLE_COUNTDOWN_SEC = 10.0
 RECEIPT_IDLE_WARN_SEC = 45.0
 RECEIPT_IDLE_COUNTDOWN_SEC = 10.0
 
@@ -1453,6 +1454,7 @@ def run_app(
             face_enroll_req["staff_id"] = None
             attendance_wait_cancel_ev.set()
             _reset_att_proactive()
+            state.dismiss_attendance_idle_modal()
             state.reset_attendance_voice_session()
             _close_face_rec_safe()
             with voice_mode_lock:
@@ -2548,13 +2550,13 @@ def run_app(
                 target_db,
                 "idle_att_home",
                 "实时打卡长时间未检测到人脸，且实时语音已关闭，已为您自动返回主页。",
-                max_dur_sec=5.5,
+                max_dur_sec=10.0,
             )
             wake_word.ensure_o5_voice_clip(
                 target_db,
                 "idle_rcp_home",
                 "拍单核账长时间未使用拍照功能，已为您自动关闭相机并返回主页。",
-                max_dur_sec=5.5,
+                max_dur_sec=10.0,
             )
 
         threading.Thread(
@@ -2585,6 +2587,7 @@ def run_app(
         att_no_face_idle_since: list[Optional[float]] = [None]
         rcp_idle_since: list[Optional[float]] = [None]
         state.callbacks["on_receipt_idle_stay"] = lambda: rcp_idle_since.__setitem__(0, time.monotonic())
+        state.callbacks["on_attendance_idle_stay"] = lambda: att_no_face_idle_since.__setitem__(0, time.monotonic())
         while state.running and not stop_event.is_set():
             # 1. 读取触屏与机身实体按键，即时处理声光反馈
             tx, ty, pressed = ts.read()
@@ -2635,40 +2638,49 @@ def run_app(
                     else:
                         state.attendance_voice_auto_return_at = now + 15.0
 
-                # 2.16 实时打卡页：长时间无人脸且实时语音 O5 已关闭 -> 自动返回主页、语音播报原因并写日志
-                if (
+                # 2.16 实时打卡页：长时间无人脸且实时语音 O5 已关闭 -> 弹出10秒倒计时窗 -> 结束自动返回主页、播报原因并写日志
+                att_idle_eligible = (
                     state.page == "attendance"
                     and (not voice.is_active())
                     and state.attendance_person_count == 0
                     and (not state.attendance_faces)
                     and (not face_enroll_req.get("staff_id"))
                     and (not att_proactive["speaking"])
-                ):
-                    if att_no_face_idle_since[0] is None:
-                        att_no_face_idle_since[0] = now
-                    elif (now - att_no_face_idle_since[0]) >= ATTENDANCE_NO_FACE_IDLE_SEC:
-                        att_no_face_idle_since[0] = None
-                        _navigate_to_page("home")
-                        detail = (
-                            f"实时打卡连续{int(ATTENDANCE_NO_FACE_IDLE_SEC)}秒未检测到人脸"
-                            "且实时语音已关闭，已自动返回主页释放相机与NPU"
-                        )
-                        record_system_event(
-                            target_db,
-                            page="attendance",
-                            reason="attendance_no_face_idle",
-                            detail=detail,
-                            spoken=True,
-                            moment=state.now_dt(),
-                        )
-                        state.refresh_metrics()
-                        state.set_toast("长时间未检测到人脸且语音已关，已自动返回主页", C_BLUE, duration=3.8)
-                        _speak_idle_return_async(
-                            "idle_att_home",
-                            "实时打卡长时间未检测到人脸，且实时语音已关闭，已为您自动返回主页。",
-                        )
+                )
+                if att_idle_eligible:
+                    if state.attendance_idle_modal_open:
+                        if state.attendance_idle_deadline > 0 and now >= state.attendance_idle_deadline:
+                            state.dismiss_attendance_idle_modal()
+                            att_no_face_idle_since[0] = None
+                            _navigate_to_page("home")
+                            detail = (
+                                f"实时打卡连续{int(ATTENDANCE_NO_FACE_IDLE_SEC)}秒未检测到人脸且实时语音已关闭，"
+                                f"{int(ATTENDANCE_IDLE_COUNTDOWN_SEC)}秒倒计时结束已自动返回主页释放相机与NPU"
+                            )
+                            record_system_event(
+                                target_db,
+                                page="attendance",
+                                reason="attendance_no_face_idle",
+                                detail=detail,
+                                spoken=True,
+                                moment=state.now_dt(),
+                            )
+                            state.refresh_metrics()
+                            state.set_toast("长时间未检测到人脸且语音已关，已自动返回主页", C_BLUE, duration=3.8)
+                            _speak_idle_return_async(
+                                "idle_att_home",
+                                "实时打卡长时间未检测到人脸，且实时语音已关闭，已为您自动返回主页。",
+                            )
+                    else:
+                        if att_no_face_idle_since[0] is None:
+                            att_no_face_idle_since[0] = now
+                        elif (now - att_no_face_idle_since[0]) >= ATTENDANCE_NO_FACE_IDLE_SEC:
+                            state.open_attendance_idle_modal(countdown_sec=ATTENDANCE_IDLE_COUNTDOWN_SEC)
+                            audio.play("tap")
                 else:
                     att_no_face_idle_since[0] = None
+                    if state.attendance_idle_modal_open:
+                        state.dismiss_attendance_idle_modal()
 
                 # 2.17 拍单核账页：长时间未使用拍照取景功能 -> 弹出10秒倒计时窗 -> 结束自动返回主页、播报原因并写日志
                 rcp_in_preview = (
@@ -2789,7 +2801,7 @@ def run_app(
                 state.cancel_patrol_face_verify(toast="员工人脸验证超时，继续保持闭店值守")
                 patrol_verifying = False
             need_preview = (
-                state.page == "attendance"
+                (state.page == "attendance" and (not state.attendance_idle_modal_open))
                 or patrol_verifying
                 or (
                     state.page == "receipt"

@@ -426,8 +426,8 @@ class ModernRenderer:
                 draw.rounded_rectangle((r.x, r.y, r.x + r.w, r.y + r.h), radius=16, outline=EMERALD, width=2)
             return
 
-        # 语音全文弹窗 / 拍单闲置倒计时弹窗内按钮由弹窗渲染函数统一在最顶层绘制
-        if btn.id in ("close_voice_modal", "close_voice_modal_x", "rcp_idle_stay", "rcp_idle_home"):
+        # 语音全文弹窗 / 闲置倒计时弹窗内按钮由弹窗渲染函数统一在最顶层绘制
+        if btn.id in ("close_voice_modal", "close_voice_modal_x", "rcp_idle_stay", "rcp_idle_home", "att_idle_stay", "att_idle_home"):
             return
 
         # 顶部特殊胶囊按钮：网页开关、补光灯开关、人脸录入开关、店长声纹克隆、语音开关 & 退出/返回
@@ -672,7 +672,7 @@ class ModernRenderer:
             is_pressed = state.pressed_btn_id == btn.id and now < state.pressed_until
             self._draw_button(draw, btn, pressed=is_pressed, state=state, now=now)
 
-        # ── 3.5 主页完整语音播报居中弹窗 / 拍单闲置返主页倒计时弹窗（仅此时局部启用 RGBA 半透明遮罩） ──
+        # ── 3.5 主页完整语音播报居中弹窗 / 闲置返主页倒计时弹窗（仅此时局部启用 RGBA 半透明遮罩） ──
         if state.page == "home" and state.voice_modal_open:
             rgba_draw = ImageDraw.Draw(im, "RGBA")
             rgba_draw.rectangle((0, 0, SCREEN_W, SCREEN_H), fill=(24, 21, 18, 168))
@@ -680,11 +680,35 @@ class ModernRenderer:
         elif state.page == "receipt" and state.receipt_idle_modal_open:
             rgba_draw = ImageDraw.Draw(im, "RGBA")
             rgba_draw.rectangle((0, 0, SCREEN_W, SCREEN_H), fill=(24, 21, 18, 168))
-            self._render_receipt_idle_modal(draw, state, now)
+            self._render_idle_return_modal(
+                draw,
+                state,
+                now,
+                deadline=state.receipt_idle_deadline,
+                desc="长时间未使用拍单拍照功能，倒计时结束后将自动关闭相机与补光灯并返回主页。",
+                stay_btn_id="rcp_idle_stay",
+                stay_label="继续拍单",
+                home_btn_id="rcp_idle_home",
+            )
+        elif state.page == "attendance" and state.attendance_idle_modal_open:
+            rgba_draw = ImageDraw.Draw(im, "RGBA")
+            rgba_draw.rectangle((0, 0, SCREEN_W, SCREEN_H), fill=(24, 21, 18, 168))
+            self._render_idle_return_modal(
+                draw,
+                state,
+                now,
+                deadline=state.attendance_idle_deadline,
+                desc="实时打卡长时间未检测到人脸且实时语音已关闭，倒计时结束后将自动释放相机并返回主页。",
+                stay_btn_id="att_idle_stay",
+                stay_label="继续打卡",
+                home_btn_id="att_idle_home",
+            )
 
         # ── 4. 顶部悬浮灵动通知胶囊（弹窗打开时让位，绝不遮挡弹窗标题） ────
-        modal_active = (state.page == "home" and state.voice_modal_open) or (
-            state.page == "receipt" and state.receipt_idle_modal_open
+        modal_active = (
+            (state.page == "home" and state.voice_modal_open)
+            or (state.page == "receipt" and state.receipt_idle_modal_open)
+            or (state.page == "attendance" and state.attendance_idle_modal_open)
         )
         if state.toast_text and now < state.toast_until and not modal_active:
             f_t = self.fonts.get(14)
@@ -867,8 +891,19 @@ class ModernRenderer:
         bw = draw.textlength(btn_lbl, font=f_btn)
         draw.text((200 + (240 - bw) / 2, 348 + c_dy + 13), btn_lbl, font=f_btn, fill=SURFACE)
 
-    def _render_receipt_idle_modal(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState, now: float) -> None:
-        """渲染拍单核账页长时间未使用拍照功能的倒计时自动返回主页弹窗。"""
+    def _render_idle_return_modal(
+        self,
+        draw: ImageDraw.ImageDraw,
+        state: PineaKeeperState,
+        now: float,
+        *,
+        deadline: float,
+        desc: str,
+        stay_btn_id: str,
+        stay_label: str,
+        home_btn_id: str,
+    ) -> None:
+        """统一渲染实时打卡/拍单核账长时间闲置的倒计时自动返回主页弹窗。"""
         mx1, my1, mx2, my2 = 72, 92, 568, 392
         _draw_shadow_card(draw, (mx1, my1, mx2, my2), radius=22, fill=SURFACE, outline=AMBER, outline_w=2, shadow=False)
 
@@ -878,7 +913,7 @@ class ModernRenderer:
         draw.line((mx1 + 20, my1 + 58, mx2 - 20, my1 + 58), fill=BORDER, width=1)
 
         # 中央大号倒计时胶囊
-        rem = max(0, int(math.ceil(state.receipt_idle_deadline - now))) if state.receipt_idle_deadline > 0 else 0
+        rem = max(0, int(math.ceil(deadline - now))) if deadline > 0 else 0
         cd_txt = f"{rem} 秒后自动返回主页"
         f_cd = self.fonts.get(26)
         cw = draw.textlength(cd_txt, font=f_cd)
@@ -888,7 +923,6 @@ class ModernRenderer:
         draw.text(((SCREEN_W - cw) / 2, my1 + 91), cd_txt, font=f_cd, fill=CHESTNUT)
 
         # 说明文案
-        desc = "长时间未使用拍单拍照功能，倒计时结束后将自动关闭相机与补光灯并返回主页。"
         f_desc = self.fonts.get(15)
         dy_txt = my1 + 152
         for ln in _wrap_text(draw, desc, f_desc, (mx2 - mx1) - 56, max_lines=2):
@@ -896,16 +930,15 @@ class ModernRenderer:
             draw.text(((SCREEN_W - lw) / 2, dy_txt), ln, font=f_desc, fill=INK_MID)
             dy_txt += 24
 
-        # 底部双操作按钮：左【继续拍单】Rect(98, 316, 206, 54)，右【立即返回】Rect(336, 316, 206, 54)
-        stay_p = state.pressed_btn_id == "rcp_idle_stay" and now < state.pressed_until
-        home_p = state.pressed_btn_id == "rcp_idle_home" and now < state.pressed_until
+        # 底部双操作按钮：左【继续打卡/拍单】Rect(98, 316, 206, 54)，右【立即返回】Rect(336, 316, 206, 54)
+        stay_p = state.pressed_btn_id == stay_btn_id and now < state.pressed_until
+        home_p = state.pressed_btn_id == home_btn_id and now < state.pressed_until
         s_dy = 2 if stay_p else 0
         h_dy = 2 if home_p else 0
         draw.rounded_rectangle((98, 316 + s_dy, 304, 370 + s_dy), radius=16, fill=EMERALD_DARK if stay_p else EMERALD)
         f_b = self.fonts.get(18)
-        lbl_s = "继续拍单"
-        sw = draw.textlength(lbl_s, font=f_b)
-        draw.text((98 + (206 - sw) / 2, 316 + s_dy + 16), lbl_s, font=f_b, fill=SURFACE)
+        sw = draw.textlength(stay_label, font=f_b)
+        draw.text((98 + (206 - sw) / 2, 316 + s_dy + 16), stay_label, font=f_b, fill=SURFACE)
 
         draw.rounded_rectangle((336, 316 + h_dy, 542, 370 + h_dy), radius=16, fill=SLATE_SOFT if home_p else SURFACE_ALT, outline=BORDER, width=2 if home_p else 1)
         lbl_h = "立即返回"

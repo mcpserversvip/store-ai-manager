@@ -526,6 +526,8 @@ class PineaKeeperState:
         self.attendance_voice_direction: str = "in"
         self.attendance_last_punched_id: Optional[str] = None
         self.attendance_voice_auto_return_at: float = 0.0
+        self.attendance_idle_modal_open: bool = False
+        self.attendance_idle_deadline: float = 0.0
         self.attendance_last_msg: str = "请正对镜头（支持端侧人脸识别）后点击确认"
 
         self.receipt_busy: bool = False
@@ -635,6 +637,8 @@ class PineaKeeperState:
                 self.staff_index,
                 self.attendance_sim_mode,
                 self.attendance_last_msg,
+                self.attendance_idle_modal_open,
+                int(math.ceil(max(0.0, self.attendance_idle_deadline - t))) if self.attendance_idle_modal_open else 0,
                 len(self.enrolled_staff_ids),
             )
 
@@ -670,6 +674,7 @@ class PineaKeeperState:
                 self.page = auto_page
                 self.voice_modal_open = False
                 self.receipt_idle_modal_open = False
+                self.attendance_idle_modal_open = False
 
     def on_voice_speech(self, text: str) -> None:
         """收到 O5 实时口播回合文本时同步更新主页语音字幕并触发单次滚动。"""
@@ -881,6 +886,16 @@ class PineaKeeperState:
             self.receipt_idle_modal_open = False
             self.receipt_idle_deadline = 0.0
 
+    def open_attendance_idle_modal(self, *, countdown_sec: float = 10.0) -> None:
+        with self._lock:
+            self.attendance_idle_modal_open = True
+            self.attendance_idle_deadline = self._clock() + max(1.0, float(countdown_sec))
+
+    def dismiss_attendance_idle_modal(self) -> None:
+        with self._lock:
+            self.attendance_idle_modal_open = False
+            self.attendance_idle_deadline = 0.0
+
     def current_buttons(self) -> list[Button]:
         """按当前页面生成 640x480 大热区按钮清单。"""
         # 顶栏公共按钮（高 54px）
@@ -970,6 +985,12 @@ class PineaKeeperState:
         )
 
         if self.page == "attendance":
+            # 实时打卡闲置返主页倒计时弹窗打开时独占触控热区，防止误触底层按钮
+            if self.attendance_idle_modal_open:
+                return [
+                    Button("att_idle_stay", "继续打卡", Rect(98, 316, 206, 54), C_GREEN, C_GREEN_HI, tone="tap"),
+                    Button("att_idle_home", "立即返回", Rect(336, 316, 206, 54), C_SLATE, C_SLATE_HI, tone="tap"),
+                ]
             sim_lbl = {"real": "真实时刻", "sim_in": "模拟05:15", "sim_out": "模拟17:00"}[self.attendance_sim_mode]
             sim_col = C_SLATE if self.attendance_sim_mode == "real" else C_AMBER
             sim_hi = C_SLATE_HI if self.attendance_sim_mode == "real" else C_AMBER_HI
@@ -1266,6 +1287,15 @@ class PineaKeeperState:
                 return {"event": "key_open_receipt", "page": "receipt"}
 
             if self.page == "attendance":
+                if self.attendance_idle_modal_open:
+                    self.dismiss_attendance_idle_modal()
+                    cb = self.callbacks.get("on_attendance_idle_stay")
+                    if cb:
+                        cb()
+                    if self.audio is not None:
+                        self.audio.play("tap")
+                    self.set_toast("已取消倒计时，继续实时打卡", C_BLUE, duration=2.0)
+                    return {"event": "attendance_idle_stay", "via": "physical_key"}
                 for b in self.current_buttons():
                     if b.id == "att_punch_in":
                         cx, cy = b.rect.x + b.rect.w // 2, b.rect.y + b.rect.h // 2
@@ -1322,6 +1352,29 @@ class PineaKeeperState:
             self.set_toast("已返回松果掌柜主页", C_BLUE, duration=1.8)
             return {"event": "nav", "page": "home", "via": "rcp_idle_home"}
 
+        if bid == "att_idle_stay":
+            self.dismiss_attendance_idle_modal()
+            cb = self.callbacks.get("on_attendance_idle_stay")
+            if cb:
+                cb()
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            self.set_toast("已取消倒计时，继续实时打卡", C_BLUE, duration=2.0)
+            return {"event": "attendance_idle_stay"}
+
+        if bid == "att_idle_home":
+            self.dismiss_attendance_idle_modal()
+            self.page = "home"
+            self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
+            self.refresh_metrics()
+            self.attendance_faces = []
+            self.attendance_matched_staff_id = None
+            self.attendance_matched_score = 0.0
+            cb = self.callbacks.get("on_leave_attendance")
+            if cb:
+                cb()
+            self.set_toast("已返回松果掌柜主页", C_BLUE, duration=1.8)
+            return {"event": "nav", "page": "home", "via": "att_idle_home"}
+
         # 1. 页面导航与公共开关
         if bid == "exit_app":
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
@@ -1369,6 +1422,7 @@ class PineaKeeperState:
             self.page = target
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
             if target == "attendance":
+                self.attendance_idle_modal_open = False
                 cb = self.callbacks.get("on_enter_attendance")
                 if cb:
                     cb()

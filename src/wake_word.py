@@ -504,6 +504,10 @@ def _trim_silence_wav_inplace(wav_path: Path, *, threshold: int = 450, pad_ms: i
         if end - start > max_frames:
             end = start + max_frames
         trimmed = raw[start * 2 * ch : end * 2 * ch]
+        if pad_ms >= 200:
+            # 尾部补足纯静音防 AX630C ALSA 关流瞬间截断最后一个尾字
+            tail_pad = int(sr * 0.22) * 2 * ch
+            trimmed = trimmed + (b"\x00" * tail_pad)
         tmp = wav_path.with_name(f".{wav_path.name}.{os.getpid()}.trim.tmp")
         with wave.open(str(tmp), "wb") as wf:
             wf.setnchannels(ch)
@@ -601,7 +605,7 @@ def ensure_o5_voice_clip(
     text: str,
     *,
     force: bool = False,
-    max_dur_sec: float = 3.8,
+    max_dur_sec: float = 10.0,
     reference_wav: Optional[str | Path] = O5_REF_VOICE_DEFAULT,
     tts_fn: Optional[Callable] = None,
 ) -> Path:
@@ -611,7 +615,8 @@ def ensure_o5_voice_clip(
         return wake_ack_wav_path(db_path)
     ref_path = Path(reference_wav) if reference_wav else None
     has_o5_ref = bool(ref_path is not None and ref_path.is_file() and ref_path.stat().st_size > 1024)
-    cache_sig = f"o5ref|{clean_text}" if has_o5_ref else f"vox|{clean_text}"
+    # 带 v2 标记，自动重建此前 5.5s 限长/60ms 尾垫可能吞尾字的旧缓存，并保留 260ms 尾静音防 ALSA 冲刷吞尾
+    cache_sig = f"o5ref_v2|{clean_text}" if has_o5_ref else f"vox_v2|{clean_text}"
     wav_path = o5_voice_clip_path(db_path, clip_key)
     meta_path = wav_path.with_suffix(".txt")
     if not force and wav_path.is_file() and wav_path.stat().st_size > 4096:
@@ -636,7 +641,7 @@ def ensure_o5_voice_clip(
         try:
             if raw_wav.is_file() and raw_wav.stat().st_size > 2048:
                 offline_tts.convert_wav_to_stereo_48k(raw_wav, wav_path)
-                _trim_silence_wav_inplace(wav_path, max_dur_sec=max_dur_sec)
+                _trim_silence_wav_inplace(wav_path, threshold=200, pad_ms=260, max_dur_sec=max_dur_sec)
                 meta_path.write_text(cache_sig, encoding="utf-8")
                 return wav_path
         finally:
@@ -650,8 +655,8 @@ def ensure_o5_voice_clip(
     try:
         if Path(offline_tts.MELOTTS_MODEL_DEFAULT).is_file():
             offline_tts.synthesize_wav_with_melotts(clean_text, wav_path, speed=1.05)
-            _trim_silence_wav_inplace(wav_path, max_dur_sec=max_dur_sec)
-            meta_path.write_text(f"melo|{clean_text}", encoding="utf-8")
+            _trim_silence_wav_inplace(wav_path, threshold=200, pad_ms=260, max_dur_sec=max_dur_sec)
+            meta_path.write_text(f"melo_v2|{clean_text}", encoding="utf-8")
             return wav_path
     except Exception:
         pass
@@ -670,7 +675,7 @@ def play_o5_voice_clip_sync(
     text: str,
     *,
     device: str = "plughw:0,1",
-    max_dur_sec: float = 5.5,
+    max_dur_sec: float = 10.0,
     runner=None,
 ) -> bool:
     """同步播放指定 O5 同款声线短提示音（调用前需确保喇叭空闲），返回是否播放成功。"""
@@ -683,7 +688,7 @@ def play_o5_voice_clip_sync(
             ["aplay", "-q", "-D", device, str(wav)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=8,
+            timeout=12,
             check=False,
         )
         return getattr(res, "returncode", 0) == 0

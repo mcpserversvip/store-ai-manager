@@ -1053,6 +1053,25 @@ class PineaKeeperTests(unittest.TestCase):
         self.assertEqual(logs["system_events"][0]["reason"], "receipt_idle_timeout")
         self.assertEqual(logs["system_events"][1]["reason"], "attendance_no_face_idle")
 
+        # 6. 实时打卡闲置倒计时弹窗：独占按钮 + 渲染无异常 + 点【继续打卡】/【立即返回】正常
+        self.state.page = "attendance"
+        self.state.open_attendance_idle_modal(countdown_sec=10.0)
+        self.assertEqual({b.id for b in self.state.current_buttons()}, {"att_idle_stay", "att_idle_home"})
+        im_att = pineakeeper_render.ModernRenderer().render(self.state)
+        self.assertEqual(im_att.size, (640, 480))
+        att_stayed: list[str] = []
+        self.state.callbacks["on_attendance_idle_stay"] = lambda: att_stayed.append("stay")
+        asx, asy = _btn_center(self.state, "att_idle_stay")
+        self.clock.advance(0.5)
+        self.assertEqual(self.state.tap(asx, asy)["event"], "attendance_idle_stay")
+        self.assertFalse(self.state.attendance_idle_modal_open)
+        self.assertEqual(att_stayed, ["stay"])
+        self.state.open_attendance_idle_modal(countdown_sec=10.0)
+        ahx, ahy = _btn_center(self.state, "att_idle_home")
+        self.clock.advance(0.5)
+        self.assertEqual(self.state.tap(ahx, ahy)["page"], "home")
+        self.assertEqual(self.state.page, "home")
+
 
 if __name__ == "__main__":
     unittest.main()
