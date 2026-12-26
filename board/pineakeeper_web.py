@@ -27,9 +27,9 @@ from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
-from src import chestnut_ops, feishu_notify, wake_word, weather_store
+from src import chestnut_ops, feishu_notify, staff_store, wake_word, weather_store
 
 SHANGHAI = timezone(timedelta(hours=8))
 DEFAULT_WEB_PORT = 8088
@@ -859,6 +859,7 @@ _APP_HTML = r"""<!doctype html>
     <button type="button" data-view="ledger">流水账本</button>
     <button type="button" data-view="drafts">待核草稿与录单</button>
     <button type="button" data-view="catalog">品种词典设置</button>
+    <button type="button" data-view="staff">员工管理</button>
     <button type="button" data-view="logs">考勤与闭店日志</button>
     <button type="button" data-view="device">设备与飞书设置</button>
   </nav>
@@ -977,6 +978,29 @@ _APP_HTML = r"""<!doctype html>
         </table>
       </div>
       <p style="font-size:12.5px;color:var(--sub);margin-top:10px;">保存后立即生效于网页端、OCR 归一与设备库存页；若需 O5 语音立刻识别新增品种，在设备顶栏点击一次【语音开关】重连即可。</p>
+    </div>
+  </section>
+
+  <!-- 4.5 员工信息管理（支持网页增删改查；删除仅限网页端） -->
+  <section id="view-staff" class="view" hidden>
+    <div class="card">
+      <div class="card-head">
+        <h2>门店员工花名册管理（增删改查）</h2>
+        <div class="head-tools">
+          <input id="staff-q" type="search" placeholder="搜工号/姓名/岗位/电话">
+          <button type="button" class="btn-primary btn-sm" id="add-staff-btn">+ 新增员工</button>
+        </div>
+      </div>
+      <p style="font-size:12.5px;color:var(--sub);margin-bottom:12px;">员工信息支持在本网页端进行完整增删改查，也支持通过 O5 实时语音新增与修改；为防止误删，<strong>删除员工仅支持在网页工作台操作</strong>（删除时自动清除对应端侧人脸特征，同时保留历史考勤审计记录）。</p>
+      <div tabindex="0" role="region" aria-labelledby="staff-cap" class="table-wrapper">
+        <table>
+          <caption id="staff-cap" class="sr-only">门店员工花名册管理表</caption>
+          <thead>
+            <tr><th>工号</th><th>姓名</th><th>岗位</th><th>联系电话</th><th>端侧人脸</th><th>备注</th><th>操作</th></tr>
+          </thead>
+          <tbody id="staff-tbody"></tbody>
+        </table>
+      </div>
     </div>
   </section>
 
@@ -1215,6 +1239,50 @@ _APP_HTML = r"""<!doctype html>
   </div>
 </dialog>
 
+<!-- Native Modal Dialog 4: 新增/编辑员工信息 -->
+<dialog id="staff-edit-dlg" closedby="any" aria-labelledby="staff-dlg-title">
+  <h1 id="staff-dlg-title">新增员工</h1>
+  <form id="staff-edit-form">
+    <input type="hidden" id="sf-mode" value="add">
+    <div class="grid-form">
+      <div class="field">
+        <label for="sf-id">工号（新增留空自动分配）</label>
+        <input id="sf-id" placeholder="如 S002" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="sf-name">员工姓名（必填）</label>
+        <input id="sf-name" required maxlength="24" placeholder="如：张三" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="sf-role">岗位</label>
+        <input id="sf-role" maxlength="16" value="店员" placeholder="如：店长 / 店员 / 库管">
+      </div>
+      <div class="field">
+        <label for="sf-phone">联系电话（选填）</label>
+        <input id="sf-phone" maxlength="24" placeholder="如：13800138000" autocomplete="off">
+      </div>
+      <div class="field" style="grid-column:1 / -1;">
+        <label for="sf-note">备注（选填）</label>
+        <input id="sf-note" maxlength="80" placeholder="如：早班负责冷库提货" autocomplete="off">
+      </div>
+    </div>
+    <div class="dlg-actions">
+      <button type="button" id="sf-cancel">取消</button>
+      <button type="submit" class="btn-primary">保存员工信息</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Native Modal Dialog 5: 删除员工确认（仅网页端支持删除，默认聚焦取消按钮） -->
+<dialog id="staff-del-dlg" aria-labelledby="staff-del-title">
+  <h1 id="staff-del-title" style="color:var(--rose);">确认删除该员工？</h1>
+  <p id="staff-del-msg" style="font-size:13.5px;color:var(--mid);margin-bottom:12px;"></p>
+  <form method="dialog" class="dlg-actions">
+    <button value="cancel" autofocus>取消保留</button>
+    <button value="confirm" class="btn-danger">确认删除</button>
+  </form>
+</dialog>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -1223,7 +1291,7 @@ const BAG_COLORS = {
   "黄袋":["#FEF3C7","#CA8A04"],"橙袋":["#FFEDD5","#EA580C"],"紫袋":["#F3E8FF","#9333EA"],
   "白袋":["#F3F4F6","#6B7280"],"黑袋":["#E5E7EB","#1F2937"]
 };
-let state = { catalog: null, drafts: [], wake: null, currentView: 'overview' };
+let state = { catalog: null, drafts: [], wake: null, staff: [], currentView: 'overview' };
 
 function todayISO(){
   const d = new Date();
@@ -1616,12 +1684,65 @@ async function loadWakeConfig(){
   }catch(_e){}
 }
 
+async function loadStaff(){
+  const q = (document.getElementById('staff-q')?.value || '').trim();
+  const res = await api('/api/staff?q=' + encodeURIComponent(q));
+  state.staff = res.staff || [];
+  const enrolled = new Set(res.enrolled_face_ids || []);
+  const tb = document.getElementById('staff-tbody');
+  if (!state.staff.length){
+    tb.innerHTML = '<tr><td colspan="7" class="empty">暂无匹配的员工记录，可点右上角「+ 新增员工」或直接语音说“新增员工张三”</td></tr>';
+    return;
+  }
+  tb.innerHTML = state.staff.map(s => {
+    const facePill = enrolled.has(s.id)
+      ? '<span class="pill pill-green">已录人脸</span>'
+      : '<span class="pill pill-amber">未录人脸</span>';
+    return `<tr>
+      <th scope="row"><code>${esc(s.id)}</code></th>
+      <td data-label="姓名"><strong>${esc(s.name)}</strong></td>
+      <td data-label="岗位"><span class="pill pill-brand">${esc(s.role || '店员')}</span></td>
+      <td data-label="联系电话">${esc(s.phone || '—')}</td>
+      <td data-label="端侧人脸">${facePill}</td>
+      <td data-label="备注">${esc(s.note || '—')}</td>
+      <td data-label="操作">
+        <div class="draft-actions">
+          <button type="button" class="btn-sm sf-edit-btn" data-id="${esc(s.id)}">编辑</button>
+          <button type="button" class="btn-danger btn-sm sf-del-btn" data-id="${esc(s.id)}" data-name="${esc(s.name)}">删除</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+  tb.querySelectorAll('.sf-edit-btn').forEach(b => b.addEventListener('click', () => {
+    const s = state.staff.find(x => x.id === b.dataset.id);
+    if (!s) return;
+    document.getElementById('staff-dlg-title').textContent = `编辑员工 · ${s.id}`;
+    document.getElementById('sf-mode').value = 'edit';
+    const idEl = document.getElementById('sf-id');
+    idEl.value = s.id;
+    idEl.readOnly = true;
+    document.getElementById('sf-name').value = s.name || '';
+    document.getElementById('sf-role').value = s.role || '店员';
+    document.getElementById('sf-phone').value = s.phone || '';
+    document.getElementById('sf-note').value = s.note || '';
+    document.getElementById('staff-edit-dlg').showModal();
+  }));
+  tb.querySelectorAll('.sf-del-btn').forEach(b => b.addEventListener('click', () => {
+    const dlg = document.getElementById('staff-del-dlg');
+    dlg.dataset.staffId = b.dataset.id;
+    document.getElementById('staff-del-msg').textContent =
+      `即将删除员工「${b.dataset.id} ${b.dataset.name}」，同时会清除其在松果 CAM 本地已录入的人脸特征（历史考勤记录会保留）。`;
+    dlg.showModal();
+  }));
+}
+
 function loadCurrentView(){
   updateExportLinks();
   if (state.currentView === 'overview') loadOverview();
   else if (state.currentView === 'ledger') loadLedger();
   else if (state.currentView === 'drafts') loadDrafts();
   else if (state.currentView === 'catalog') loadCatalog();
+  else if (state.currentView === 'staff') loadStaff();
   else if (state.currentView === 'logs') loadLogs();
   else if (state.currentView === 'device'){ loadWeatherStatus(); loadWakeConfig(); loadFeishuStatus(); }
 }
@@ -1803,6 +1924,62 @@ document.getElementById('edit-draft-form').addEventListener('submit', async (e) 
   }catch(err){ toast(err.message); }
 });
 
+document.getElementById('staff-q').addEventListener('input', () => { clearTimeout(loadStaff._t); loadStaff._t = setTimeout(loadStaff, 200); });
+document.getElementById('add-staff-btn').addEventListener('click', () => {
+  document.getElementById('staff-dlg-title').textContent = '新增员工';
+  document.getElementById('sf-mode').value = 'add';
+  const idEl = document.getElementById('sf-id');
+  idEl.value = '';
+  idEl.readOnly = false;
+  document.getElementById('sf-name').value = '';
+  document.getElementById('sf-role').value = '店员';
+  document.getElementById('sf-phone').value = '';
+  document.getElementById('sf-note').value = '';
+  document.getElementById('staff-edit-dlg').showModal();
+});
+document.getElementById('sf-cancel').addEventListener('click', () => document.getElementById('staff-edit-dlg').close());
+document.getElementById('staff-edit-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const mode = document.getElementById('sf-mode').value;
+  const sid = document.getElementById('sf-id').value.trim();
+  const payload = {
+    name: document.getElementById('sf-name').value.trim(),
+    role: document.getElementById('sf-role').value.trim() || '店员',
+    phone: document.getElementById('sf-phone').value.trim(),
+    note: document.getElementById('sf-note').value.trim(),
+  };
+  if (mode === 'add' && sid) payload.id = sid;
+  try{
+    if (mode === 'edit'){
+      await api(`/api/staff/${encodeURIComponent(sid)}/update`, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+      });
+      toast(`已更新员工「${sid} ${payload.name}」并同步设备`);
+    } else {
+      const r = await api('/api/staff', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+      });
+      toast(`已新增员工「${r.staff.id} ${r.staff.name}」并同步设备`);
+    }
+    document.getElementById('staff-edit-dlg').close();
+    loadStaff();
+  }catch(err){ toast(err.message); }
+});
+const staffDelDlg = document.getElementById('staff-del-dlg');
+staffDelDlg.addEventListener('close', async () => {
+  const rv = staffDelDlg.returnValue;
+  staffDelDlg.returnValue = '';
+  const sid = staffDelDlg.dataset.staffId || '';
+  if (rv === 'confirm' && sid){
+    try{
+      const r = await api(`/api/staff/${encodeURIComponent(sid)}/delete`, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm: true})
+      });
+      toast(r.message || `已删除员工 ${sid}`);
+      loadStaff();
+    }catch(err){ toast(err.message); }
+  }
+});
 document.getElementById('add-var-btn').addEventListener('click', () => {
   state.catalog.varieties.push({id:'V'+(state.catalog.varieties.length+1), name:'新品种板栗', aliases:[], default_bag_color:'红袋', notes:''});
   renderCatalogTable();
@@ -2126,6 +2303,21 @@ def make_web_console_server(
                 )
                 return
 
+            if path == "/api/staff":
+                q_s = (qs.get("q") or [None])[0] or None
+                dev = get_device_status() if get_device_status else {}
+                enrolled = sorted(str(x) for x in (dev.get("enrolled_staff_ids") or []))
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "staff": staff_store.list_staff(db_path, q=q_s),
+                        "next_id": staff_store.next_staff_id(db_path),
+                        "enrolled_face_ids": enrolled,
+                    },
+                )
+                return
+
             if path.startswith("/api/evidence/"):
                 fname = path[len("/api/evidence/"):]
                 ev = feishu_notify.safe_evidence_path(db_path, fname)
@@ -2287,6 +2479,50 @@ def make_web_console_server(
                     if on_data_change:
                         on_data_change("catalog_updated")
                     self._send_json(200, {"ok": True, "catalog": saved})
+                    return
+
+                if path == "/api/staff":
+                    created = staff_store.add_staff(
+                        db_path,
+                        name=body.get("name", ""),
+                        staff_id=body.get("id") or body.get("staff_id"),
+                        role=body.get("role"),
+                        phone=body.get("phone"),
+                        note=body.get("note"),
+                    )
+                    if on_data_change:
+                        on_data_change("staff_updated")
+                    self._send_json(200, {"ok": True, "staff": created})
+                    return
+
+                if path.startswith("/api/staff/") and path.endswith("/update"):
+                    sid = unquote(path.split("/")[3])
+                    updated = staff_store.update_staff(
+                        db_path,
+                        sid,
+                        name=body["name"] if "name" in body else None,
+                        role=body["role"] if "role" in body else None,
+                        phone=body["phone"] if "phone" in body else None,
+                        note=body["note"] if "note" in body else None,
+                    )
+                    if on_data_change:
+                        on_data_change("staff_updated")
+                    self._send_json(200, {"ok": True, "staff": updated})
+                    return
+
+                if path.startswith("/api/staff/") and path.endswith("/delete"):
+                    sid = unquote(path.split("/")[3])
+                    deleted = staff_store.delete_staff(db_path, sid)
+                    if on_data_change:
+                        on_data_change(f"staff_deleted:{deleted['id']}")
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "deleted": deleted,
+                            "message": f"已删除员工 {deleted['id']} {deleted['name']}（已同步设备）",
+                        },
+                    )
                     return
 
                 if path == "/api/wake":

@@ -60,6 +60,7 @@ PACKAGE_FILES = (
     "src/receipt_flow.py",
     "src/reconcile.py",
     "src/reservations.py",
+    "src/staff_store.py",
     "src/stock.py",
     "src/store_tools.py",
     "src/wake_word.py",

@@ -449,7 +449,15 @@ class PineaKeeperState:
     ):
         self.db_path = Path(db_path)
         self.enable_stock = bool(enable_stock)
-        self.roster = roster if roster is not None else load_staff_roster()
+        if roster is not None:
+            self.roster = list(roster)
+        else:
+            try:
+                from src import staff_store
+
+                self.roster = staff_store.list_staff(self.db_path)
+            except Exception:
+                self.roster = load_staff_roster()
         self.audio = audio
         self._clock = clock or time.monotonic
         self._now_fn = now_fn or (lambda: datetime.now(SHANGHAI))
@@ -717,9 +725,26 @@ class PineaKeeperState:
         with self._lock:
             self._set_voice_ticker_locked(f"播报：{clean}", highlight_sec=9.0)
 
+    def reload_roster(self) -> list[dict]:
+        """从持久化 SQLite 实时同步最新员工花名册（供网页增删改与 O5 语音增改后热生效）。"""
+        try:
+            from src import staff_store
+
+            latest = staff_store.list_staff(self.db_path)
+        except Exception:
+            return list(self.roster)
+        with self._lock:
+            self.roster = latest
+            if self.roster:
+                self.staff_index = self.staff_index % len(self.roster)
+            else:
+                self.staff_index = 0
+            self._metrics_rev += 1
+            return list(self.roster)
+
     def active_staff(self) -> dict:
         if not self.roster:
-            return {"id": "S001", "name": "员工一"}
+            return {"id": "S001", "name": "暂无员工"}
         return self.roster[self.staff_index % len(self.roster)]
 
     def staff_name_by_id(self, staff_id: Optional[str]) -> str:

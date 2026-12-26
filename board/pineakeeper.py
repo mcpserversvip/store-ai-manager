@@ -43,7 +43,7 @@ from board.pineakeeper_ui import (
     record_system_event,
 )
 from board.pineakeeper_web import DEFAULT_WEB_PORT, WebConsoleController
-from src import board_hw, chestnut_ops, face_id, feishu_notify, imu_guard, offline_tts, wake_word, weather_store
+from src import board_hw, chestnut_ops, face_id, feishu_notify, imu_guard, offline_tts, staff_store, wake_word, weather_store
 from src import db as legacy_db
 from src import jobs, lab_tools, receipt_flow, work_db
 
@@ -109,6 +109,11 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "【门店位置与当地天气（严禁瞎编天气）】"
         "1. 店长说「把门店位置设为XX」「我们店在XX」「门店在XX市/县」时，调用 set_store_location(location='XX') 保存门店位置并拉取当地天气；"
         "2. 店长问「今天天气怎么样」「查一下天气」「外面冷不冷/下雨吗」且没指定外地城市时，必须调用 query_weather（不传 location 参数，默认查门店位置当地天气），绝不调用 web_search；若工具提示尚未设置门店位置，礼貌引导店长说出所在城市或在屏上设置。"
+        "【员工花名册管理（仅允许新增、修改、查询，严禁语音删除）】"
+        "1. 查门店员工名单或工号调用 list_staff_members；"
+        "2. 新增员工（如「新增员工张三，岗位店长」「加一个店员李四，电话138...」）调用 add_staff_member(name, role?, phone?, note?, staff_id?)；"
+        "3. 修改员工信息（如「把员工一改名叫王五」「把S002的岗位改成店长」「给张三加上电话...」）调用 update_staff_member(target, name?, role?, phone?, note?)；"
+        "4. 严禁语音删除员工：只要用户要求删除、移除或开除某位员工，绝不执行删除，必须明确告知「为防止误删，删除员工仅支持在局域网网页工作台的『员工管理』页面操作」。"
         "【网页工作台控制】店长说「打开网页」「开启网页服务」「关掉网页」「关闭网页服务」「查网页口令」「换新口令」「刷新网页口令」时，调用 set_web_service(action='open'|'close'|'rotate'|'status')；开启或刷新后清晰播报6位一次性口令（3分钟有效）与网址。"
         "【闭店值守控制（关闭须刷脸）】店长说「打开闭店值守」「开启夜间值守」「进入闭店模式」时，调用 set_patrol_mode(action='open')；店长说「关闭闭店值守」「解除闭店值守」「退出闭店」「关掉值守」时，必须调用 set_patrol_mode(action='close') 触发端侧员工人脸识别验证，绝不可未经工具核验就口头答应关闭。"
         "【实时人脸连续打卡（YOLO/人脸主动检测＋多人流畅流程）】"
@@ -187,6 +192,7 @@ def ensure_persistent_db(db_path: Path) -> Path:
         jobs.ensure_schema(conn)
         chestnut_ops.ensure_schema(conn)
         weather_store.ensure_schema(conn)
+        staff_store.ensure_schema(conn)
         # 启用 SQLite WAL 并发读写模式 + 高频查询二级索引，避免网页/语音/主循环锁竞争
         try:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -422,6 +428,55 @@ def build_headless_o5_config(
                     "location": {"type": "string", "description": "指定外地城市时填写；查本店/当地天气务必省略"},
                     "refresh": {"type": "boolean", "description": "是否强制联网刷新当前天气，默认 false"},
                 },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "list_staff_members",
+            "description": "查询门店当前员工花名册（工号、姓名、岗位、电话与备注）。",
+            "url": f"{base_url}/tools/list_staff_members",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "q": {"type": "string", "description": "可选过滤词（工号、姓名或岗位），查全员省略"},
+                },
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "add_staff_member",
+            "description": "通过语音新增一位门店员工（未指定工号时自动分配如 S002；注意：本接口仅支持新增，严禁用于删除）。",
+            "url": f"{base_url}/tools/add_staff_member",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "员工姓名（必填）"},
+                    "role": {"type": "string", "description": "岗位，如店长、店员、库管，默认店员"},
+                    "phone": {"type": "string", "description": "联系电话，可省略"},
+                    "note": {"type": "string", "description": "备注信息，可省略"},
+                    "staff_id": {"type": "string", "description": "可选自定义工号如 S008，通常省略由系统自动分配"},
+                },
+                "required": ["name"],
+            },
+            "foreground": True,
+            "background": False,
+        },
+        {
+            "name": "update_staff_member",
+            "description": "按工号或现用姓名修改已有员工的姓名、岗位、电话或备注（注意：严禁删除员工，删除仅支持在网页工作台操作）。",
+            "url": f"{base_url}/tools/update_staff_member",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "要修改的员工工号（如 S001）或当前姓名（如 员工一）"},
+                    "name": {"type": "string", "description": "新姓名，不改则省略"},
+                    "role": {"type": "string", "description": "新岗位，不改则省略"},
+                    "phone": {"type": "string", "description": "新联系电话，不改则省略"},
+                    "note": {"type": "string", "description": "新备注，不改则省略"},
+                },
+                "required": ["target"],
             },
             "foreground": True,
             "background": False,
@@ -712,6 +767,9 @@ CHESTNUT_ROUTES = {
     "/tools/sleep_voice",
     "/tools/set_store_location",
     "/tools/query_weather",
+    "/tools/list_staff_members",
+    "/tools/add_staff_member",
+    "/tools/update_staff_member",
 }
 
 
@@ -922,6 +980,52 @@ def make_observable_lab_server(
                     }
                 except Exception as exc:
                     return {"ok": False, "error": str(exc), "answer": f"暂时查不到天气，请稍后再试。"}
+            if path == "/tools/list_staff_members":
+                hook = (runtime_hooks or {}).get("list_staff_members")
+                if hook is not None:
+                    return hook(args)
+                rows = staff_store.list_staff(db_target, q=args.get("q"))
+                return {
+                    "ok": True,
+                    "staff": rows,
+                    "count": len(rows),
+                    "answer": staff_store.format_voice_roster_answer(rows),
+                }
+            if path == "/tools/add_staff_member":
+                hook = (runtime_hooks or {}).get("add_staff_member")
+                if hook is not None:
+                    return hook(args)
+                created = staff_store.add_staff(
+                    db_target,
+                    name=args.get("name", ""),
+                    staff_id=args.get("staff_id") or args.get("id"),
+                    role=args.get("role"),
+                    phone=args.get("phone"),
+                    note=args.get("note"),
+                )
+                return {
+                    "ok": True,
+                    "staff": created,
+                    "answer": f"已新增员工{created['name']}，工号{created['id']}，岗位{created['role']}。",
+                }
+            if path == "/tools/update_staff_member":
+                hook = (runtime_hooks or {}).get("update_staff_member")
+                if hook is not None:
+                    return hook(args)
+                target_id = str(args.get("target") or args.get("staff_id") or args.get("id") or "").strip()
+                updated = staff_store.update_staff(
+                    db_target,
+                    target_id,
+                    name=args["name"] if "name" in args and args["name"] is not None else None,
+                    role=args["role"] if "role" in args and args["role"] is not None else None,
+                    phone=args["phone"] if "phone" in args and args["phone"] is not None else None,
+                    note=args["note"] if "note" in args and args["note"] is not None else None,
+                )
+                return {
+                    "ok": True,
+                    "staff": updated,
+                    "answer": f"已更新员工{updated['id']}为{updated['name']}（{updated['role']}）。",
+                }
             # /tools/query_store_stock
             return chestnut_ops.query_stock_summary(db_target, variety_query=args.get("variety"))
 
@@ -1422,6 +1526,11 @@ def run_app(
                 state.refresh_weather_cache()
                 if ans:
                     state.on_voice_event(route, ans)
+            elif route in ("/tools/list_staff_members", "/tools/add_staff_member", "/tools/update_staff_member"):
+                if route in ("/tools/add_staff_member", "/tools/update_staff_member") and payload.get("ok"):
+                    state.reload_roster()
+                if ans:
+                    state.on_voice_event(route, ans)
             elif route in (
                 "/tools/set_web_service",
                 "/tools/set_patrol_mode",
@@ -1455,6 +1564,15 @@ def run_app(
         server_thread = threading.Thread(target=server.serve_forever, name="pineakeeper-http", daemon=True)
         server_thread.start()
 
+        def _prewarm_staff_checkin_clips() -> None:
+            for p in list(state.roster)[:12]:
+                sid = str(p.get("id") or "").strip()
+                sname = str(p.get("name") or sid).strip()
+                if not sid or not sname:
+                    continue
+                wake_word.ensure_o5_voice_clip(target_db, f"att_ask_in_{sid}", f"已检测到{sname}，请问是否确认签到？")
+                wake_word.ensure_o5_voice_clip(target_db, f"att_done_in_{sid}", f"检测到{sname}，今天已完成签到。")
+
         # 设备受控局域网网页工作台（默认关闭，设备触屏一键启停，或 CLI --web-on 默认开启）
         def _on_web_data_change(reason: str) -> None:
             if reason == "catalog_updated" and _RENDERER is not None:
@@ -1463,6 +1581,18 @@ def run_app(
                 _reload_wake_config()
             if reason == "weather_updated":
                 state.refresh_weather_cache()
+            if reason == "staff_updated":
+                state.reload_roster()
+                threading.Thread(
+                    target=_prewarm_staff_checkin_clips,
+                    name="pineakeeper-staff-clip-sync",
+                    daemon=True,
+                ).start()
+            elif reason.startswith("staff_deleted:"):
+                del_sid = reason.split(":", 1)[1].strip()
+                state.reload_roster()
+                if del_sid and del_sid in state.enrolled_staff_ids:
+                    _do_face_remove(del_sid)
             state._reload_pending_receipts()
             state.refresh_metrics()
             if reason in ("web_confirm", "web_cancel", "demo_reset"):
@@ -1475,9 +1605,15 @@ def run_app(
                 "catalog_updated": "网页端已更新板栗品种词典",
                 "wake_config_updated": "网页端已更新离线唤醒词配置",
                 "weather_updated": "网页端已更新门店位置与当地天气",
+                "staff_updated": "网页端已更新门店员工花名册",
                 "demo_reset": "网页端已清空演示数据",
             }
-            state.set_toast(tip_map.get(reason, "网页端数据已同步"), C_BLUE, duration=2.6)
+            toast_txt = (
+                "网页端已删除员工并同步设备花名册"
+                if reason.startswith("staff_deleted:")
+                else tip_map.get(reason, "网页端数据已同步")
+            )
+            state.set_toast(toast_txt, C_BLUE, duration=2.6)
 
         # 初始化板载外设：前置补光灯（B25/PWM6）、CW2015 电量计、侧边物理快门键（gpio_keys）、端侧 NPU 人脸识别（按需加载）
         fill_light = board_hw.FillLightController()
@@ -1640,6 +1776,7 @@ def run_app(
             get_device_status=lambda: {
                 "battery": dict(state.battery),
                 "fill_light": fill_light.status() if fill_light is not None else {"available": False, "mode": "off"},
+                "enrolled_staff_ids": sorted(state.enrolled_staff_ids),
             },
             on_data_change=_on_web_data_change,
         )
@@ -2721,6 +2858,66 @@ def run_app(
             except Exception as exc:
                 return {"ok": False, "error": str(exc), "answer": "暂时拉取不到天气信息，请稍后再试。"}
 
+        def _hook_list_staff_members(args: dict) -> dict:
+            rows = staff_store.list_staff(target_db, q=args.get("q"))
+            return {
+                "ok": True,
+                "staff": rows,
+                "count": len(rows),
+                "answer": staff_store.format_voice_roster_answer(rows),
+            }
+
+        def _hook_add_staff_member(args: dict) -> dict:
+            try:
+                created = staff_store.add_staff(
+                    target_db,
+                    name=args.get("name", ""),
+                    staff_id=args.get("staff_id") or args.get("id"),
+                    role=args.get("role"),
+                    phone=args.get("phone"),
+                    note=args.get("note"),
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc), "answer": str(exc)}
+            state.reload_roster()
+            threading.Thread(
+                target=_prewarm_staff_checkin_clips,
+                name="pineakeeper-staff-clip-add",
+                daemon=True,
+            ).start()
+            state.set_toast(f"语音已新增员工：{created['id']} {created['name']}", C_GREEN, duration=3.2)
+            return {
+                "ok": True,
+                "staff": created,
+                "answer": f"已新增员工{created['name']}，工号{created['id']}，岗位{created['role']}。",
+            }
+
+        def _hook_update_staff_member(args: dict) -> dict:
+            target_key = str(args.get("target") or args.get("staff_id") or args.get("id") or "").strip()
+            try:
+                updated = staff_store.update_staff(
+                    target_db,
+                    target_key,
+                    name=args["name"] if "name" in args and args["name"] is not None else None,
+                    role=args["role"] if "role" in args and args["role"] is not None else None,
+                    phone=args["phone"] if "phone" in args and args["phone"] is not None else None,
+                    note=args["note"] if "note" in args and args["note"] is not None else None,
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc), "answer": str(exc)}
+            state.reload_roster()
+            threading.Thread(
+                target=_prewarm_staff_checkin_clips,
+                name="pineakeeper-staff-clip-upd",
+                daemon=True,
+            ).start()
+            state.set_toast(f"语音已更新员工：{updated['id']} {updated['name']}", C_GREEN, duration=3.2)
+            return {
+                "ok": True,
+                "staff": updated,
+                "answer": f"已将{updated['id']}更新为{updated['name']}，岗位{updated['role']}。",
+            }
+
         runtime_hooks.update(
             {
                 "set_web_service": _hook_set_web_service,
@@ -2732,6 +2929,9 @@ def run_app(
                 "go_home": _hook_go_home,
                 "set_store_location": _hook_set_store_location,
                 "query_weather": _hook_query_weather,
+                "list_staff_members": _hook_list_staff_members,
+                "add_staff_member": _hook_add_staff_member,
+                "update_staff_member": _hook_update_staff_member,
             }
         )
 
