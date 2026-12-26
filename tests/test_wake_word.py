@@ -342,6 +342,49 @@ class WakeWordTests(unittest.TestCase):
         self.assertLessEqual(log_f.stat().st_size, 1400)
         self.assertIn("line-39", log_f.read_text(encoding="utf-8"))
 
+        # 3. O5 同款音色打卡主动播报短音频缓存与同步播放
+        fake_ref = self.root / "o5_ref_clip.wav"
+        wake_word._write_chime_wav_48k(fake_ref)
+        calls: list[tuple[str, str]] = []
+
+        def fake_tts(text, out_path, timeout=15, reference_wav=None):
+            calls.append((text, str(reference_wav)))
+            wake_word._write_chime_wav_48k(Path(out_path))
+            return Path(out_path)
+
+        clip1 = wake_word.ensure_o5_voice_clip(
+            self.db_path,
+            "att_ask_in_S001",
+            "已检测到员工一，请问是否确认签到？",
+            reference_wav=fake_ref,
+            tts_fn=fake_tts,
+        )
+        self.assertTrue(clip1.is_file())
+        self.assertEqual(len(calls), 1)
+        # 命中缓存不重复请求 VoxCPM2
+        clip2 = wake_word.ensure_o5_voice_clip(
+            self.db_path,
+            "att_ask_in_S001",
+            "已检测到员工一，请问是否确认签到？",
+            reference_wav=fake_ref,
+            tts_fn=fake_tts,
+        )
+        self.assertEqual(clip1, clip2)
+        self.assertEqual(len(calls), 1)
+        played_cmds: list[list[str]] = []
+
+        class _OkRes:
+            returncode = 0
+
+        ok_play = wake_word.play_o5_voice_clip_sync(
+            self.db_path,
+            "att_ask_in_S001",
+            "已检测到员工一，请问是否确认签到？",
+            runner=lambda cmd, **kw: (played_cmds.append(list(cmd)) or _OkRes()),
+        )
+        self.assertTrue(ok_play)
+        self.assertEqual(len(played_cmds), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

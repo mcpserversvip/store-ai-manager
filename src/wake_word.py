@@ -590,6 +590,106 @@ def ensure_wake_ack_wav(
     return wav_path
 
 
+def o5_voice_clip_path(db_path: Path, clip_key: str) -> Path:
+    safe_key = re.sub(r"[^A-Za-z0-9_-]+", "_", str(clip_key or "clip")).strip("_") or "clip"
+    return offline_tts.tts_cache_dir_for_db(db_path) / f"clip_{safe_key}.wav"
+
+
+def ensure_o5_voice_clip(
+    db_path: Path,
+    clip_key: str,
+    text: str,
+    *,
+    force: bool = False,
+    max_dur_sec: float = 3.8,
+    reference_wav: Optional[str | Path] = O5_REF_VOICE_DEFAULT,
+    tts_fn: Optional[Callable] = None,
+) -> Path:
+    """用官方 VoxCPM2 克隆 O5 同款声线合成并缓存 48kHz 立体声提示音频（断网自动回落端侧 MeloTTS -> 提示音）。"""
+    clean_text = str(text or "").strip()
+    if not clean_text:
+        return wake_ack_wav_path(db_path)
+    ref_path = Path(reference_wav) if reference_wav else None
+    has_o5_ref = bool(ref_path is not None and ref_path.is_file() and ref_path.stat().st_size > 1024)
+    cache_sig = f"o5ref|{clean_text}" if has_o5_ref else f"vox|{clean_text}"
+    wav_path = o5_voice_clip_path(db_path, clip_key)
+    meta_path = wav_path.with_suffix(".txt")
+    if not force and wav_path.is_file() and wav_path.stat().st_size > 4096:
+        try:
+            if meta_path.is_file() and meta_path.read_text(encoding="utf-8").strip() == cache_sig:
+                return wav_path
+        except OSError:
+            pass
+
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fn = tts_fn
+        if fn is None:
+            from src.clients import minicpm
+
+            fn = minicpm.tts
+        raw_wav = wav_path.with_name(f".{wav_path.stem}_vox_raw.wav")
+        if has_o5_ref:
+            fn(clean_text, str(raw_wav), timeout=15, reference_wav=str(ref_path))
+        else:
+            fn(f"(清脆亲切女声){clean_text}", str(raw_wav), timeout=15)
+        try:
+            if raw_wav.is_file() and raw_wav.stat().st_size > 2048:
+                offline_tts.convert_wav_to_stereo_48k(raw_wav, wav_path)
+                _trim_silence_wav_inplace(wav_path, max_dur_sec=max_dur_sec)
+                meta_path.write_text(cache_sig, encoding="utf-8")
+                return wav_path
+        finally:
+            try:
+                raw_wav.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+    try:
+        if Path(offline_tts.MELOTTS_MODEL_DEFAULT).is_file():
+            offline_tts.synthesize_wav_with_melotts(clean_text, wav_path, speed=1.05)
+            _trim_silence_wav_inplace(wav_path, max_dur_sec=max_dur_sec)
+            meta_path.write_text(f"melo|{clean_text}", encoding="utf-8")
+            return wav_path
+    except Exception:
+        pass
+
+    _write_chime_wav_48k(wav_path)
+    try:
+        meta_path.write_text(f"chime|{clean_text}", encoding="utf-8")
+    except OSError:
+        pass
+    return wav_path
+
+
+def play_o5_voice_clip_sync(
+    db_path: Path,
+    clip_key: str,
+    text: str,
+    *,
+    device: str = "plughw:0,1",
+    runner=None,
+) -> bool:
+    """同步播放指定 O5 同款声线短提示音（调用前需确保喇叭空闲），返回是否播放成功。"""
+    wav = ensure_o5_voice_clip(db_path, clip_key, text)
+    if not wav.is_file():
+        return False
+    run = runner or subprocess.run
+    try:
+        res = run(
+            ["aplay", "-q", "-D", device, str(wav)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=6,
+            check=False,
+        )
+        return getattr(res, "returncode", 0) == 0
+    except Exception:
+        return False
+
+
 def play_wake_ack_async(
     db_path: Path,
     reply_text: str = DEFAULT_REPLY_TEXT,

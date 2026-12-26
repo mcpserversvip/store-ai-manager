@@ -1397,6 +1397,22 @@ def run_app(
         face_frame_event = threading.Event()
         attendance_wait_cancel_ev = threading.Event()
         patrol_voice_verify_in_progress = [False]
+        att_proactive: dict = {
+            "in_flight_tool": False,
+            "prompted_key": None,
+            "prompted_at": 0.0,
+            "absent_since": None,
+            "cand_key": None,
+            "cand_streak": 0,
+            "speaking": False,
+        }
+
+        def _reset_att_proactive() -> None:
+            att_proactive["prompted_key"] = None
+            att_proactive["prompted_at"] = 0.0
+            att_proactive["absent_since"] = None
+            att_proactive["cand_key"] = None
+            att_proactive["cand_streak"] = 0
         vs_alarm = alarm_speaker.voice_status()
         state.offline_tts_ready = alarm_speaker.any_ready()
         state.boss_voice_cloned = vs_alarm["engine"] == "voxcpm2_cloned"
@@ -1425,11 +1441,13 @@ def run_app(
                 face_rec.close()
 
         def _on_enter_attendance():
+            _reset_att_proactive()
             _open_face_rec_safe()
 
         def _on_leave_attendance():
             face_enroll_req["staff_id"] = None
             attendance_wait_cancel_ev.set()
+            _reset_att_proactive()
             state.reset_attendance_voice_session()
             _close_face_rec_safe()
             with voice_mode_lock:
@@ -2050,59 +2068,111 @@ def run_app(
             max_wait: float = 12.0,
             skip_staff_id: Optional[str] = None,
         ) -> str:
-            """阻塞监听实时人脸/YOLO NPU 帧（最长 max_wait 秒），一检测到待打卡员工即毫秒级返回触发 O5 主动询问。"""
+            """阻塞监听实时人脸/YOLO NPU 帧（最长 max_wait 秒），一检测到员工即毫秒级返回触发 O5 主动询问。"""
             attendance_wait_cancel_ev.clear()
+            att_proactive["in_flight_tool"] = True
             t0 = time.monotonic()
             deadline = t0 + max(0.5, min(15.0, float(max_wait)))
             last_seen_ts = state.attendance_face_updated_at
             match_streak = 0
             last_mid: Optional[str] = None
+            same_skip_since: Optional[float] = None
             stranger_since: Optional[float] = None
 
-            while time.monotonic() < deadline and state.running and not stop_event.is_set():
-                if attendance_wait_cancel_ev.is_set() or state.page != "attendance":
-                    return "cancelled"
-                cur_ts = state.attendance_face_updated_at
-                if cur_ts > last_seen_ts:
-                    last_seen_ts = cur_ts
-                    with state._lock:
-                        mid = state.attendance_matched_staff_id
-                        p_cnt = state.attendance_person_count
-                        has_enr = bool(state.enrolled_staff_ids)
-                        has_file = bool(state.has_enrolled_face_file)
-                    use_face_id = has_enr or has_file
-                    if use_face_id:
-                        if mid and mid != skip_staff_id and not state.has_staff_punched_today(mid, direction):
-                            stranger_since = None
-                            if mid == last_mid:
-                                match_streak += 1
+            try:
+                while time.monotonic() < deadline and state.running and not stop_event.is_set():
+                    if attendance_wait_cancel_ev.is_set() or state.page != "attendance":
+                        return "cancelled"
+                    cur_ts = state.attendance_face_updated_at
+                    if cur_ts > last_seen_ts:
+                        last_seen_ts = cur_ts
+                        with state._lock:
+                            mid = state.attendance_matched_staff_id
+                            p_cnt = state.attendance_person_count
+                            has_enr = bool(state.enrolled_staff_ids)
+                            has_file = bool(state.has_enrolled_face_file)
+                        use_face_id = has_enr or has_file
+                        if use_face_id:
+                            # 关键修复：进入打卡页时只要稳定识别到任意已录员工（无论今日是否已签），立刻返回不干等 12 秒！
+                            # 仅在等待“下一位”且镜头前仍是刚签过到的 skip_staff_id 时才宽容等待 2.5s 让其让位
+                            if mid and (skip_staff_id is None or mid != skip_staff_id):
+                                stranger_since = None
+                                same_skip_since = None
+                                if mid == last_mid:
+                                    match_streak += 1
+                                else:
+                                    last_mid = mid
+                                    match_streak = 1
+                                if match_streak >= 2:
+                                    return "matched"
+                            elif mid and skip_staff_id is not None and mid == skip_staff_id:
+                                match_streak = 0
+                                last_mid = None
+                                stranger_since = None
+                                if same_skip_since is None:
+                                    same_skip_since = time.monotonic()
+                                elif (time.monotonic() - same_skip_since) >= 2.5:
+                                    return "same_still_here"
+                            elif p_cnt == 1 and not mid:
+                                match_streak = 0
+                                last_mid = None
+                                same_skip_since = None
+                                if stranger_since is None:
+                                    stranger_since = time.monotonic()
+                                elif (time.monotonic() - stranger_since) >= 1.5:
+                                    return "unregistered"
                             else:
-                                last_mid = mid
-                                match_streak = 1
-                            if match_streak >= 2:
-                                return "matched"
-                        elif p_cnt == 1 and not mid:
-                            match_streak = 0
-                            last_mid = None
-                            if stranger_since is None:
-                                stranger_since = time.monotonic()
-                            elif (time.monotonic() - stranger_since) >= 1.5:
-                                return "unregistered"
+                                match_streak = 0
+                                last_mid = None
+                                same_skip_since = None
+                                stranger_since = None
                         else:
-                            match_streak = 0
-                            last_mid = None
-                            stranger_since = None
-                    else:
-                        # 纯 YOLO / 未录人脸模式：稳定检测到单人在场即触发 O5 主动询问
-                        if p_cnt == 1:
-                            match_streak += 1
-                            if match_streak >= 2:
-                                return "matched"
-                        else:
-                            match_streak = 0
-                face_frame_event.clear()
-                face_frame_event.wait(timeout=0.10)
-            return "timeout"
+                            # 纯 YOLO / 未录人脸模式：稳定检测到单人在场即立刻返回触发 O5 主动询问
+                            if p_cnt == 1:
+                                match_streak += 1
+                                if match_streak >= 2:
+                                    return "matched"
+                            else:
+                                match_streak = 0
+                    face_frame_event.clear()
+                    face_frame_event.wait(timeout=0.08)
+                return "timeout"
+            finally:
+                att_proactive["in_flight_tool"] = False
+
+        def _trigger_attendance_proactive_voice(
+            clip_key: str,
+            text: str,
+            *,
+            prompted_key: tuple,
+            wake_o5_after: bool,
+        ) -> None:
+            """手动点进实时打卡 或 员工离开>=2秒后再次入画时，用 O5 同款音色主动发声询问并在需要时无缝拉起 O5 听确认。"""
+            att_proactive["prompted_key"] = prompted_key
+            att_proactive["prompted_at"] = time.monotonic()
+            att_proactive["speaking"] = True
+            state.attendance_last_msg = text
+            state.set_toast(text, C_GREEN if wake_o5_after else C_AMBER, duration=3.5)
+
+            def _job() -> None:
+                try:
+                    with voice_mode_lock:
+                        if wake_ctrl is not None and wake_ctrl.is_active():
+                            wake_ctrl.pause()
+                        if voice is not None and voice.is_active():
+                            voice.stop()
+                    wake_word.play_o5_voice_clip_sync(target_db, clip_key, text)
+                    if state.running and not stop_event.is_set() and state.page == "attendance" and start_voice:
+                        with voice_mode_lock:
+                            if not voice.is_active():
+                                if wake_o5_after:
+                                    _activate_o5_locked(from_wake=False)
+                                else:
+                                    _enter_standby_locked(update_ticker=False)
+                finally:
+                    att_proactive["speaking"] = False
+
+            threading.Thread(target=_job, name="pineakeeper-att-voice", daemon=True).start()
 
         def _describe_attendance_face_prompt(
             direction: str,
@@ -2122,6 +2192,8 @@ def run_app(
                 last_punched = state.attendance_last_punched_id
                 cur_staff = state.active_staff()
             if mid:
+                att_proactive["prompted_key"] = ("staff", mid)
+                att_proactive["prompted_at"] = time.monotonic()
                 sname = state.staff_name_by_id(mid)
                 pct = int(round(mscore * 100))
                 already_done = (mid == last_punched) or state.has_staff_punched_today(mid, direction)
@@ -2148,6 +2220,8 @@ def run_app(
                     "answer": f"已检测到{sname}，相似度百分之{pct}，请问{sname}是否现在确认{action_zh}？",
                 }
             if not has_enr and p_cnt == 1:
+                att_proactive["prompted_key"] = ("yolo", cur_staff.get("id"))
+                att_proactive["prompted_at"] = time.monotonic()
                 sname = str(cur_staff.get("name") or cur_staff.get("id") or "员工")
                 return {
                     "ok": True,
@@ -2427,10 +2501,23 @@ def run_app(
         state.callbacks["on_leave_patrol"] = _on_leave_patrol
         state.callbacks["on_leave_receipt"] = _on_leave_receipt
 
-        # 后台预合成唤醒短应答音（“在呢，请说！”），绝不阻塞首屏启动
+        # 后台预合成唤醒短应答音 + 打卡主动询问 O5 同款声线短音频，绝不阻塞首屏启动
+        def _prewarm_o5_voice_clips() -> None:
+            wake_word.ensure_wake_ack_wav(
+                target_db, wake_cfg_box["cfg"].get("reply_text", wake_word.DEFAULT_REPLY_TEXT)
+            )
+            for p in state.roster[:6]:
+                sid = str(p.get("id") or "").strip()
+                sname = str(p.get("name") or sid).strip()
+                if not sid or not sname:
+                    continue
+                wake_word.ensure_o5_voice_clip(target_db, f"att_ask_in_{sid}", f"已检测到{sname}，请问是否确认签到？")
+                wake_word.ensure_o5_voice_clip(target_db, f"att_done_in_{sid}", f"检测到{sname}，今天已完成签到。")
+            wake_word.ensure_o5_voice_clip(target_db, "att_ask_in_yolo", "已检测到员工，请问是否确认签到？")
+            wake_word.ensure_o5_voice_clip(target_db, "att_stranger", "未录入人脸，禁止代打卡。")
+
         threading.Thread(
-            target=wake_word.ensure_wake_ack_wav,
-            args=(target_db, wake_cfg_box["cfg"].get("reply_text", wake_word.DEFAULT_REPLY_TEXT)),
+            target=_prewarm_o5_voice_clips,
             name="pineakeeper-wake-ack-init",
             daemon=True,
         ).start()
@@ -2678,6 +2765,73 @@ def run_app(
                 sid_d, conf_d = auto_disarm_candidate
                 state.disarm_patrol_verified(staff_id=sid_d, confidence=conf_d, via="face_auto")
                 audio.play("confirm")
+
+            # 3.5 打卡页实时入画/再次入画主动语音询问（覆盖手动点进实时打卡 + 同一员工离开>=2s后再进入 + 换下一位员工）
+            if (
+                state.page == "attendance"
+                and need_preview
+                and not att_proactive["in_flight_tool"]
+                and not att_proactive["speaking"]
+                and not face_enroll_req.get("staff_id")
+            ):
+                now_p = time.monotonic()
+                with state._lock:
+                    mid_p = state.attendance_matched_staff_id
+                    p_cnt_p = state.attendance_person_count
+                    has_enr_p = bool(state.enrolled_staff_ids) or bool(state.has_enrolled_face_file)
+                    cur_st_p = state.active_staff()
+                if mid_p:
+                    cur_key_p: Optional[tuple] = ("staff", mid_p)
+                    need_streak = 2
+                elif (not has_enr_p) and p_cnt_p == 1:
+                    cur_key_p = ("yolo", cur_st_p.get("id"))
+                    need_streak = 2
+                elif has_enr_p and p_cnt_p == 1 and not mid_p:
+                    cur_key_p = ("stranger",)
+                    need_streak = 6
+                else:
+                    cur_key_p = None
+                    need_streak = 2
+
+                if cur_key_p is None:
+                    if p_cnt_p == 0:
+                        if att_proactive["absent_since"] is None:
+                            att_proactive["absent_since"] = now_p
+                        elif (now_p - att_proactive["absent_since"]) >= 2.0:
+                            # 离开镜头 >= 2 秒后清空已播报标记，再次正对摄像头立即重新主动询问！
+                            att_proactive["prompted_key"] = None
+                    att_proactive["cand_key"] = None
+                    att_proactive["cand_streak"] = 0
+                else:
+                    att_proactive["absent_since"] = None
+                    if att_proactive["cand_key"] == cur_key_p:
+                        att_proactive["cand_streak"] += 1
+                    else:
+                        att_proactive["cand_key"] = cur_key_p
+                        att_proactive["cand_streak"] = 1
+                    voice_quiet = (not voice.is_active()) or ((now_p - voice_activity_at[0]) >= 3.5)
+                    if (
+                        att_proactive["cand_streak"] >= need_streak
+                        and cur_key_p != att_proactive["prompted_key"]
+                        and voice_quiet
+                    ):
+                        att_dir = state.attendance_voice_direction or ("out" if state.attendance_sim_mode == "sim_out" else "in")
+                        act_zh = "签退" if att_dir == "out" else "签到"
+                        if cur_key_p[0] == "staff":
+                            sid_p = str(cur_key_p[1])
+                            sname_p = state.staff_name_by_id(sid_p)
+                            done_p = state.has_staff_punched_today(sid_p, att_dir)
+                            if done_p:
+                                ck, tx, wake_after = f"att_done_{att_dir}_{sid_p}", f"检测到{sname_p}，今天已完成{act_zh}。", False
+                            else:
+                                ck, tx, wake_after = f"att_ask_{att_dir}_{sid_p}", f"已检测到{sname_p}，请问是否确认{act_zh}？", True
+                        elif cur_key_p[0] == "yolo":
+                            ck, tx, wake_after = f"att_ask_{att_dir}_yolo", f"已检测到员工，请问是否确认{act_zh}？", True
+                        else:
+                            ck, tx, wake_after = "att_stranger", "未录入人脸，禁止代打卡。", False
+                        _trigger_attendance_proactive_voice(
+                            ck, tx, prompted_key=cur_key_p, wake_o5_after=wake_after
+                        )
 
             # 4. 脏检查 + 自适应帧率推屏（静止页零重绘 CPU < 2%；动效/取景走原生 RGB 高帧率流畅渲染）
             now_r = time.monotonic()
