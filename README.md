@@ -4,7 +4,7 @@
 
 **给板栗批发档口用的语音账本。** 把松果 CAM 放在秤边，腾不出手就开口报账，手边有单就拍一张。松果掌柜把客户、品种、斤数和金额列出来，等你核对确认，再记销售、扣库存。
 
-[产品图册](docs/提交材料/截图素材/README.md) · [试用与升级](docs/升级与验收.md) · [参赛方案](方案.md) · [比赛演示](docs/提交材料/本周周赛投稿文案.md)
+[MITNC-1.0 许可](LICENSE) · [参与贡献](CONTRIBUTING.md) · [产品图册](docs/提交材料/截图素材/README.md) · [试用与升级](docs/升级与验收.md) · [参赛方案](方案.md) · [比赛演示](docs/提交材料/本周周赛投稿文案.md)
 
 ## 大袋进，小袋出，还剩多少斤？
 
@@ -72,7 +72,16 @@
 
 ---
 
-## 试用与技术资料
+## 获取源码与试用
+
+```sh
+git clone https://github.com/mcpserversvip/store-ai-manager.git
+cd store-ai-manager
+python3 docs/examples/replay_restock.py
+python3 docs/examples/replay_stall.py
+```
+
+上面两组模拟算例只需 Python 3.9 或更高版本，可在电脑上离线运行。完整触控应用需要松果 CAM、MaixPy、板端模型和原厂 O5 运行环境。首次安装请在设备上的项目根目录运行 `python3 scripts/install_pineakeeper.py`。已有旧版请先阅读[升级与验收](docs/升级与验收.md)。
 
 **当前版本 0.2.1** 已部署到松果 CAM。需求来自板栗批发档口调研，图片使用演示数据，真机演示在办公室模拟档口完成。部分界面来自早期版本，不同示例的金额独立计算。
 
@@ -106,8 +115,6 @@ python3 board/pineakeeper.py --demo
 
 ```sh
 python3 -m pip install -r requirements.txt
-python3 docs/examples/replay_restock.py
-python3 docs/examples/replay_stall.py
 python3 -B -m unittest discover -s tests
 ```
 
@@ -127,4 +134,8 @@ python3 scripts/probe_tts.py
 
 </details>
 
-本项目为 [MiniCPM 火种计划 S2 智能硬件赛道](https://openbmb.cn/docs/community/minicpm-spark-program-hardware)参赛作品。仓库私有，支持评审授权核验。副本的使用与再分发范围见 [LICENSE](LICENSE)（MITNC-1.0）。
+## 许可与贡献
+
+松果掌柜是 [MiniCPM 火种计划 S2 智能硬件赛道](https://openbmb.cn/docs/community/minicpm-spark-program-hardware)参赛作品。[源码仓库](https://github.com/mcpserversvip/store-ai-manager)公开，欢迎提交问题、复现记录和改进建议。请先阅读[贡献指南](CONTRIBUTING.md)，请勿上传真实账单、人脸、录音或访问凭据。
+
+本项目沿用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。该协议对 Anthropic 及条款列明的关联主体和系统设有使用限制，与标准 MIT 许可不同。使用、修改和再分发前请阅读完整条款。第三方固件、模型及云端服务各自遵循其适用条款。

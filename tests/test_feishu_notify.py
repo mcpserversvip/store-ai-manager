@@ -146,12 +146,12 @@ class FeishuNotifyTests(unittest.TestCase):
             self.db_path, kind="pickup",
             lines=[{"variety": "迁西板栗", "grade": "大标", "qty": 8, "unit": "袋", "bag_weight_jin": 100}],
         )
-        chestnut_ops.confirm_draft(self.db_path, p["draft_id"])
+        chestnut_ops.confirm_draft(self.db_path, p["draft_id"], version=p["version"])
         s = chestnut_ops.create_draft(
             self.db_path, kind="sale", customer="老王",
             lines=[{"variety": "冰板栗", "qty": 100, "unit": "斤", "amount": 500}],
         )
-        res = chestnut_ops.confirm_draft(self.db_path, s["draft_id"])
+        res = chestnut_ops.confirm_draft(self.db_path, s["draft_id"], version=s["version"])
         self.assertEqual(len(res["shortages"]), 1)
 
         sent_cards: list[tuple] = []
@@ -290,7 +290,7 @@ class FeishuNotifyTests(unittest.TestCase):
             if "/im/v1/images" in url:
                 self.assertIn(b'name="image_type"', req.data)
                 self.assertIn(b"HD1080P-FRAME", req.data)
-                return _FakeResp({"code": 0, "data": {"image_key": "img_v3_test_1080p_key"}})
+                return _FakeResp({"code": 0, "data": {"image_key": "img_mock_1"}})
             posted_payloads.append(json.loads(req.data.decode("utf-8")))
             return _FakeResp({"code": 0})
 
@@ -316,7 +316,7 @@ class FeishuNotifyTests(unittest.TestCase):
         elems = posted_payloads[-1]["card"]["elements"]
         self.assertEqual(len(elems), 2)
         self.assertEqual(elems[1]["tag"], "img")
-        self.assertEqual(elems[1]["img_key"], "img_v3_test_1080p_key")
+        self.assertEqual(elems[1]["img_key"], "img_mock_1")
         self.assertEqual(elems[1]["mode"], "fit_horizontal")
 
         # 3. 传图接口异常时：优雅降级为纯文字红卡，绝不丢告警

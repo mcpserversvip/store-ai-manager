@@ -203,6 +203,7 @@ class FaceIdAttendanceTests(unittest.TestCase):
                 debounce_sec=0.2,
             )
             st.enrolled_staff_ids = {"S001"}
+            st.patrol_pin.setup("835902")
             left_events: list[str] = []
             st.callbacks["on_leave_patrol"] = lambda: left_events.append("left_patrol")
 
@@ -240,7 +241,12 @@ class FaceIdAttendanceTests(unittest.TestCase):
                 {"box": (120, 70, 140, 160), "staff_id": "S001", "score": 0.93, "known": True, "points": [160, 120, 210, 120]}
             ])
             clk.advance(0.5)
-            ev_ok = st.tap(dx, dy)
+            self.assertEqual(st.tap(dx, dy)["event"], "pin_required")
+            self.assertEqual(st.page, "patrol")
+            self.assertEqual(left_events, [])
+            for key in "835902":
+                clk.advance(0.5)
+                ev_ok = st.tap(*_btn_center(st, "pin_" + key))
             self.assertEqual(ev_ok["event"], "patrol_disarmed")
             self.assertEqual(st.page, "home")
             self.assertFalse(st.patrol_verify_active)

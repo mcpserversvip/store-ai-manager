@@ -18,13 +18,12 @@ from src.modules import ledger
 
 @contextmanager
 def use_db(db_path):
-    """显式库路径上下文：期间把连接工厂指向指定库，用后复原；缺库由 ledger 显式建表，不回落默认库。"""
-    previous = db.DB_PATH
-    db.DB_PATH = Path(db_path)
+    """只在当前执行上下文选择数据库，支持嵌套与多线程。"""
+    token = db._active_path.set(Path(db_path))
     try:
-        yield db.DB_PATH
+        yield db.current_path()
     finally:
-        db.DB_PATH = previous
+        db._active_path.reset(token)
 
 
 def scan(image_path, *, db_path, direction, doc_no=None, date=None,

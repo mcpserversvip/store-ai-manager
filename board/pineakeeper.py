@@ -14,6 +14,7 @@ import io
 import json
 import os
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -98,7 +99,8 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "3. 查门店库存/板栗还剩多少/缺多少货调用 query_store_stock；"
         "4. 查员工打卡/考勤/谁签到了/有没有代签拦截调用 query_attendance（问今天省略参数，问昨天传 days_ago=1）；"
         "5. 查门店值守/闭店巡检/夜间异常/告警/设备防搬动调用 query_patrol_status（听到「闭店/B店/值班/值守/巡检/告警/搬动/昨晚异常」一律调用 query_patrol_status，问昨晚或昨天传 days_ago=1）。"
-        "【两阶段语音录单与库房取货】"
+        "【两阶段语音录单与库房取货】修改和确认必须用刚核对过的 draft_id 和 version。版本变化要重新核对，绝不能自行重试确认。"
+        "拍单或缺少编号时先查 query_pending_reviews。明示计价单位照填 price_basis。批量结果截短时请店主查看屏幕。"
         "1. 店长口述卖货或发货（支持单笔，也支持一口气连报多笔不同地区、不同客户或不同品种，如「记两笔账：内江李三哥200斤勾七板栗1600块，唐山老王6袋50斤装迁西大标900块」），一次性把全部明细放进 draft_sale_order 的 lines 数组（每行各自填好 region、customer、variety、grade、qty、unit、bag_weight_jin、amount；凡提到地名/地区务必单独填进 region、纯客户名填进 customer，防止不同地区客户同名混淆），屏幕会自动切入拍单核对界面展示带编号与地区的每一笔和总账；"
         "2. 店长口述从冻库/库房取货（同样支持一次报多笔品种放入 lines），先调用 draft_warehouse_pickup 生成库房入库草稿；"
         "如果店长说「把欠库的货补齐」「一键补齐欠库」「把今天缺的货从冻库补平」，调用 draft_shortage_restock 自动生成全部欠库的1B冻库取货草稿并复述，等店长确认后再调用 confirm_draft 一次性补平；"
@@ -106,7 +108,7 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "4. 草稿生成后，完整简短复述笔数、每笔编号要点（有地区务必报出地区＋客户、品种、斤数、金额）和总账，请店长核对；若工具返回 has_duplicates=true，务必第一时间清晰播报具体哪几条今天已经录入过（如「注意第1条内江老王勾七800元、第3条唐山老王迁西900元今天已录过」），并提醒店长可说「删掉重复的」（调用 edit_draft_line(action='remove_duplicates') 一键剔除重复项只留新账）或明确说「确认重复入账」；若工具返回 has_calc_alerts=true 或 calc_voice_alert 非空（包括单价除不尽或金额算术不符），务必第一时间大声把具体哪一条的计算异常播报出来，明确提醒店长核对确认（单价除不尽核对无误可直接说「确认入账」，算术不符则需修改或取消）；若店长指出某一条需要修正（如「把第2条金额改成950」「第1条地区改成承德」「第3条客户改成老李」「删掉第4条」「再加一条绵阳老周50斤冰板栗500块」），立即调用 edit_draft_line 按编号实时修正并复述更新后的明细与总账；"
         "5. 只有店长明确说出确认（如「确认」「确认入账」「没问题记上」）后，才调用 confirm_draft 完成正式入账与库存更新；若草稿包含今日重复提醒，必须等店长明确说出「确认重复入账」「没关系都记上」时才传 allow_duplicates=true 调用 confirm_draft；"
         "如果店长说「取消」「不对」「作废」，调用 cancel_draft。闲聊、询价、旁人插话绝不建草稿也不确认！"
-        "【拍单】店长说拍手写单或打印单时调用 request_capture(kind='receipt')，告知屏幕已切入拍单框。"
+        "【拍单】店长说拍手写单或打印单时调用 request_capture(kind='receipt')，仅在成功时告知屏幕已切入拍单框。"
         "【门店位置与当地天气（严禁瞎编天气）】"
         "1. 店长说「把门店位置设为XX」「我们店在XX」「门店在XX市/县」时，调用 set_store_location(location='XX') 保存门店位置并拉取当地天气；"
         "2. 店长问「今天天气怎么样」「查一下天气」「外面冷不冷/下雨吗」且没指定外地城市时，必须调用 query_weather（不传 location 参数，默认查门店位置当地天气），绝不调用 web_search；若工具提示尚未设置门店位置，礼貌引导店长说出所在城市或在屏上设置。"
@@ -115,15 +117,15 @@ def build_pineakeeper_task_prompt(catalog: Optional[dict] = None) -> str:
         "2. 新增员工（如「新增员工张三，岗位店长」「加一个店员李四，电话138...」）调用 add_staff_member(name, role?, phone?, note?, staff_id?)；"
         "3. 修改员工信息（如「把员工一改名叫王五」「把S002的岗位改成店长」「给张三加上电话...」）调用 update_staff_member(target, name?, role?, phone?, note?)；"
         "4. 严禁语音删除员工：只要用户要求删除、移除或开除某位员工，绝不执行删除，必须明确告知「为防止误删，删除员工仅支持在局域网网页工作台的『员工管理』页面操作」。"
-        "【网页工作台控制】店长说「打开网页」「开启网页服务」「关掉网页」「关闭网页服务」「查网页口令」「换新口令」「刷新网页口令」时，调用 set_web_service(action='open'|'close'|'rotate'|'status')；开启或刷新后清晰播报6位一次性口令（3分钟有效）与网址。"
-        "【闭店值守控制（关闭须刷脸）】店长说「打开闭店值守」「开启夜间值守」「进入闭店模式」时，调用 set_patrol_mode(action='open')；店长说「关闭闭店值守」「解除闭店值守」「退出闭店」「关掉值守」时，必须调用 set_patrol_mode(action='close') 触发端侧员工人脸识别验证，绝不可未经工具核验就口头答应关闭。"
+        "【网页工作台控制】店长说「打开网页」「开启网页服务」「关掉网页」「关闭网页服务」「查网页口令」「换新口令」「刷新网页口令」时，调用 set_web_service(action='open'|'close'|'rotate'|'status')；只播报网址，提醒到本机查看口令，不可索取或播报口令。"
+        "【闭店值守控制（解除须在本机验证）】店长说「打开闭店值守」「开启夜间值守」「进入闭店模式」时，调用 set_patrol_mode(action='open')；店长说「关闭闭店值守」「解除闭店值守」「退出闭店」「关掉值守」时，必须调用 set_patrol_mode(action='close') 触发本机验证，口令只能在触屏输入，严禁询问或复述口令，绝不可未经工具核验就口头答应关闭。"
         "【实时人脸连续打卡（YOLO/人脸主动检测＋多人流畅流程）】"
         "1. 员工说「打开实时签到/签退」「我要打卡」「打开人脸打卡」时，调用 open_attendance（仅用户明确说模拟签到/模拟签退时传 sim_mode='sim_in'|'sim_out'）；"
         "该工具会自动等待摄像头 YOLO/人脸引擎检测到员工后再返回结果：等待期间只需简短说一句「好的，请正对摄像头」，绝不要提前编造结果；等工具返回检测到的员工信息后，立刻主动询问该员工是否确认签到/签退；"
         "2. 收到员工口头确认（如「是」「好」「确认」「签吧」「确认签到/签退」）时，调用 confirm_attendance；播报工具返回的签到信息后，必须接着询问是否还有其他人要签到，有请正对摄像头、没有就返回主页；"
         "3. 当用户说「有」「还有人」「下一个」「好了」「站好了」「我来签」时，调用 check_attendance_face 等待摄像头检测到下一位员工，工具返回后立刻主动询问该员工是否确认签到；"
         "4. 当用户说「没有了」「没了」「都签完了」「不用了」「没人了」时，调用 finish_attendance 结束打卡并自动返回主页。"
-        "【返回主页】用户说「返回主页」「回首页」「回到主界面」「退出当前页面」时，调用 go_home 返回主页（若正处于闭店值守，将自动要求员工刷脸验证，绝不绕过安全锁）。"
+        "【返回主页】用户说「返回主页」「回首页」「回到主界面」「退出当前页面」时，调用 go_home 返回主页（若正处于闭店值守，请按设备提示完成身份与口令核验）。"
         "【飞书日报】店长说把今天经营日报或账单汇总发到飞书群时，调用 send_feishu_report（问今天时省略 date 参数）。"
         "【休眠省流】店长说「先休息」「退下」「休眠」「没事了挂吧」时，调用 sleep_voice，简短告别即可。"
         "【工具调用与口播节奏】仅在需要查新数据或执行新操作时调用工具；普通打招呼、闲聊、复述确认或刚查过的数据不要重复调用工具，避免播报中途停顿。"
@@ -202,10 +204,7 @@ def ensure_persistent_db(db_path: Path) -> Path:
             pass
     finally:
         conn.close()
-    try:
-        chestnut_ops.repair_legacy_ledger_sync(target)
-    except Exception:
-        pass
+    # Historical discrepancies require explicit review (python3 -m src.store_data --audit).
     with receipt_flow.use_db(target):
         c = legacy_db.conn()
         try:
@@ -276,6 +275,7 @@ def build_headless_o5_config(
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "request_key": {"type": "string", "description": "本次新交易的唯一请求编号，网络重试沿用同一编号，真实复购换新编号"},
                     "region": {"type": "string", "description": "单地区整单时的客户所在地区/地名（如内江/唐山/承德），多地区请分别写在 lines 每项的 region 中"},
                     "customer": {"type": "string", "description": "单客户整单时的纯客户名称（不含地名），多客户请分别写在 lines 每项的 customer 中"},
                     "variety": {"type": "string", "description": "单笔时的品种名，如迁西板栗/云南板栗/3113板栗/勾七板栗/勾八板栗/老树板栗/冰板栗"},
@@ -284,6 +284,7 @@ def build_headless_o5_config(
                     "qty": {"type": "number", "description": "单笔数量（斤数、袋数或箱数）"},
                     "unit": {"type": "string", "description": "单位：斤、公斤、袋或箱"},
                     "bag_weight_jin": {"type": "number", "description": "按袋销售时每袋斤数（如30、50、100）"},
+                    "price_basis": {"type": "string", "description": "按原话填写元/斤、元/公斤、元/袋或元/箱"},
                     "unit_price": {"type": "number", "description": "单价（元），可省略"},
                     "amount": {"type": "number", "description": "总金额（元），可省略"},
                     "lines": {
@@ -300,6 +301,7 @@ def build_headless_o5_config(
                                 "qty": {"type": "number", "description": "数量"},
                                 "unit": {"type": "string", "description": "斤/公斤/袋/箱"},
                                 "bag_weight_jin": {"type": "number", "description": "每袋斤数"},
+                                "price_basis": {"type": "string", "description": "按原话填写元/斤、元/公斤、元/袋或元/箱"},
                                 "unit_price": {"type": "number", "description": "单价元"},
                                 "amount": {"type": "number", "description": "该笔总金额元"},
                             },
@@ -317,6 +319,7 @@ def build_headless_o5_config(
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "request_key": {"type": "string", "description": "本次新交易的唯一请求编号，网络重试沿用同一编号，真实复购换新编号"},
                     "variety": {"type": "string", "description": "品种名"},
                     "grade": {"type": "string", "description": "大标/中标/小标，可省略"},
                     "bag_color": {"type": "string", "description": "口袋颜色，可省略"},
@@ -348,8 +351,10 @@ def build_headless_o5_config(
             "url": f"{base_url}/tools/edit_draft_line",
             "parameters": {
                 "type": "object",
+                "required": ["draft_id", "version"],
                 "properties": {
-                    "draft_id": {"type": "integer", "description": "草稿编号，当前仅有一笔待核草稿时可省略"},
+                    "draft_id": {"type": "integer", "description": "上次核对的草稿编号"},
+                    "version": {"type": "integer", "description": "上次核对的版本号"},
                     "line_no": {"type": "integer", "description": "要修改或删除的条目编号（从 1 开始，对应屏幕上的编号徽章）；action=add 时省略"},
                     "action": {"type": "string", "description": "操作类型：update（修改该条，默认）、delete（删除该条）、add（追加一条新账目）或 remove_duplicates（一键剔除本单中所有今日疑似重复的条目，只保留新账）"},
                     "region": {"type": "string", "description": "新地区/地名（如内江/唐山），不改省略"},
@@ -360,6 +365,7 @@ def build_headless_o5_config(
                     "qty": {"type": "number", "description": "新数量，不改省略"},
                     "unit": {"type": "string", "description": "新单位（斤/公斤/袋/箱），不改省略"},
                     "bag_weight_jin": {"type": "number", "description": "新每袋斤数（30/50/100），不改省略"},
+                    "price_basis": {"type": "string", "description": "按原话填写元/斤、元/公斤、元/袋或元/箱"},
                     "unit_price": {"type": "number", "description": "新单价元，不改省略"},
                     "amount": {"type": "number", "description": "新总金额元，不改省略"},
                 },
@@ -373,9 +379,10 @@ def build_headless_o5_config(
             "url": f"{base_url}/tools/confirm_draft",
             "parameters": {
                 "type": "object",
+                "required": ["draft_id", "version"],
                 "properties": {
-                    "draft_id": {"type": "integer", "description": "草稿编号，当前仅有一笔待核草稿时可省略"},
-                    "version": {"type": "integer", "description": "草稿版本号，可省略"},
+                    "draft_id": {"type": "integer", "description": "上次核对的草稿编号"},
+                    "version": {"type": "integer", "description": "上次核对的草稿版本号"},
                     "allow_duplicates": {"type": "boolean", "description": "仅当草稿有今日重复提醒且店长明确说「确认重复入账」或「没关系都记上」时传 true，默认 false"},
                 },
             },
@@ -838,6 +845,110 @@ CHESTNUT_ROUTES = {
 }
 
 
+def process_receipt(state, tmp_dir, jpeg, shot_size, target_db, audio, speak):
+    """Capture, persist and notify independently of thread scheduling."""
+    def _on_stage(msg: str) -> None:
+        state.receipt_stage_text = msg
+        state.receipt_last_msg = msg
+
+    draft = None
+    shot = tmp_dir / f"receipt_{time.time_ns()}.jpg"
+    try:
+        shot.write_bytes(jpeg)
+        _on_stage(f"① 已拍下 {shot_size[0]}×{shot_size[1]} 原图（可移开纸单）")
+        state.set_toast("已锁存高清原图，可移开单据，识别中...", C_BLUE, duration=2.4)
+        draft = chestnut_ops.scan_document_to_draft(
+            str(shot), db_path=target_db, kind="sale", ttl_seconds=180, on_stage=_on_stage
+        )
+        state.receipt_preview_mode = False
+        state._reload_pending_receipts()
+        state.refresh_metrics()
+        src_tag = "打印单" if draft.get("source") == "camera_printed" else "手写单"
+        n_ln = len(draft.get("lines") or [])
+        cnt_part = f"（共{n_ln}笔）" if n_ln > 1 else ""
+        jev_part = f"·Jev {draft['ocr_score']:.2f}" if draft.get("ocr_score") is not None else ""
+        dup_speech = draft.get("duplicate_voice_alert") or ""
+        calc_speech = draft.get("calc_voice_alert") or ""
+        alert_speech = "".join(p for p in (dup_speech, calc_speech) if p)
+        if draft.get("has_hard_problems"):
+            state.receipt_last_msg = "⚠ 发现计算异常禁止入账，请核对后修改或取消"
+            state.set_toast(state.receipt_last_msg, C_RED, duration=5.0)
+            audio.play("error")
+            if alert_speech:
+                state.on_voice_speech(alert_speech)
+                speak("receipt_alert", alert_speech, max_dur_sec=18.0, restore_o5=True)
+        elif draft.get("has_duplicates") or calc_speech:
+            if draft.get("has_duplicates"):
+                dup_nos = draft.get("duplicate_line_nos") or []
+                nos_s = "、".join(str(n) for n in dup_nos)
+                state.receipt_last_msg = f"⚠ 第{nos_s}条疑似重复！可点【删重复项】或【仍要入账】"
+            else:
+                state.receipt_last_msg = "⚠ 存在单价除不尽提醒，请核对金额后点【整单确认】"
+            state.set_toast(state.receipt_last_msg, C_AMBER, duration=5.0)
+            audio.play("error")
+            if alert_speech:
+                state.on_voice_speech(alert_speech)
+                speak("receipt_alert", alert_speech, max_dur_sec=18.0, restore_o5=True)
+        else:
+            state.receipt_last_msg = f"{src_tag}#{draft['draft_id']}{cnt_part}{jev_part}已生成，点【整单确认】一次入账"
+            state.set_toast(state.receipt_last_msg, C_GREEN, duration=3.8)
+            audio.play("confirm")
+    except Exception as exc:
+        try:
+            import traceback
+            (tmp_dir / "receipt_scan_err.log").write_text(traceback.format_exc(), encoding="utf-8")
+        except OSError:
+            pass
+        raw_msg = str(exc)
+        if draft is not None:
+            friendly = f"草稿 #{draft['draft_id']} 已保存，提醒失败，请在待核列表核对"
+        elif "未能从单据中提取到有效商品明细" in raw_msg:
+            friendly = "未拍全单据文字，请离远20cm对准整张单重拍"
+        else:
+            friendly = f"识别未建草稿：{raw_msg[:22]}"
+        state.receipt_last_msg = friendly
+        state.set_toast(friendly, C_RED, duration=4.0)
+        try:
+            audio.play("error")
+        except Exception:
+            pass
+    finally:
+        state.receipt_busy = False
+        state.receipt_frozen_rgb = None
+        state.receipt_frozen_size = None
+        state.receipt_stage_text = ""
+        shot.unlink(missing_ok=True)
+
+
+def _bounded_receipt(data: dict) -> dict:
+    """UI keeps full details. O5 always gets the committed state within the transport budget."""
+    draft = data.get("draft")
+    if not isinstance(draft, dict) or "lines" not in draft or len(json.dumps(data, ensure_ascii=False)) <= lab_tools.MAX_RESPONSE_CHARS:
+        return data
+    count = len(draft["lines"])
+    brief = {k: draft[k] for k in ("draft_id", "version", "state", "kind", "total_amount_yuan",
+                                    "has_duplicates", "has_hard_problems", "has_calc_alerts")}
+    brief["line_count"] = count
+    result = {k: data[k] for k in ("ok", "idempotent", "edited_line_no", "has_shortage") if k in data}
+    result.update(brief, draft=brief, truncated=True,
+                  duplicate_line_nos=draft.get("duplicate_line_nos", [])[:12],
+                  shortage_count=data.get("shortage_count", len(data.get("shortages", []))))
+    status = {"confirmed": "已确认入账", "pending": "已生成待核草稿",
+              "cancelled": "已取消", "expired": "已过期"}[draft["state"]]
+    if result.get("idempotent") and draft["state"] == "confirmed":
+        status = "此前已入账，本次未重复写入"
+    alert = "，存在错误，禁止入账" if draft["has_hard_problems"] else ""
+    if draft["has_duplicates"]:
+        alert += "，有疑似重复项"
+    if draft.get("warnings"):
+        alert += "，请核对屏幕提醒"
+    if data.get("shortages"):
+        alert += f"，欠库{len(data['shortages'])}项"
+    result["answer"] = (f"{status} #{draft['draft_id']} v{draft['version']}，共{count}条，"
+                        f"合计{draft['total_amount_yuan']:.2f}元{alert}。详情请查看设备。")
+    return result
+
+
 def make_observable_lab_server(
     db_path: Path,
     *,
@@ -855,7 +966,10 @@ def make_observable_lab_server(
                     on_tool_call(self.path, data)
                 except Exception:
                     pass
-            super()._reply(status, data)
+            if status == 403 and self.path == "/tools/request_capture":
+                state_msg = "拍摄授权已到期，请在设备主页点拍单/核账重新授权。"
+                return super()._reply(200, {"ok": False, "answer": state_msg})
+            super()._reply(status, _bounded_receipt(data) if status == 200 else data)
 
         def do_POST(self):
             if self.path not in CHESTNUT_ROUTES:
@@ -897,6 +1011,7 @@ def make_observable_lab_server(
                 "unit": args.get("unit"),
                 "bag_weight_jin": args.get("bag_weight_jin"),
                 "unit_price": args.get("unit_price"),
+                "price_basis": args.get("price_basis"),
                 "amount": args.get("amount"),
             }]
 
@@ -916,6 +1031,9 @@ def make_observable_lab_server(
 
         def _handle_chestnut(self, path: str, args: dict) -> dict:
             db_target = self.server.work_path
+            if path in ("/tools/confirm_draft", "/tools/edit_draft_line"):
+                if type(args.get("version")) is not int or type(args.get("draft_id")) is not int:
+                    raise chestnut_ops.ClarificationNeeded("请按核对卡给出草稿编号、版本，核对后再操作")
             if path in ("/tools/draft_sale_order", "/tools/draft_warehouse_pickup"):
                 kind = "sale" if path == "/tools/draft_sale_order" else "pickup"
                 extracted = self._extract_lines(args)
@@ -927,8 +1045,13 @@ def make_observable_lab_server(
                     customer=args.get("customer"),
                     region=args.get("region") or args.get("area") or args.get("location"),
                     doc_no=args.get("doc_no"),
+                    request_key=args.get("request_key"),
                     ttl_seconds=180 if len(extracted) > 1 else chestnut_ops.DEFAULT_DRAFT_TTL_SECONDS,
                 )
+                if draft["state"] != "pending":
+                    return {"ok": True, "draft": draft, "draft_id": draft["draft_id"],
+                            "version": draft["version"], "idempotent": True,
+                            "answer": f"此前已处理该请求，草稿状态为 {draft['state']}，未重复创建。"}
                 calc_speech = draft.get("calc_voice_alert") or ""
                 if draft.get("has_duplicates") or calc_speech:
                     warn_part = "".join(p for p in (draft.get("duplicate_voice_alert") or "", calc_speech) if p)
@@ -956,6 +1079,8 @@ def make_observable_lab_server(
                 updated = chestnut_ops.edit_draft_line(
                     db_target,
                     did,
+                    expected_version=args.get("version"),
+                    price_basis=args.get("price_basis"),
                     line_no=lno,
                     action=str(args.get("action") or "update"),
                     customer=args["customer"] if "customer" in args and args["customer"] is not None else None,
@@ -1005,7 +1130,7 @@ def make_observable_lab_server(
             if path == "/tools/confirm_draft":
                 did = self._resolve_draft_id(args)
                 ver = args.get("version")
-                allow_dup = bool(args.get("allow_duplicates"))
+                allow_dup = args.get("allow_duplicates") is True
                 res = chestnut_ops.confirm_draft(
                     db_target, did, version=ver, confirmed_by="voice_2step", allow_duplicates=allow_dup
                 )
@@ -1439,7 +1564,7 @@ def render_frame(
         except Exception:
             cam_rgb, cam_size = None, None
     pil_im = _RENDERER.render(state, camera_rgb=cam_rgb, camera_size=cam_size, yolo_boxes=yolo_boxes)
-    if mirror_buf is not None:
+    if mirror_buf is not None and not state.pin_stage and state.page != "web":
         mirror_buf.update(pil_im)
     return image_mod.from_bytes(SCREEN_W, SCREEN_H, image_mod.Format.FMT_RGB888, pil_im.tobytes())
 
@@ -1515,7 +1640,13 @@ def run_app(
     signal.signal(signal.SIGINT, _sig_handler)
 
     try:
+        from src import store_data
+        store_data.backup_before_upgrade(db_path)
         target_db = ensure_persistent_db(db_path)
+        user_catalog = target_db.parent / "catalog.yaml"
+        if not user_catalog.exists():
+            shutil.copy2(chestnut_ops.CATALOG_PATH, user_catalog)
+        chestnut_ops.CATALOG_PATH = user_catalog
         feishu_notify.sync_env_from_db(target_db)
         o5_cfg = build_headless_o5_config(port=port, enable_stock=enable_stock)
         o5_cfg_path = tmp_dir / "o5_pineakeeper.json"
@@ -1578,7 +1709,7 @@ def run_app(
                     if wst == "listening":
                         state.voice_ticker = f"喊「{state.wake_primary_phrase}」唤醒对话，或点顶栏直接开启"
                     else:
-                        state.voice_ticker = f"正在加载离线唤醒引擎（约 10 秒）…也可点顶栏直接开启"
+                        state.voice_ticker = "正在加载离线唤醒，等待麦克风就绪…"
                 return state.voice_state
             if wake_ctrl is not None:
                 wake_ctrl.pause()
@@ -1617,6 +1748,9 @@ def run_app(
                         state.voice_ticker = f"喊「{state.wake_primary_phrase}」唤醒对话，或点顶栏直接开启"
                 elif wst == "loading":
                     state.voice_state = "wake_loading"
+                elif wst == "error":
+                    state.voice_state = "off"
+                    state.voice_ticker = "离线唤醒异常，可点顶栏开启语音"
 
         wake_ctrl = wake_word.WakeWordController(
             on_wake=_on_wake_triggered,
@@ -1645,9 +1779,8 @@ def run_app(
                 ).start()
                 if not voice.is_active() and not state.boss_voice_busy:
                     if new_cfg.get("enabled") and wake_ctrl.available:
-                        wake_ctrl.reload(new_cfg)
-                        state.voice_state = "standby"
-                        state.voice_ticker = f"喊「{state.wake_primary_phrase}」唤醒对话，或点顶栏直接开启"
+                        wake_ctrl.stop()
+                        _enter_standby_locked(update_ticker=True)
                     else:
                         wake_ctrl.stop()
                         if not new_cfg.get("enabled") and start_voice and state.page != "patrol":
@@ -1729,6 +1862,12 @@ def run_app(
             target_db, port=port, on_tool_call=_on_tool_call, runtime_hooks=runtime_hooks
         )
         server.auth.grant(grant_seconds)
+
+        def _renew_capture():
+            if not server.auth.valid():
+                server.auth.grant(grant_seconds)
+
+        state.callbacks["renew_capture"] = _renew_capture
         server_thread = threading.Thread(target=server.serve_forever, name="pineakeeper-http", daemon=True)
         server_thread.start()
 
@@ -2008,73 +2147,10 @@ def run_app(
 
         def _scan_receipt_jpeg_async(jpeg: bytes, shot_size: tuple[int, int]):
             """在后台线程执行 1600x900 高清单据识别，实时更新定格图上的分步进度提示。"""
-            def _on_stage(msg: str) -> None:
-                state.receipt_stage_text = msg
-                state.receipt_last_msg = msg
-
-            def _job():
-                try:
-                    shot = tmp_dir / f"receipt_{int(time.time()*1000)}.jpg"
-                    shot.write_bytes(jpeg)
-                    _on_stage(f"① 已拍下 {shot_size[0]}×{shot_size[1]} 原图（可移开纸单）")
-                    state.set_toast("已锁存高清原图，可移开单据，识别中...", C_BLUE, duration=2.4)
-                    draft = chestnut_ops.scan_document_to_draft(
-                        str(shot), db_path=target_db, kind="sale", ttl_seconds=180, on_stage=_on_stage
-                    )
-                    state.receipt_preview_mode = False
-                    state._reload_pending_receipts()
-                    state.refresh_metrics()
-                    src_tag = "打印单" if draft.get("source") == "camera_printed" else "手写单"
-                    n_ln = len(draft.get("lines") or [])
-                    cnt_part = f"（共{n_ln}笔）" if n_ln > 1 else ""
-                    jev_part = f"·Jev {draft['ocr_score']:.2f}" if draft.get("ocr_score") is not None else ""
-                    dup_speech = draft.get("duplicate_voice_alert") or ""
-                    calc_speech = draft.get("calc_voice_alert") or ""
-                    alert_speech = "".join(p for p in (dup_speech, calc_speech) if p)
-                    if draft.get("has_hard_problems"):
-                        state.receipt_last_msg = "⚠ 发现计算异常禁止入账，请核对后修改或取消"
-                        state.set_toast(state.receipt_last_msg, C_RED, duration=5.0)
-                        audio.play("error")
-                        if alert_speech:
-                            state.set_voice_ticker(alert_speech, duration=16.0)
-                            _speak_idle_return_async("receipt_alert", alert_speech, max_dur_sec=18.0, restore_o5=True)
-                    elif draft.get("has_duplicates") or calc_speech:
-                        if draft.get("has_duplicates"):
-                            dup_nos = draft.get("duplicate_line_nos") or []
-                            nos_s = "、".join(str(n) for n in dup_nos)
-                            state.receipt_last_msg = f"⚠ 第{nos_s}条今日已录疑似重复！可点【删重复项】或【仍要入账】"
-                        else:
-                            state.receipt_last_msg = "⚠ 存在单价除不尽提醒，请核对金额后点【整单确认】"
-                        state.set_toast(state.receipt_last_msg, C_AMBER, duration=5.0)
-                        audio.play("error")
-                        if alert_speech:
-                            state.set_voice_ticker(alert_speech, duration=16.0)
-                            _speak_idle_return_async("receipt_alert", alert_speech, max_dur_sec=18.0, restore_o5=True)
-                    else:
-                        state.receipt_last_msg = f"{src_tag}#{draft['draft_id']}{cnt_part}{jev_part}已生成，点【整单确认】一次入账"
-                        state.set_toast(state.receipt_last_msg, C_GREEN, duration=3.8)
-                        audio.play("confirm")
-                except Exception as exc:
-                    try:
-                        import traceback
-                        (tmp_dir / "receipt_scan_err.log").write_text(traceback.format_exc(), encoding="utf-8")
-                    except OSError:
-                        pass
-                    raw_msg = str(exc)
-                    if "未能从单据中提取到有效商品明细" in raw_msg:
-                        friendly = "未拍全单据文字，请离远20cm对准整张单重拍"
-                    else:
-                        friendly = f"识别未建草稿：{raw_msg[:22]}"
-                    state.receipt_last_msg = friendly
-                    state.set_toast(friendly, C_RED, duration=4.0)
-                    audio.play("error")
-                finally:
-                    state.receipt_busy = False
-                    state.receipt_frozen_rgb = None
-                    state.receipt_frozen_size = None
-                    state.receipt_stage_text = ""
-
-            threading.Thread(target=_job, name="pineakeeper-scan", daemon=True).start()
+            threading.Thread(
+                target=process_receipt, name="pineakeeper-scan", daemon=True,
+                args=(state, tmp_dir, jpeg, shot_size, target_db, audio, _speak_idle_return_async),
+            ).start()
 
         # 0 延迟所见即所得 1600x900 高清拍单（预览即 1600x900，点按瞬间直接锁存当前帧，无需重启相机）
         def _capture_receipt_async():
@@ -2146,26 +2222,29 @@ def run_app(
                         fill_light.set_capture_light(False)
 
         # 单次真实闭店巡检（双帧复核 + 告警瞬间留存 1920x1080 高清图并随飞书红卡发出）
-        def _run_patrol_once(*, sim_night: bool = False):
+        def _run_patrol_once(*, sim_night: bool = False, force_review: bool = False):
             from src.modules import patrol
 
+            captures = []
             last_hd: dict[str, Optional[bytes]] = {"jpeg": None}
 
             def _cap_frame() -> str:
                 hd_jpg, vlm_jpg = _capture_alert_hd_jpeg(with_light=False)
                 if hd_jpg:
                     last_hd["jpeg"] = hd_jpg
-                p_path = tmp_dir / f"patrol_{int(time.time()*1000)}.jpg"
+                p_path = tmp_dir / f"patrol_{time.time_ns()}.jpg"
+                captures.append(p_path)
                 p_path.write_bytes(vlm_jpg or hd_jpg or b"")
                 return str(p_path)
 
             moment = state.now_dt()
-            if sim_night:
+            if sim_night and state.demo_mode:
                 moment = moment.replace(hour=23, minute=0, second=0, microsecond=0)
             try:
                 send_feishu = feishu_notify.is_enabled(target_db, "notify_alert")
                 with receipt_flow.use_db(target_db):
-                    res = patrol.check_once(_cap_frame, now=moment, send=False, speak=False)
+                    res = patrol.check_once(_cap_frame, now=moment, is_night=True if force_review else None,
+                                            send=False, speak=False)
                 st = res.get("status", "unknown")
                 detail = res.get("detail", "")
                 fs_tag = ""
@@ -2199,16 +2278,20 @@ def run_app(
                             fs_tag = " · 已推飞书(含高清图)" if fres.get("image_sent") else " · 已推飞书"
                         else:
                             fs_tag = " · 飞书失败待补发"
-                else:
+                elif st == "clear":
                     audio.play("confirm")
                 state.patrol_last_msg = f"巡检结果：{st} · {detail}{fs_tag}"
-                state.set_toast(state.patrol_last_msg, C_RED if st == "alert" else C_GREEN, duration=3.5)
+                state.set_toast(state.patrol_last_msg, C_GREEN if st == "clear" else C_RED if st in ("alert", "ongoing") else C_AMBER, duration=3.5)
                 return res
             except Exception as exc:
                 state.patrol_last_msg = f"巡检异常：{str(exc)[:22]}"
                 state.set_toast(state.patrol_last_msg, C_RED, duration=3.2)
                 audio.play("error")
                 return {"status": "error", "detail": str(exc)}
+
+            finally:
+                for capture in captures:
+                    capture.unlink(missing_ok=True)
 
         patrol_stop = threading.Event()
         patrol_thread_holder: dict[str, Optional[threading.Thread]] = {"t": None}
@@ -2363,7 +2446,7 @@ def run_app(
 
         def _navigate_to_page(target: str, *, async_face: bool = False) -> None:
             prev = state.page
-            if prev == target:
+            if prev == target or prev == "patrol" or state.pin_stage:
                 return
             state.page = target
             state.voice_modal_open = False
@@ -2416,32 +2499,28 @@ def run_app(
                 if state.page != "patrol":
                     _navigate_to_page("web")
                 url = str(ws.get("url") or "")
-                pin = str(ws.get("pin") or "")
-                state.set_toast(f"语音已开启网页服务 · 口令 {pin}", C_GREEN, duration=3.5)
+                state.set_toast("语音已开启网页服务 · 口令请查看本机屏幕", C_GREEN, duration=3.5)
                 return {
                     "ok": True,
                     "running": True,
                     "url": url,
-                    "pin": pin,
                     "pin_state": ws.get("pin_state", "active"),
                     "pin_remaining_sec": ws.get("pin_remaining_sec", 180),
-                    "answer": f"网页服务已开启，网址 {url}，一次性6位口令 {pin}，3分钟内单次有效，屏幕已显示扫码二维码。",
+                    "answer": f"网页服务已开启，网址 {url}，一次性6位口令请查看本机屏幕，3分钟内单次有效，屏幕已显示扫码二维码。",
                 }
             if act in ("rotate", "refresh", "new", "换新口令", "刷新口令"):
                 if not web_ctrl.is_running():
                     return {"ok": False, "running": False, "answer": "网页服务尚未开启，请先说打开网页服务。"}
                 ws = web_ctrl.rotate_credentials()
                 state.web_status = dict(ws)
-                pin = str(ws.get("pin") or "")
-                state.set_toast(f"语音已换新口令：{pin}（3分钟一次性）", C_AMBER, duration=3.5)
+                state.set_toast("语音已换新口令，请查看本机屏幕（3分钟一次性）", C_AMBER, duration=3.5)
                 return {
                     "ok": True,
                     "running": True,
                     "url": ws.get("url", ""),
-                    "pin": pin,
                     "pin_state": ws.get("pin_state", "active"),
                     "pin_remaining_sec": ws.get("pin_remaining_sec", 180),
-                    "answer": f"已为您生成新的6位一次性口令 {pin}，3分钟内单次有效，旧设备会话已注销。",
+                    "answer": "新口令请查看本机屏幕，3分钟内单次有效，旧会话已注销。",
                 }
             if act in ("close", "stop", "off", "disable", "关闭", "关掉"):
                 ws = web_ctrl.stop()
@@ -2459,12 +2538,11 @@ def run_app(
                 elif ps == "expired":
                     pin_desc = "当前口令已超过3分钟过期，请说刷新口令或在屏上点击换新口令"
                 else:
-                    pin_desc = f"一次性口令 {ws.get('pin', '')}，剩余 {ws.get('pin_remaining_sec', 0)} 秒有效"
+                    pin_desc = f"一次性口令请查看本机屏幕，剩余 {ws.get('pin_remaining_sec', 0)} 秒有效"
                 return {
                     "ok": True,
                     "running": True,
                     "url": ws.get("url", ""),
-                    "pin": ws.get("pin", ""),
                     "pin_state": ps,
                     "pin_remaining_sec": ws.get("pin_remaining_sec", 0),
                     "answer": f"网页服务当前已开启，网址 {ws.get('url', '')}，{pin_desc}，在线 {ws.get('active_sessions', 0)} 台设备。",
@@ -2474,7 +2552,11 @@ def run_app(
         def _hook_set_patrol_mode(args: dict) -> dict:
             act = str(args.get("action") or "status").strip().lower()
             if act in ("open", "start", "on", "enable", "开启", "打开", "进入"):
+                if not state.patrol_pin.configured or state.pin_stage:
+                    return {"ok": False, "answer": "请先在本机点击闭店值守，完成六位值守口令设置。"}
                 if args.get("sim_night") is True:
+                    if not state.demo_mode:
+                        return {"ok": False, "answer": "请在独立演示库中模拟巡检。"}
                     state.patrol_sim_night = True
                 prev = state.page
                 if prev != "patrol":
@@ -2499,12 +2581,17 @@ def run_app(
                 return {
                     "ok": True,
                     "patrol_active": True,
-                    "answer": "已开启闭店值守，请放稳设备；如需关闭，喊我并验证员工人脸即可解除。",
+                    "answer": "已开启闭店值守，请放稳设备；解除需在本机输入值守口令，已录脸时还会核验身份。",
                 }
 
             if act in ("close", "stop", "off", "disable", "关闭", "解除", "退出", "关掉"):
                 if state.page != "patrol" and not state.patrol_auto_running:
                     return {"ok": True, "patrol_active": False, "answer": "当前未开启闭店值守。"}
+                if state.pin_stage:
+                    return {"ok": False, "patrol_active": True, "answer": "请在本机输入值守口令，切勿口述。"}
+                if not state.has_any_enrolled_faces():
+                    result = state.disarm_patrol_verified(staff_id="店长口令", via="voice")
+                    return dict(result, patrol_active=True, answer=result["detail"])
                 if not face_rec.available:
                     return {
                         "ok": False,
@@ -2513,17 +2600,6 @@ def run_app(
                         "reason": "face_engine_unavailable",
                         "answer": "当前设备端侧人脸引擎不可用，无法进行人脸核验。",
                     }
-                if not state.has_any_enrolled_faces():
-                    state.cancel_patrol_face_verify()
-                    return {
-                        "ok": False,
-                        "verified": False,
-                        "patrol_active": True,
-                        "reason": "no_enrolled_faces",
-                        "answer": "当前尚未录入任何员工人脸，请先在实时打卡中录入员工人脸。",
-                    }
-                # 非阻塞秒回（<20ms）：若刷脸取景窗尚未打开，先瞬时拉起取景框并立即回复 O5，
-                # 避免同步阻塞 2.2s 导致 O5 抢答出错；主循环下一帧异步加载 NPU，本人入画连续 2 帧自动解除！
                 if not state.patrol_verify_active:
                     state.start_patrol_face_verify(
                         duration=20.0,
@@ -2536,7 +2612,7 @@ def run_app(
                         "patrol_active": True,
                         "reason": "verify_started",
                         "verify_open": True,
-                        "answer": "请正对镜头验证员工人脸，识别通过后将自动关闭闭店值守。",
+                        "answer": "请正对镜头验证员工人脸，识别通过后请在本机输入值守口令。",
                     }
 
                 patrol_voice_verify_in_progress[0] = True
@@ -2554,16 +2630,7 @@ def run_app(
                         sid = str(verdict["staff_id"])
                         conf = verdict.get("confidence")
                         res = state.disarm_patrol_verified(staff_id=sid, confidence=conf, via="voice")
-                        pct = int(round(float(conf or 0.0) * 100))
-                        return {
-                            "ok": True,
-                            "verified": True,
-                            "patrol_active": False,
-                            "staff_id": sid,
-                            "staff_name": res["staff_name"],
-                            "confidence": conf,
-                            "answer": f"人脸验证通过，{res['staff_name']}相似度百分之{pct}，已关闭闭店值守。",
-                        }
+                        return dict(res, patrol_active=True, answer=res["detail"])
                     if verdict["reason"] == "face_unregistered":
                         face_id.record_patrol_disarm_audit(
                             target_db,
@@ -2594,14 +2661,14 @@ def run_app(
                             "verify_open": True,
                             "answer": "检测到多张人脸，请仅由一位员工正对镜头验证。",
                         }
-                    state.patrol_verify_msg = "请已录入员工正对镜头，识别通过后自动解除"
+                    state.patrol_verify_msg = "请已录入员工正对镜头，识别通过后请在本机输入值守口令"
                     return {
                         "ok": False,
                         "verified": False,
                         "patrol_active": True,
                         "reason": "no_face",
                         "verify_open": True,
-                        "answer": "尚未检测到人脸，请正对镜头，识别通过后将自动解除。",
+                        "answer": "尚未检测到人脸，请正对镜头，识别通过后请在本机输入值守口令。",
                     }
                 finally:
                     patrol_voice_verify_in_progress[0] = False
@@ -2941,12 +3008,13 @@ def run_app(
                 }
             reason = str(res.get("reason") or verdict.get("reason") or "")
             if reason == "outside_window":
+                from src.modules.attendance import window_text
                 hm = out["moment"].strftime("%H点%M分")
                 return {
                     "ok": False,
                     "recorded": False,
                     "reason": reason,
-                    "answer": f"当前{hm}不在考勤时段内，签到为4点45至6点，签退为16点30至17点30；如需演示请说模拟{action_zh}。",
+                    "answer": f"当前{hm}不在考勤时段内，{window_text()}；如需演示请说模拟{action_zh}。",
                 }
             if reason in ("face_unregistered", "face_mismatch"):
                 return {
@@ -2981,16 +3049,7 @@ def run_app(
         def _hook_go_home(args: dict) -> dict:
             attendance_wait_cancel_ev.set()
             if state.page == "patrol":
-                if state.has_any_enrolled_faces():
-                    # 闭店值守下说「返回主页」同样走员工刷脸验证，绝不允许绕过防入侵安全锁
-                    return _hook_set_patrol_mode({"action": "close"})
-                state.patrol_auto_running = False
-                state.patrol_verify_active = False
-                state.page = "home"
-                _on_leave_patrol()
-                state.refresh_metrics()
-                state.set_toast("已关闭闭店值守并返回主页", C_BLUE, duration=2.4)
-                return {"ok": True, "page": "home", "answer": "已退出闭店值守并返回主页。"}
+                return _hook_set_patrol_mode({"action": "close"})
             if state.page == "home":
                 if state.voice_modal_open:
                     state.voice_modal_open = False
@@ -3166,7 +3225,7 @@ def run_app(
                             state.set_toast("防搬动高清照已发至飞书群", C_RED, duration=3.5)
 
                     # 3. 追加 MiniCPM-V 双帧视觉复核
-                    res = _run_patrol_once(sim_night=True)
+                    res = _run_patrol_once(force_review=True)
                     st = res.get("status", "unknown")
                     state.patrol_last_msg = f"防搬动复核：{st} · {res.get('detail', '')}"
                     state.refresh_metrics()
@@ -3238,8 +3297,8 @@ def run_app(
 
         # 先画第一帧让用户瞬间看到「松果掌柜」，再按省流设置进入离线待唤醒或直连 O5
         if start_voice and wake_cfg_box["cfg"].get("enabled") and wake_ctrl.available:
-            state.voice_state = "standby"
-            state.voice_ticker = f"喊「{state.wake_primary_phrase}」唤醒对话，或点顶栏直接开启"
+            state.voice_state = "wake_loading"
+            state.voice_ticker = "正在加载离线唤醒，等待麦克风就绪…"
         disp.show(render_frame(state, image, mirror_buf=mirror_buf))
         if start_voice:
             with voice_mode_lock:
@@ -3260,6 +3319,8 @@ def run_app(
         state.callbacks["on_receipt_idle_stay"] = lambda: rcp_idle_since.__setitem__(0, time.monotonic())
         state.callbacks["on_attendance_idle_stay"] = lambda: att_no_face_idle_since.__setitem__(0, time.monotonic())
         while state.running and not stop_event.is_set():
+            if state.pin_stage:
+                state.expire_pin()
             # 1. 读取触屏与机身实体按键，即时处理声光反馈
             tx, ty, pressed = ts.read()
             t_ev = state.handle_touch_event(int(tx), int(ty), bool(pressed))
@@ -3454,7 +3515,7 @@ def run_app(
                     state.imu_steady = g["steady"]
                     state.imu_gyro_dps = g["gyro_dps"]
                     state.imu_tilt_deg = g["tilt_deg"]
-                    if g["auto_open_receipt"] and state.page == "home":
+                    if g["auto_open_receipt"] and state.page == "home" and not state.pin_stage:
                         state.page = "receipt"
                         state.receipt_preview_mode = True
                         state._reload_pending_receipts()
@@ -3551,7 +3612,7 @@ def run_app(
                                     state.enrolled_staff_ids = face_rec.enrolled_ids
                                     state.update_attendance_faces(faces_out)
                                     face_frame_event.set()
-                                    # 闭店刷脸核验窗开启时，连续 2 帧稳定识别到已录入员工即自动解除值守
+                                    # 闭店刷脸核验窗开启时，连续 2 帧识别同一员工后进入本机口令核验
                                     if patrol_verifying and not patrol_voice_verify_in_progress[0]:
                                         ver = face_id.evaluate_staff_face_verification(
                                             faces=faces_out, enrolled_ids=state.enrolled_staff_ids
@@ -3592,10 +3653,10 @@ def run_app(
                         _close_preview_cam()
                 else:
                     _close_preview_cam()
-            if auto_disarm_candidate is not None:
+            if auto_disarm_candidate is not None and state.patrol_verify_active:
                 sid_d, conf_d = auto_disarm_candidate
                 state.disarm_patrol_verified(staff_id=sid_d, confidence=conf_d, via="face_auto")
-                audio.play("confirm")
+                audio.play("tap")
 
             # 3.5 打卡页实时入画/再次入画主动语音询问（覆盖手动点进实时打卡 + 同一员工离开>=2s后再进入 + 换下一位员工）
             if (
@@ -3763,7 +3824,6 @@ def run_app(
         gc.collect()
         release_app_busy(busy_path)
         try:
-            import shutil
             shutil.rmtree(tmp_dir, ignore_errors=True)
         except Exception:
             pass
@@ -3773,6 +3833,7 @@ def run_app(
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="松果掌柜（PineaKeeper）统一板端触屏＋实时语音应用")
+    ap.add_argument("--demo", action="store_true", help="使用独立演示目录与账本")
     ap.add_argument("--db", type=Path, default=DEFAULT_DB, help="持久化 SQLite 业务库路径")
     ap.add_argument("--port", type=int, default=8001, help="本地回环工具服务端口（默认 8001）")
     ap.add_argument("--web-port", "--mirror-port", dest="mirror_port", type=int, default=DEFAULT_WEB_PORT, help="局域网网页工作台与投屏端口（默认 8088，0 为禁用）")
@@ -3788,8 +3849,9 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    from src import store_data
     return run_app(
-        db_path=args.db,
+        db_path=store_data.demo_for(args.db) if args.demo else args.db,
         port=args.port,
         mirror_port=args.mirror_port,
         web_on=args.web_on,

@@ -25,9 +25,10 @@
 from __future__ import annotations
 
 import json
+import math
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 import sqlite3
-import threading
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -126,6 +127,14 @@ def load_catalog(path: Optional[Path] = None) -> dict:
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(_SCHEMA)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(stall_drafts)").fetchall()}
+    if "restock" not in cols:
+        conn.execute("ALTER TABLE stall_drafts ADD COLUMN restock INTEGER NOT NULL DEFAULT 0")
+    if "request_key" not in cols:
+        conn.execute("ALTER TABLE stall_drafts ADD COLUMN request_key TEXT")
+    if "request_data" not in cols:
+        conn.execute("ALTER TABLE stall_drafts ADD COLUMN request_data TEXT")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_stall_request ON stall_drafts(request_key)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stall_day_kind ON stall_stock_ledger(biz_date,kind)")
     if "ocr_score" not in cols:
         conn.execute("ALTER TABLE stall_drafts ADD COLUMN ocr_score REAL")
     if "region" not in cols:
@@ -136,6 +145,9 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     if "region" not in lcols:
         conn.execute("ALTER TABLE stall_stock_ledger ADD COLUMN region TEXT NOT NULL DEFAULT ''")
     dlcols = {r[1] for r in conn.execute("PRAGMA table_info(stall_draft_lines)").fetchall()}
+    if "price_explicit" not in dlcols:
+        conn.execute("ALTER TABLE stall_draft_lines ADD COLUMN price_explicit INTEGER NOT NULL DEFAULT 0")
+
     if "customer" not in dlcols:
         conn.execute("ALTER TABLE stall_draft_lines ADD COLUMN customer TEXT")
     if "region" not in dlcols:
@@ -270,21 +282,31 @@ def _to_positive_float(val: Any, label: str) -> float:
         num = float(val)
     except (TypeError, ValueError) as exc:
         raise StallOpError(f"{label}格式无效：{val}") from exc
-    if not (num > 0) or num != num:
+    if not math.isfinite(num) or num <= 0 or (label != "单价" and round(num, 3) <= 0):
         raise StallOpError(f"{label}必须大于 0")
-    return round(num, 3)
+    return num if label == "单价" else round(num, 3)
 
 
 def _to_nonneg_cents(val: Any, label: str) -> int:
     if isinstance(val, bool) or val is None:
         raise StallOpError(f"{label}格式无效")
     try:
-        num = float(val)
-    except (TypeError, ValueError) as exc:
-        raise StallOpError(f"{label}格式无效：{val}") from exc
-    if num < 0 or num != num:
-        raise StallOpError(f"{label}不能为负")
-    return int(round(num * 100))
+        num = Decimal(str(val))
+    except (InvalidOperation, ValueError) as exc:
+        raise StallOpError(f"{label}格式无效") from exc
+    if not num.is_finite() or not 0 <= num <= 10**12:
+        raise StallOpError(f"{label}超出允许范围")
+    return int((num * 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _price_quantity(basis, base_qty, base_unit, unit, qty):
+    if basis == f"元/{base_unit}":
+        return Decimal(str(base_qty))
+    if basis == "元/袋" and unit == "袋":
+        return Decimal(str(qty))
+    if basis == "元/公斤" and base_unit == "斤":
+        return Decimal(str(base_qty)) / 2
+    raise ClarificationNeeded("计价单位与数量不匹配，请核对每斤、每公斤、每袋或每箱的单价")
 
 
 def normalize_line(raw_line: dict, *, kind: str, catalog: Optional[dict] = None) -> dict:
@@ -328,12 +350,14 @@ def normalize_line(raw_line: dict, *, kind: str, catalog: Optional[dict] = None)
         base_unit = "箱"
         pack_desc = f"{qty:g}箱"
 
+    if not math.isfinite(base_qty) or base_qty <= 0:
+        raise StallOpError("换算后数量无效")
     problem: Optional[str] = None
     soft_warning: Optional[str] = None
     unit_price = raw_line.get("unit_price")
     if unit_price is None:
         unit_price = raw_line.get("price")
-    price_basis = raw_line.get("price_basis")
+    price_basis = str(raw_line.get("price_basis") or "").strip() or None
     amount_raw = raw_line.get("amount")
     amount_cents = 0
 
@@ -346,55 +370,34 @@ def normalize_line(raw_line: dict, *, kind: str, catalog: Optional[dict] = None)
             unit_price = _to_positive_float(unit_price, "单价")
         if has_amount:
             amount_cents = _to_nonneg_cents(amount_raw, "金额")
-            if amount_cents <= 0:
-                problem = "销售金额必须大于 0"
 
-        # 双口径校验：按基准单位（元/斤或元/箱）或按袋（元/袋）；除不尽导致的 2 位小数舍入差转为软告警提醒确认，不硬拦截
-        if has_price and has_amount:
-            by_base = int(round(base_qty * unit_price * 100))
-            by_pack = int(round(qty * unit_price * 100))
-            base_round_ok = (
-                amount_cents > 0
-                and base_qty > 0
-                and round(unit_price, 2) == round((amount_cents / 100.0) / base_qty, 2)
-                and abs(by_base - amount_cents) <= int(round(base_qty * 0.5)) + 1
-            )
-            pack_round_ok = (
-                unit == "袋"
-                and amount_cents > 0
-                and qty > 0
-                and round(unit_price, 2) == round((amount_cents / 100.0) / qty, 2)
-                and abs(by_pack - amount_cents) <= int(round(qty * 0.5)) + 1
-            )
-            if abs(by_base - amount_cents) <= 1:
-                price_basis = f"元/{base_unit}"
-            elif unit == "袋" and abs(by_pack - amount_cents) <= 1:
-                price_basis = "元/袋"
-            elif base_round_ok:
-                price_basis = f"元/{base_unit}"
-                soft_warning = (
-                    f"单价除不尽（约 {unit_price:.2f} 元/{base_unit}，按实填 {amount_cents/100:.2f} 元计，请核对）"
-                )
-            elif pack_round_ok:
-                price_basis = "元/袋"
-                soft_warning = (
-                    f"单价除不尽（约 {unit_price:.2f} 元/袋，按实填 {amount_cents/100:.2f} 元计，请核对）"
-                )
-            else:
-                problem = f"金额与数量×单价不符（算得 {by_base/100:.2f} 元，实填 {amount_cents/100:.2f} 元）"
-        elif has_price and not has_amount:
-            if price_basis == "元/袋" and unit == "袋":
-                amount_cents = int(round(qty * unit_price * 100))
-            else:
-                price_basis = f"元/{base_unit}"
-                amount_cents = int(round(base_qty * unit_price * 100))
-        elif has_amount and not has_price:
-            unit_price = round((amount_cents / 100.0) / base_qty, 2)
+        if has_price:
+            # 明示的计价单位不可被总额反推覆盖。袋装无单位时只有总额唯一匹配才可推断。
+            if not price_basis and unit == "袋":
+                if not has_amount:
+                    raise ClarificationNeeded("请说明是每斤还是每袋的单价")
+                by_bag = _to_nonneg_cents(Decimal(str(qty)) * Decimal(str(unit_price)), "金额")
+                price_basis = "元/袋" if by_bag == amount_cents else "元/斤"
+            price_basis = price_basis or f"元/{unit}"
+            factor = _price_quantity(price_basis, base_qty, base_unit, unit, qty)
+            expected = _to_nonneg_cents(factor * Decimal(str(unit_price)), "金额")
+            if not has_amount:
+                amount_cents = expected
+            elif expected != amount_cents and amount_cents > 0:
+                average = Decimal(amount_cents) / 100 / factor
+                if average.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) == Decimal(str(unit_price)):
+                    soft_warning = f"单价除不尽（约 {unit_price:.2f} {price_basis}，按实填 {amount_cents/100:.2f} 元计，请核对）"
+                else:
+                    problem = f"金额与数量×单价不符（算得 {expected/100:.2f} 元，实填 {amount_cents/100:.2f} 元）"
+        else:
             price_basis = f"元/{base_unit}"
-            if amount_cents > 0 and abs(int(round(base_qty * unit_price * 100)) - amount_cents) > 1:
-                soft_warning = (
-                    f"单价除不尽（约 {unit_price:.2f} 元/{base_unit}，按总价 {amount_cents/100:.2f} 元计，请核对）"
-                )
+            factor = Decimal(str(base_qty))
+            mean = Decimal(amount_cents) / 100 / factor
+            unit_price = float(mean.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            if Decimal(str(unit_price)) != mean:
+                soft_warning = f"单价除不尽（约 {unit_price:.2f} 元/{base_unit}，按总价 {amount_cents/100:.2f} 元计，请核对）"
+        if amount_cents <= 0:
+            problem = "销售金额必须大于 0"
     else:
         # 1B 库房取货不计销售额
         unit_price = None
@@ -419,6 +422,7 @@ def normalize_line(raw_line: dict, *, kind: str, catalog: Optional[dict] = None)
         "pack_desc": pack_desc,
         "unit_price_yuan": unit_price,
         "price_basis": price_basis,
+        "price_explicit": int(kind == "sale" and has_price),
         "amount_cents": amount_cents,
         "problem": problem,
         "soft_warning": soft_warning,
@@ -529,11 +533,12 @@ def _annotate_today_duplicates(
            ORDER BY move_id DESC""",
         (biz_date, kind),
     ).fetchall()
-    if not existing:
-        for ln in normalized_lines:
-            ln["duplicate_hint"] = None
-        return []
-
+    # 单内按交易要素归组，再沿用流水匹配规则。只标记第二次及后续出现的行。
+    seen = {}
+    by_item = {}
+    for item in existing:
+        key = tuple(str(item[k] or "").strip() for k in ("variety_name", "grade", "base_unit", "customer"))
+        by_item.setdefault(key, []).append(item)
     dup_warnings: list[str] = []
     for idx, ln in enumerate(normalized_lines, start=1):
         ln["duplicate_hint"] = None
@@ -546,13 +551,9 @@ def _annotate_today_duplicates(
         r_val = str(ln.get("region") or "").strip()
 
         matched = None
-        for ex in existing:
-            if str(ex["variety_name"] or "").strip() != v_name:
-                continue
-            if str(ex["grade"] or "").strip() != g_val:
-                continue
-            if str(ex["base_unit"] or "").strip() != u_val:
-                continue
+        key = (v_name, g_val, u_val, c_val)
+        previous = seen.setdefault(key, [])
+        for ex in (*by_item.get(key, ()), *previous):
             if abs(abs(float(ex["delta_base_qty"] or 0.0)) - qty_val) > 0.01:
                 continue
             if kind == "sale" and abs(int(ex["amount_cents"] or 0) - amt_val) > 1:
@@ -571,11 +572,14 @@ def _annotate_today_duplicates(
             matched = ex
             break
 
+        previous.append(dict(ln, delta_base_qty=qty_val, move_id=-idx, created_at=""))
         if matched is not None:
             ts_str = str(matched["created_at"] or "")
             hm = ts_str[11:16] if len(ts_str) >= 16 else ""
             when = f"今日{hm}" if hm else "今日"
             hint = f"{when}已录#{int(matched['move_id'])}"
+            if matched["move_id"] < 0:
+                hint = f"与本单第{-matched['move_id']}条相同"
             ln["duplicate_hint"] = hint
             party = format_party_label(c_val, r_val)
             who = f"{party} " if party else ""
@@ -602,6 +606,8 @@ def build_duplicate_voice_alert(draft: dict) -> str:
         items_txt.append(f"第{lno}条{who}{ln['variety_name']}{amt}({hint_short})")
     more = f"等共{len(dup_lines)}条" if len(dup_lines) > 4 else ""
     detail = "、".join(items_txt) + more
+    if any("本单" in ln["duplicate_hint"] for ln in dup_lines):
+        return f"注意，有{len(dup_lines)}条疑似重复：{detail}。请核对后说删掉重复的，或明确确认重复入账。"
     if total > len(dup_lines):
         return (
             f"注意，共{total}笔中有{len(dup_lines)}笔今天已录入过：{detail}。"
@@ -657,6 +663,23 @@ def build_calc_voice_alert(draft: dict) -> str:
     return "".join(parts)
 
 
+def _insert_draft_lines(conn: sqlite3.Connection, draft_id: int, normalized_lines: list[dict]) -> None:
+    for idx, ln in enumerate(normalized_lines, start=1):
+        conn.execute(
+            """INSERT INTO stall_draft_lines
+               (draft_id, line_no, customer, region, raw_item, variety_id, variety_name, grade, bag_color,
+                pack_qty, pack_unit, bag_weight_jin, base_qty, base_unit,
+                unit_price_yuan, price_basis, price_explicit, amount_cents, problem, duplicate_hint)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                draft_id, idx, ln.get("customer"), ln.get("region"), ln["raw_item"], ln["variety_id"], ln["variety_name"],
+                ln["grade"], ln["bag_color"], ln["pack_qty"], ln["pack_unit"],
+                ln["bag_weight_jin"], ln["base_qty"], ln["base_unit"],
+                ln["unit_price_yuan"], ln["price_basis"], ln["price_explicit"], ln["amount_cents"], ln["problem"], ln.get("duplicate_hint"),
+            ),
+        )
+
+
 def create_draft(
     db_path: Path,
     *,
@@ -668,6 +691,8 @@ def create_draft(
     doc_no: Optional[str] = None,
     biz_date: Optional[str] = None,
     ttl_seconds: int = DEFAULT_DRAFT_TTL_SECONDS,
+    restock: bool = False,
+    request_key: Optional[str] = None,
     extra_warnings: Optional[list[str]] = None,
     ocr_score: Optional[float] = None,
     now_fn: Optional[Callable[[], datetime]] = None,
@@ -706,6 +731,16 @@ def create_draft(
     with closing(_open_conn(db_path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            request_data = None
+            if request_key is not None:
+                if not isinstance(request_key, str) or not 1 <= len(request_key.strip()) <= 128:
+                    raise StallOpError("请求编号无效")
+                request_data = json.dumps([day, kind, source, doc_clean, normalized_lines], sort_keys=True, ensure_ascii=False)
+                prior = conn.execute("SELECT draft_id, request_data FROM stall_drafts WHERE request_key=?", (request_key,)).fetchone()
+                if prior:
+                    if prior["request_data"] != request_data:
+                        raise StallOpError("请求编号已用于另一笔交易，请核对")
+                    return _read_draft(conn, prior["draft_id"])
             dup_warns = _annotate_today_duplicates(conn, normalized_lines, biz_date=day, kind=kind)
             if dup_warns:
                 warnings.extend(dup_warns)
@@ -725,39 +760,37 @@ def create_draft(
                 ),
             )
             draft_id = int(cur.lastrowid)
-            for idx, ln in enumerate(normalized_lines, start=1):
-                conn.execute(
-                    """INSERT INTO stall_draft_lines
-                       (draft_id, line_no, customer, region, raw_item, variety_id, variety_name, grade, bag_color,
-                        pack_qty, pack_unit, bag_weight_jin, base_qty, base_unit,
-                        unit_price_yuan, price_basis, amount_cents, problem, duplicate_hint)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        draft_id, idx, ln.get("customer"), ln.get("region"), ln["raw_item"], ln["variety_id"], ln["variety_name"],
-                        ln["grade"], ln["bag_color"], ln["pack_qty"], ln["pack_unit"],
-                        ln["bag_weight_jin"], ln["base_qty"], ln["base_unit"],
-                        ln["unit_price_yuan"], ln["price_basis"], ln["amount_cents"], ln["problem"], ln.get("duplicate_hint"),
-                    ),
-                )
+            conn.execute("UPDATE stall_drafts SET restock=?, request_key=?, request_data=? WHERE draft_id=?",
+                         (int(restock), request_key, request_data, draft_id))
+            _insert_draft_lines(conn, draft_id, normalized_lines)
+            draft = _read_draft(conn, draft_id)
             conn.commit()
         except Exception:
             conn.rollback()
             raise
-    return get_draft(db_path, draft_id)
+    return draft
 
 
 def get_draft(db_path: Path, draft_id: int) -> dict:
     with closing(_open_conn(db_path)) as conn:
-        row = conn.execute("SELECT * FROM stall_drafts WHERE draft_id=?", (int(draft_id),)).fetchone()
-        if row is None:
-            raise StallOpError(f"草稿 #{draft_id} 不存在")
-        lines = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM stall_draft_lines WHERE draft_id=? ORDER BY line_no", (int(draft_id),)
-            ).fetchall()
-        ]
+        conn.execute("BEGIN")
+        return _read_draft(conn, draft_id)
+
+
+def _read_draft(conn, draft_id):
+    """Read header and details within the caller's snapshot."""
+    row = conn.execute("SELECT * FROM stall_drafts WHERE draft_id=?", (int(draft_id),)).fetchone()
+    if row is None:
+        raise StallOpError(f"草稿 #{draft_id} 不存在")
+    lines = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM stall_draft_lines WHERE draft_id=? ORDER BY line_no", (int(draft_id),)
+        ).fetchall()
+    ]
     d = dict(row)
+    d.pop("request_data", None)
+    d.pop("request_key", None)
     d["warnings"] = json.loads(d.pop("warnings_json", "[]"))
     d["total_amount_yuan"] = round(d["total_amount_cents"] / 100.0, 2)
     d["lines"] = lines
@@ -775,17 +808,23 @@ def get_draft(db_path: Path, draft_id: int) -> dict:
 def list_pending_drafts(db_path: Path, *, now_fn: Optional[Callable[[], datetime]] = None) -> list[dict]:
     now = now_fn() if now_fn else datetime.now(SHANGHAI)
     with closing(_open_conn(db_path)) as conn:
-        rows = conn.execute(
-            "SELECT draft_id, expires_at FROM stall_drafts WHERE state='pending' ORDER BY draft_id DESC"
-        ).fetchall()
-        active_ids = []
-        for r in rows:
-            exp = datetime.fromisoformat(r["expires_at"])
-            if now > exp:
-                conn.execute("UPDATE stall_drafts SET state='expired' WHERE draft_id=? AND state='pending'", (r["draft_id"],))
-            else:
-                active_ids.append(r["draft_id"])
-    return [get_draft(db_path, did) for did in active_ids]
+        # One snapshot for the list and its lines. Don't expire a concurrently refreshed draft.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = conn.execute(
+                "SELECT draft_id, expires_at FROM stall_drafts WHERE state='pending' ORDER BY draft_id DESC"
+            ).fetchall()
+            active = []
+            for row in rows:
+                if now > datetime.fromisoformat(row["expires_at"]):
+                    conn.execute("UPDATE stall_drafts SET state='expired' WHERE draft_id=?", (row["draft_id"],))
+                else:
+                    active.append(_read_draft(conn, row["draft_id"]))
+            conn.commit()
+            return active
+        except Exception:
+            conn.rollback()
+            raise
 
 
 def confirm_draft(
@@ -794,7 +833,7 @@ def confirm_draft(
     *,
     version: Optional[int] = None,
     confirmed_by: str = "voice_2step",
-    allow_duplicates: Optional[bool] = None,
+    allow_duplicates: bool = False,
     now_fn: Optional[Callable[[], datetime]] = None,
 ) -> dict:
     """两阶段强确认（语音二次确认、触屏确认或受控网页端确认通用）：单事务写正式台账与库存并处理 2A 欠库提醒。"""
@@ -809,11 +848,12 @@ def confirm_draft(
             if row is None:
                 raise StallOpError(f"草稿 #{draft_id} 不存在")
             if row["state"] == "confirmed":
-                conn.commit()
-                return {"ok": True, "idempotent": True, "draft": get_draft(db_path, draft_id), "shortages": []}
+                return {"ok": True, "idempotent": True, "draft": _read_draft(conn, draft_id), "shortages": []}
             if row["state"] != "pending":
                 raise StallOpError(f"草稿 #{draft_id} 当前状态为 {row['state']}，不可确认")
-            if version is not None and int(version) != int(row["version"]):
+            if type(version) is not int:
+                raise StallOpError("请提供核对过的草稿版本")
+            if version != row["version"]:
                 raise StallOpError(f"草稿版本不匹配：当前 v{row['version']}，传入 v{version}")
             if now > datetime.fromisoformat(row["expires_at"]):
                 conn.execute("UPDATE stall_drafts SET state='expired' WHERE draft_id=?", (int(draft_id),))
@@ -830,17 +870,38 @@ def confirm_draft(
             if bad:
                 raise StallOpError("存在校验异常，拒绝入账：" + "；".join(bad))
 
-            # 若调用方开启重复确认门禁（allow_duplicates=False），发现当日重复项时要求显式二次确认或先删重复条
-            if allow_duplicates is False:
-                dup_nos = [int(ln["line_no"]) for ln in lines if ln.get("duplicate_hint")]
-                if dup_nos:
-                    nos_s = "、".join(f"第{n}条" for n in dup_nos)
-                    raise ClarificationNeeded(
-                        f"草稿 #{draft_id} 中的{nos_s}今天已录入过，请明确回复「确认重复入账」继续入账，或说「删掉重复的」仅保留新账。"
-                    )
+            if row["restock"]:
+                requested = {}
+                for ln in lines:
+                    key = (ln["variety_name"], ln["grade"] or "", ln["base_unit"])
+                    requested[key] = requested.get(key, 0) + ln["base_qty"]
+                for key, qty in requested.items():
+                    balance = conn.execute(
+                        "SELECT COALESCE(SUM(delta_base_qty),0) FROM stall_stock_ledger "
+                        "WHERE variety_name=? AND grade=? AND base_unit=?", key
+                    ).fetchone()[0]
+                    if round(balance + qty, 3) != 0:
+                        raise StallOpError("欠库数量已变化，请取消旧单并重新生成补齐草稿")
+
+            previous = [ln["duplicate_hint"] for ln in lines]
+            warnings = _annotate_today_duplicates(conn, lines, biz_date=row["biz_date"], kind=row["kind"])
+            if previous != [ln["duplicate_hint"] for ln in lines]:
+                # 仅提交新提示和版本，不写流水。旧版本上的放行授权随即失效。
+                keep = [w for w in json.loads(row["warnings_json"]) if "条疑似重复（" not in w]
+                conn.executemany("UPDATE stall_draft_lines SET duplicate_hint=? WHERE line_id=?",
+                                 [(ln["duplicate_hint"], ln["line_id"]) for ln in lines])
+                conn.execute("UPDATE stall_drafts SET version=version+1, warnings_json=? WHERE draft_id=?",
+                             (json.dumps(keep + warnings, ensure_ascii=False), draft_id))
+                conn.commit()
+                raise ClarificationNeeded(f"草稿 #{draft_id} 重复状态已变化，请重新核对 v{row['version'] + 1}。" + "。".join(warnings[:3]))
+            if warnings and allow_duplicates is not True:
+                nos_s = "、".join(f"第{ln['line_no']}条" for ln in lines if ln["duplicate_hint"])
+                raise ClarificationNeeded(
+                    f"草稿 #{draft_id} 中的{nos_s}疑似重复，请明确回复「确认重复入账」或说「删掉重复的」。"
+                )
 
             # 同一事务写入 stall_stock_ledger，并同步写入兼容 ledger / ledger_meta（销售单）以便旧只读查账同步看到！
-            shortages: list[dict] = []
+            shortages = {}
             has_legacy_ledger = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger'"
             ).fetchone() is not None
@@ -902,13 +963,13 @@ def confirm_draft(
                         (ln["variety_name"], grade, ln["base_unit"]),
                     ).fetchone()[0]
                     if float(bal) < 0:
-                        shortages.append({
+                        shortages[(ln["variety_name"], grade, ln["base_unit"])] = {
                             "variety_name": ln["variety_name"],
                             "grade": grade or None,
                             "balance": round(float(bal), 3),
                             "base_unit": ln["base_unit"],
                             "need_pickup": round(abs(float(bal)), 3),
-                        })
+                        }
 
                     # 同步写入旧 ledger 正式销售行，保证原有 /tools/ledger 销售额统计完全一致
                     if has_legacy_ledger:
@@ -950,7 +1011,7 @@ def confirm_draft(
                             ensure_ascii=False,
                         )
                         conn.execute(
-                            """INSERT OR REPLACE INTO ledger_meta
+                            """INSERT INTO ledger_meta
                                (ledger_id, store_id, business_date, direction, doc_no, line_no, original_json, reviewed_at)
                                VALUES (?, 'default', ?, 'sale', ?, ?, ?, ?)""",
                             (
@@ -965,20 +1026,24 @@ def confirm_draft(
                    WHERE draft_id=?""",
                 (confirmed_by, now.isoformat(timespec="seconds"), int(draft_id)),
             )
+            draft = _read_draft(conn, draft_id)
             conn.commit()
         except Exception:
             conn.rollback()
             raise
 
-    draft = get_draft(db_path, draft_id)
-    stock_after = query_stock_summary(db_path)
+    # 库存预览失败不改变已经提交的回执。
+    try:
+        stock_items = query_stock_summary(db_path)["items"]
+    except (sqlite3.Error, OSError, yaml.YAMLError, KeyError, ValueError):
+        stock_items = None
     return {
         "ok": True,
         "idempotent": False,
         "draft": draft,
         "weather_summary": weather_tag,
-        "shortages": shortages,
-        "stock_items": stock_after["items"],
+        "shortages": list(shortages.values()),
+        "stock_items": stock_items,
     }
 
 
@@ -987,41 +1052,19 @@ def _find_legacy_ledger_row(
     *,
     draft_id: int,
     line_no: int,
-    biz_date: str,
-    variety_name: str,
-    grade: str,
-    amount_cents: int,
 ) -> Optional[int]:
-    """在旧 ledger 表中定位与某条 stall_stock_ledger 对应的行 ID（兼容曾因同单号丢失 ledger_meta 的旧行）。"""
-    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-    if "ledger" not in tables:
-        return None
-    src = f"stall_draft:{int(draft_id)}"
-    if "ledger_meta" in tables:
-        r = conn.execute(
-            """SELECT l.id FROM ledger l
-               JOIN ledger_meta m ON m.ledger_id=l.id
-               WHERE l.source_image=? AND m.line_no=? LIMIT 1""",
-            (src, int(line_no)),
-        ).fetchone()
-        if r is not None:
-            return int(r[0])
-    # 兜底：无 ledger_meta 时按 source_image + 日期 + 品名 + 金额匹配
-    item_label = variety_name + (f"({grade})" if grade else "")
-    amt = round(int(amount_cents) / 100.0, 2)
-    r2 = conn.execute(
-        """SELECT id FROM ledger
-           WHERE source_image=? AND date=? AND item=? AND ABS(COALESCE(amount,0)-?)<0.01
-           ORDER BY id ASC LIMIT 1""",
-        (src, biz_date, item_label, amt),
-    ).fetchone()
-    if r2 is not None:
-        return int(r2[0])
-    r3 = conn.execute(
-        "SELECT id FROM ledger WHERE source_image=? ORDER BY id ASC LIMIT 1",
-        (src,),
-    ).fetchone()
-    return int(r3[0]) if r3 is not None else None
+    """只接受唯一的明细映射。"""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_meta'").fetchone():
+        rows = conn.execute(
+            """SELECT l.id FROM ledger l JOIN ledger_meta m ON m.ledger_id=l.id
+               WHERE l.source_image=? AND m.line_no=? LIMIT 2""",
+            (f"stall_draft:{draft_id}", line_no),
+        ).fetchall()
+        if len(rows) > 1:
+            raise StallOpError("旧账本存在多条对应明细，请先核对")
+        if rows:
+            return int(rows[0][0])
+    raise StallOpError(f"草稿 #{draft_id} 第{line_no}行缺少旧账映射，请先对账")
 
 
 def repair_legacy_ledger_sync(db_path: Path) -> int:
@@ -1047,16 +1090,21 @@ def repair_legacy_ledger_sync(db_path: Path) -> int:
                     did = int(src.split(":", 1)[1])
                 except (IndexError, ValueError):
                     continue
-                srow = conn.execute(
+                if o["amount"] is None:
+                    continue
+                matches = conn.execute(
                     """SELECT move_id, line_no, biz_date, variety_name, grade, bag_color, pack_desc,
                               customer, confirmed_by, weather_summary, created_at
                        FROM stall_stock_ledger
-                       WHERE draft_id=? AND kind='sale'
-                       ORDER BY line_no ASC LIMIT 1""",
-                    (did,),
-                ).fetchone()
-                if srow is None:
+                       WHERE draft_id=? AND kind='sale' AND biz_date=? AND amount_cents=?
+                         AND variety_name || CASE WHEN grade='' THEN '' ELSE '('||grade||')' END=?
+                         AND NOT EXISTS (SELECT 1 FROM ledger l JOIN ledger_meta m ON m.ledger_id=l.id
+                                         WHERE l.source_image=? AND m.line_no=stall_stock_ledger.line_no)""",
+                    (did, o["date"], int(round(o["amount"]*100)), o["item"], src),
+                ).fetchall()
+                if len(matches) != 1:
                     continue
+                srow = matches[0]
                 doc_key = f"PK-{did}-R{o['id']}"
                 orig_json = json.dumps(
                     {
@@ -1098,6 +1146,7 @@ def add_ledger_entry(
     unit: str = "斤",
     bag_weight_jin: Optional[float] = None,
     unit_price: Optional[float] = None,
+    price_basis: Optional[str] = None,
     amount: Optional[float] = None,
     customer: Optional[str] = None,
     region: Optional[str] = None,
@@ -1121,6 +1170,7 @@ def add_ledger_entry(
                 "unit": unit,
                 "bag_weight_jin": bag_weight_jin,
                 "unit_price": unit_price,
+                "price_basis": price_basis,
                 "amount": amount,
             }
         ],
@@ -1162,6 +1212,7 @@ def update_ledger_entry(
     unit: Optional[str] = None,
     bag_weight_jin: Optional[float] = None,
     unit_price: Optional[float] = None,
+    price_basis: Optional[str] = None,
     amount: Optional[float] = None,
     customer: Optional[str] = None,
     region: Optional[str] = None,
@@ -1202,6 +1253,7 @@ def update_ledger_entry(
                     "unit": new_unit,
                     "bag_weight_jin": bag_weight_jin,
                     "unit_price": unit_price,
+                    "price_basis": price_basis,
                     "amount": new_amt,
                 },
                 kind=new_kind,
@@ -1235,17 +1287,13 @@ def update_ledger_entry(
                 ),
             )
 
-            # 同步更新/删补兼容 ledger 与 ledger_meta，保证 O5 /tools/ledger 与大屏 100% 一致
+            # 只同步有唯一明细映射的兼容记录。
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             if "ledger" in tables:
-                lid = _find_legacy_ledger_row(
+                lid = None if old["kind"] != "sale" else _find_legacy_ledger_row(
                     conn,
                     draft_id=int(old["draft_id"]),
                     line_no=int(old["line_no"]),
-                    biz_date=str(old["biz_date"]),
-                    variety_name=str(old["variety_name"]),
-                    grade=str(old["grade"] or ""),
-                    amount_cents=int(old["amount_cents"] or 0),
                 )
                 item_label = norm["variety_name"] + (f"({g_str})" if g_str else "")
                 spec_parts = [p for p in (g_str, c_str, pack_desc) if p]
@@ -1286,7 +1334,7 @@ def update_ledger_entry(
                         new_lid = int(cur_l.lastrowid)
                         if "ledger_meta" in tables:
                             conn.execute(
-                                """INSERT OR REPLACE INTO ledger_meta
+                                """INSERT INTO ledger_meta
                                    (ledger_id, store_id, business_date, direction, doc_no, line_no, original_json, reviewed_at)
                                    VALUES (?, 'default', ?, 'sale', ?, ?, ?, ?)""",
                                 (
@@ -1323,10 +1371,6 @@ def delete_ledger_entry(db_path: Path, move_id: int) -> dict:
                     conn,
                     draft_id=int(deleted["draft_id"]),
                     line_no=int(deleted["line_no"]),
-                    biz_date=str(deleted["biz_date"]),
-                    variety_name=str(deleted["variety_name"]),
-                    grade=str(deleted["grade"] or ""),
-                    amount_cents=int(deleted["amount_cents"] or 0),
                 )
                 if lid is not None:
                     if "ledger_meta" in tables:
@@ -1367,6 +1411,7 @@ def update_draft(
     draft_id: int,
     *,
     lines: list[dict],
+    expected_version: int,
     customer: Optional[str] = None,
     region: Optional[str] = None,
     doc_no: Optional[str] = None,
@@ -1389,12 +1434,15 @@ def update_draft(
                 raise StallOpError(f"草稿 #{draft_id} 不存在")
             if row["state"] not in ("pending", "expired"):
                 raise StallOpError(f"草稿 #{draft_id} 当前状态为 {row['state']}，不可修改")
+            if type(expected_version) is not int or expected_version != row["version"]:
+                raise StallOpError("草稿已变化，请刷新核对后再修改")
             kind = row["kind"]
             normalized_lines = [normalize_line(item, kind=kind, catalog=cat) for item in lines]
             total_cents = sum(ln["amount_cents"] for ln in normalized_lines)
             total_base = round(sum(ln["base_qty"] for ln in normalized_lines), 3)
             warnings = [f"第{i+1}行：{ln['problem']}" for i, ln in enumerate(normalized_lines) if ln.get("problem")]
             warnings.extend(f"第{i+1}条：{ln['soft_warning']}" for i, ln in enumerate(normalized_lines) if ln.get("soft_warning"))
+            warnings.extend(w for w in json.loads(row["warnings_json"]) if not re.match(r"^第[0-9]+[行条]", w))
             doc_clean = str(doc_no).strip() if doc_no and str(doc_no).strip() else None
 
             cust_clean, reg_clean, summary = _summarize_parties_and_draft(
@@ -1421,31 +1469,20 @@ def update_draft(
                 ),
             )
             conn.execute("DELETE FROM stall_draft_lines WHERE draft_id=?", (int(draft_id),))
-            for idx, ln in enumerate(normalized_lines, start=1):
-                conn.execute(
-                    """INSERT INTO stall_draft_lines
-                       (draft_id, line_no, customer, region, raw_item, variety_id, variety_name, grade, bag_color,
-                        pack_qty, pack_unit, bag_weight_jin, base_qty, base_unit,
-                        unit_price_yuan, price_basis, amount_cents, problem, duplicate_hint)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        int(draft_id), idx, ln.get("customer"), ln.get("region"), ln["raw_item"], ln["variety_id"], ln["variety_name"],
-                        ln["grade"], ln["bag_color"], ln["pack_qty"], ln["pack_unit"],
-                        ln["bag_weight_jin"], ln["base_qty"], ln["base_unit"],
-                        ln["unit_price_yuan"], ln["price_basis"], ln["amount_cents"], ln["problem"], ln.get("duplicate_hint"),
-                    ),
-                )
+            _insert_draft_lines(conn, draft_id, normalized_lines)
+            draft = _read_draft(conn, draft_id)
             conn.commit()
         except Exception:
             conn.rollback()
             raise
-    return get_draft(db_path, draft_id)
+    return draft
 
 
 def edit_draft_line(
     db_path: Path,
     draft_id: int,
     *,
+    expected_version: Optional[int] = None,
     line_no: Optional[int] = None,
     action: str = "update",
     customer: Optional[str] = None,
@@ -1457,6 +1494,7 @@ def edit_draft_line(
     unit: Optional[str] = None,
     bag_weight_jin: Optional[float] = None,
     unit_price: Optional[float] = None,
+    price_basis: Optional[str] = None,
     amount: Optional[float] = None,
     ttl_seconds: int = 180,
     now_fn: Optional[Callable[[], datetime]] = None,
@@ -1473,24 +1511,10 @@ def edit_draft_line(
 
     existing_lines: list[dict] = []
     dup_flags: list[bool] = []
-    orig_meta: list[dict] = []
     for ln in cur_draft["lines"]:
         dup_flags.append(bool(ln.get("duplicate_hint")))
-        orig_meta.append(
-            {
-                "base_qty": float(ln["base_qty"]),
-                "amount_cents": int(ln["amount_cents"]),
-                "unit_price_yuan": ln.get("unit_price_yuan"),
-            }
-        )
-        # 无算术冲突的销售行：不把 2 位小数反算均价（如 400/150=2.67）重新当成手填单价送回验算，
-        # 避免删重复项或修改其他行时因 150×2.67=400.50≠400.00 凭空触发假算术拦截；
-        # 原本已有 problem 的真错单行保留 unit_price + amount，绝不洗白。
-        keep_unit_price = ln.get("unit_price_yuan")
-        keep_price_basis = ln.get("price_basis")
-        if cur_draft["kind"] == "sale" and int(ln["amount_cents"]) > 0 and not ln.get("problem"):
-            keep_unit_price = None
-            keep_price_basis = None
+        keep_unit_price = ln.get("unit_price_yuan") if ln.get("price_explicit") or ln.get("problem") else None
+        keep_price_basis = ln.get("price_basis") if keep_unit_price is not None else None
         existing_lines.append(
             {
                 "customer": ln.get("customer"),
@@ -1529,6 +1553,7 @@ def edit_draft_line(
             "unit": unit,
             "bag_weight_jin": bag_weight_jin,
             "unit_price": unit_price,
+            "price_basis": price_basis,
             "amount": amount,
         }
         existing_lines.append(new_item)
@@ -1568,32 +1593,36 @@ def edit_draft_line(
             if bag_weight_jin is not None:
                 target["bag_weight_jin"] = bag_weight_jin
 
-            # 智能协同金额/单价/数量：单独改金额时清旧单价重算；单独改单价时清旧金额重算；单独改数量时若未改金额则保留金额重算单价
-            if amount is not None and unit_price is None:
+            original = cur_draft["lines"][idx]
+            if price_basis is not None:
+                target["price_basis"] = price_basis
+            if amount is not None:
                 target["amount"] = amount
-                target["unit_price"] = None
-                target["price_basis"] = None
-            elif unit_price is not None and amount is None:
+            if unit_price is not None:
                 target["unit_price"] = unit_price
-                target["amount"] = None
-            elif amount is not None and unit_price is not None:
-                target["amount"] = amount
-                target["unit_price"] = unit_price
-            elif qty is not None and amount is None and unit_price is None and cur_draft["kind"] == "sale":
-                # 仅改数量时，用原精确均价（amount/base_qty，回退原单价）重算总金额，更符合“把200斤改成250斤”的直觉
-                meta = orig_meta[idx]
-                if meta["base_qty"] > 0 and meta["amount_cents"] > 0:
-                    target["unit_price"] = (meta["amount_cents"] / 100.0) / meta["base_qty"]
+                if amount is None and not original["problem"]:
                     target["amount"] = None
-                elif meta["unit_price_yuan"] is not None:
-                    target["unit_price"] = meta["unit_price_yuan"]
-                    target["amount"] = None
+            elif amount is None and cur_draft["kind"] == "sale" and any(
+                value is not None for value in (qty, unit, bag_weight_jin, price_basis)
+            ):
+                if not original["problem"]:
+                    if target["unit_price"] is not None:
+                        target["amount"] = None
+                    else:
+                        # 仅有实收金额时按精确比例换算，禁止用显示均价乘回去。
+                        new = normalize_line(target, kind="pickup", catalog=catalog)
+                        if new["base_unit"] != original["base_unit"]:
+                            raise ClarificationNeeded("计量单位已变，请重新报金额")
+                        cents = (Decimal(original["amount_cents"]) * Decimal(str(new["base_qty"]))
+                                 / Decimal(str(original["base_qty"])))
+                        target["amount"] = cents.to_integral_value(rounding=ROUND_HALF_UP) / 100
             existing_lines[idx] = target
             edited_no = line_no
 
     updated = update_draft(
         db_path,
         draft_id,
+        expected_version=cur_draft["version"] if expected_version is None else expected_version,
         lines=existing_lines,
         customer=None,
         doc_no=cur_draft.get("doc_no"),
@@ -1679,6 +1708,10 @@ def save_catalog(new_catalog: dict, path: Optional[Path] = None) -> dict:
 
 def reset_demo_data(db_path: Path) -> dict:
     """清空业务演示表（供反复录制演示前重置测试库，不删表结构或词典）。"""
+    from src import store_data
+
+    if not store_data.is_demo(db_path):
+        raise StallOpError("正式库禁止清空，请在独立演示库操作")
     tables = (
         "stall_stock_ledger",
         "stall_draft_lines",
@@ -1694,6 +1727,10 @@ def reset_demo_data(db_path: Path) -> dict:
     with closing(_open_conn(db_path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            # 持有写锁期间用独立只读连接备份，避免备份后又有写入被删除。
+            if conn.execute("SELECT mode FROM store_environment").fetchall()[0][0] != "demo":
+                raise StallOpError("正式库禁止清空")
+            saved = store_data.backup(Path(db_path))
             existing = {
                 r[0]
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -1706,7 +1743,7 @@ def reset_demo_data(db_path: Path) -> dict:
         except Exception:
             conn.rollback()
             raise
-    return {"ok": True, "deleted": deleted}
+    return {"ok": True, "deleted": deleted, "backup": saved.name}
 
 
 def query_stock_summary(
@@ -1822,6 +1859,7 @@ def draft_shortage_restock(
     draft = create_draft(
         db_path,
         kind="pickup",
+        restock=True,
         lines=lines,
         source=source,
         ttl_seconds=ttl_seconds,
@@ -2241,7 +2279,7 @@ def scan_document_to_draft(
                 '{"raw_text":"当前页逐字原文","doc_type":"handwritten|printed","doc_no":"单号或null","region":"单页统一地区或null","customer":"单客户名或null",'
                 '"lines":[{"region":"该笔地区名或null","customer":"该笔纯客户名或null","variety":"品种名","grade":"大标|中标|小标|null","bag_color":"颜色袋或null",'
                 '"qty":数字,"unit":"斤|公斤|袋|箱","bag_weight_jin":每袋斤数或null,'
-                '"unit_price":单价或null,"amount":金额元或null}]}。'
+                '"unit_price":单价或null,"price_basis":"元/斤|元/公斤|元/袋|元/箱|null","amount":金额元或null}]}。'
             )
             vlm_model = minicpm.MODELS.get("vision_pro", minicpm.MODELS["vision"])
             for attempt in range(2):
@@ -2300,7 +2338,7 @@ def scan_document_to_draft(
                 '{"doc_type":"handwritten|printed","doc_no":"单号或null","region":"单页统一地区或null","customer":"单客户名或null",'
                 '"lines":[{"region":"该笔地区名或null","customer":"该笔纯客户名或null","variety":"品种名","grade":"大标|中标|小标|null","bag_color":"颜色袋或null",'
                 '"qty":数字,"unit":"斤|公斤|袋|箱","bag_weight_jin":每袋斤数或null,'
-                '"unit_price":单价或null,"amount":金额元或null}]}。\n'
+                '"unit_price":单价或null,"price_basis":"元/斤|元/公斤|元/袋|元/箱|null","amount":金额元或null}]}。\n'
                 "【严禁心算改写金额】必须严格按 OCR 原文中的数字输出。只输出 JSON，禁止臆造未出现的数字。OCR 内容：\n" + ocr_text
             )
             msg = None

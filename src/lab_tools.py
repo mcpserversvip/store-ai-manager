@@ -26,6 +26,7 @@ from src import jobs, reservations, stock, store_tools, work_db
 READ_ROUTES = set(store_tools.ROUTES)                 # /tools/pending, /tools/ledger, /tools/inventory
 CAPTURE_ROUTES = {"/tools/request_capture", "/tools/query_job"}
 ORDER_ROUTES = {"/tools/draft_reservation", "/tools/stock_status"}  # J02：只整理草稿与查可售量
+MAX_RESPONSE_CHARS = 3900
 WINDOW_SECONDS = 60                                   # 授权窗口默认时长（秒）
 
 
@@ -77,7 +78,7 @@ class LabHandler(BaseHTTPRequestHandler):
     def _reply(self, status, data):
         try:
             body = json.dumps(data, allow_nan=False, ensure_ascii=False).encode()
-            if len(body.decode()) > 3900:
+            if len(body.decode()) > MAX_RESPONSE_CHARS:
                 raise ValueError("oversize")
         except (ValueError, UnicodeError):
             status = 503

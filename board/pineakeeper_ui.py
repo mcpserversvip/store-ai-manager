@@ -263,41 +263,14 @@ def read_dashboard_metrics(db_path: Path, biz_date: Optional[str] = None) -> dic
             tables = {
                 r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             }
-            stall_cents = 0
-            stall_cnt = 0
-            if "stall_stock_ledger" in tables:
-                s_sale = c.execute(
-                    """SELECT COUNT(*) AS n, COALESCE(SUM(amount_cents), 0) AS cents
-                       FROM stall_stock_ledger
-                       WHERE biz_date=? AND kind='sale'""",
-                    (day,),
-                ).fetchone()
-                stall_cnt = int(s_sale["n"] or 0)
-                stall_cents = int(s_sale["cents"] or 0)
-            legacy_cents = 0
-            legacy_cnt = 0
-            if "ledger" in tables:
-                has_meta = "ledger_meta" in tables
-                out["pending_receipts"] = int(
-                    c.execute(
-                        "SELECT COUNT(*) FROM ledger WHERE date=? AND needs_review=1", (day,)
-                    ).fetchone()[0]
-                )
-                if has_meta:
-                    # 仅叠加非 stall_draft 同步的独立旧表销售单，彻底消除与 stall_stock_ledger 的双源偏差
-                    row = c.execute(
-                        """SELECT COUNT(*) AS n,
-                                  COALESCE(SUM(CASE WHEN m.direction='sale'
-                                       THEN CAST(ROUND(l.amount*100) AS INTEGER) ELSE 0 END), 0) AS cents
-                           FROM ledger l LEFT JOIN ledger_meta m ON m.ledger_id=l.id
-                           WHERE l.date=? AND l.needs_review=0
-                             AND COALESCE(l.source_image, '') NOT LIKE 'stall_draft:%'""",
-                        (day,),
-                    ).fetchone()
-                    legacy_cnt = int(row["n"] or 0)
-                    legacy_cents = int(row["cents"] or 0)
-            out["confirmed_count"] = stall_cnt + legacy_cnt
-            out["confirmed_sales_yuan"] = round((stall_cents + legacy_cents) / 100.0, 2)
+            from src import store_tools
+            if "stall_stock_ledger" in tables or "ledger" in tables:
+                sales = store_tools.sales_metrics(c, day)
+                out["confirmed_count"] = sales["cnt"]
+                out["confirmed_sales_yuan"] = sales["cents"] / 100
+                legacy, drafts = store_tools.pending_counts(c, day)
+                out["pending_stall_drafts"] = drafts
+                out["pending_receipts"] = legacy + drafts
             if "attendance" in tables:
                 out["clocked_in"] = int(
                     c.execute(
@@ -320,11 +293,11 @@ def read_dashboard_metrics(db_path: Path, biz_date: Optional[str] = None) -> dic
                 if row:
                     st_map = {
                         "clear": "空场正常",
-                        "alert": "入口有人告警",
+                        "alert": "防搬动告警" if "六轴防搬动" in row["detail"] else "入口有人告警",
                         "ongoing": "持续在场",
                         "unknown": "无法确认",
                         "suppressed": "营业静默",
-                        "disarmed": "刷脸解除",
+                        "disarmed": "值守解除",
                         "disarm_denied": "刷脸拦截",
                     }
                     ts_short = str(row["ts"])[11:16] if len(str(row["ts"])) >= 16 else str(row["ts"])
@@ -337,18 +310,6 @@ def read_dashboard_metrics(db_path: Path, biz_date: Optional[str] = None) -> dic
                 out["pending_orders"] = int(
                     c.execute("SELECT COUNT(*) FROM reservations WHERE state='draft'").fetchone()[0]
                 )
-            if "stall_drafts" in tables:
-                now_iso = datetime.now(SHANGHAI).isoformat(timespec="seconds")
-                st_pending = int(
-                    c.execute(
-                        "SELECT COUNT(*) FROM stall_drafts WHERE state='pending' AND expires_at>=?",
-                        (now_iso,),
-                    ).fetchone()[0]
-                )
-                out["pending_stall_drafts"] = st_pending
-                out["pending_receipts"] = int(out["pending_receipts"]) + st_pending
-            else:
-                out["pending_stall_drafts"] = 0
             if "stall_stock_ledger" in tables:
                 srows = c.execute(
                     """SELECT variety_name, grade, base_unit, MAX(bag_color) AS bag_color,
@@ -464,7 +425,10 @@ class PineaKeeperState:
         now_fn: Optional[Callable[[], datetime]] = None,
         debounce_sec: float = 0.25,
     ):
+        from src import store_data
+
         self.db_path = Path(db_path)
+        self.demo_mode = store_data.is_demo(self.db_path)
         self.enable_stock = bool(enable_stock)
         if roster is not None:
             self.roster = list(roster)
@@ -477,6 +441,14 @@ class PineaKeeperState:
                 self.roster = load_staff_roster()
         self.audio = audio
         self._clock = clock or time.monotonic
+        from src.patrol_pin import PatrolPin
+        self.patrol_pin = PatrolPin(self.db_path, self._clock)
+        self.pin_stage = ""
+        self.pin_input = ""
+        self._pin_first = ""
+        self._pin_identity = None
+        self.pin_deadline = 0.0
+        self.pin_notice = ""
         self._now_fn = now_fn or (lambda: datetime.now(SHANGHAI))
         self.debounce_sec = float(debounce_sec)
 
@@ -680,6 +652,7 @@ class PineaKeeperState:
                 self.stock_page_offset,
                 self.catalog_page_offset,
                 self.patrol_auto_running,
+                self.pin_stage, len(self.pin_input), self.pin_notice,
                 self.patrol_sim_night,
                 self.patrol_verify_active,
                 self.patrol_last_msg,
@@ -741,7 +714,7 @@ class PineaKeeperState:
             self.set_toast(f"语音联动：{clean}", C_GREEN, duration=3.5)
             self._reload_pending_receipts()
             self.refresh_metrics()
-            if auto_page in self.PAGES:
+            if auto_page in self.PAGES and self.page != "patrol" and not self.pin_stage:
                 self.page = auto_page
                 self.voice_modal_open = False
                 self.receipt_idle_modal_open = False
@@ -826,7 +799,74 @@ class PineaKeeperState:
         if toast:
             self.set_toast(toast, C_AMBER, duration=2.6)
 
-    def disarm_patrol_verified(
+    def _clear_pin(self):
+        self.pin_stage = self.pin_input = self._pin_first = self.pin_notice = ""
+        self._pin_identity = None
+        self.pin_deadline = 0.0
+
+    def expire_pin(self):
+        with self._lock:
+            if self.pin_stage and self._clock() >= self.pin_deadline:
+                self._clear_pin()
+                self.set_toast("口令输入已超时，请重新验证", C_AMBER)
+                return True
+            return False
+
+    def _press_pin(self, key):
+        if self.expire_pin() or key == "取消":
+            self._clear_pin()
+            return {"event": "pin_cancelled"}
+        if key == "删除":
+            self.pin_input = self.pin_input[:-1]
+            return {"event": "pin_input"}
+        self.pin_input += key
+        if len(self.pin_input) < 6:
+            return {"event": "pin_input"}
+        pin, self.pin_input = self.pin_input, ""
+        if self.pin_stage == "setup":
+            self._pin_first = pin
+            self.pin_stage = "repeat"
+            self.pin_notice = ""
+            return {"event": "pin_repeat"}
+        if self.pin_stage == "repeat":
+            if self._pin_first != pin:
+                self._pin_first = ""
+                self.pin_stage = "setup"
+                self.pin_notice = "两次输入不一致，请重新设置"
+                return {"event": "pin_mismatch"}
+            self._clear_pin()
+            try:
+                self.patrol_pin.setup(pin)
+            except (OSError, ValueError, AttributeError):
+                self.set_toast("口令保存失败，未开启值守", C_RED)
+                return {"event": "pin_error"}
+            self.set_toast("口令已保存，请再次点闭店值守", C_GREEN)
+            return {"event": "pin_created"}
+        if self.pin_stage != "verify" or self.page != "patrol" or not self._pin_identity:
+            self._clear_pin()
+            return {"event": "pin_cancelled"}
+        if not self.patrol_pin.check(pin):
+            locked = self._clock() < self.patrol_pin.locked_until
+            self.pin_notice = "暂时锁定，请稍后重新验证" if locked else "口令不正确，值守继续"
+            return {"event": "pin_denied"}
+        sid, confidence, via = self._pin_identity
+        self._clear_pin()
+        return self._finish_disarm(staff_id=sid, confidence=confidence, via=via)
+
+    def disarm_patrol_verified(self, *, staff_id: str, confidence=None, via="voice"):
+        """A face match alone never releases the guard."""
+        with self._lock:
+            if self.page != "patrol" or not self.patrol_pin.configured:
+                return {"ok": False, "reason": "pin_unavailable", "detail": "值守口令不可用"}
+            if not self.pin_stage:
+                self.cancel_patrol_face_verify()
+                self.pin_stage = "verify"
+                self.pin_deadline = self._clock() + 30
+                self._pin_identity = (staff_id, confidence, via)
+            return {"event": "pin_required", "ok": False, "verified": False,
+                    "reason": "pin_required", "detail": "请在设备输入值守口令，值守仍在运行"}
+
+    def _finish_disarm(
         self,
         *,
         staff_id: str,
@@ -862,7 +902,7 @@ class PineaKeeperState:
             cb()
         self.refresh_metrics()
         pct = f" {int(round(confidence * 100))}%" if confidence is not None else ""
-        msg = f"人脸验证通过（{sname}{pct}），已关闭闭店值守"
+        msg = f"值守口令验证通过（{sname}{pct}），已关闭闭店值守"
         self.patrol_last_msg = msg
         self.set_toast(msg, C_GREEN, duration=3.6)
         return {
@@ -945,10 +985,12 @@ class PineaKeeperState:
         sid = str(staff_id or "").strip()
         if not sid:
             return False
-        moment, _ = self.attendance_effective_time()
+        moment, simulated = self.attendance_effective_time()
         day = moment.date().isoformat()
         try:
-            uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
+            from src import store_data
+            path = store_data.demo_for(self.db_path) if simulated and not self.demo_mode else self.db_path
+            uri = Path(path).resolve().as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True, timeout=1)) as c:
                 row = c.execute(
                     "SELECT 1 FROM attendance WHERE date=? AND staff_id=? AND direction=? LIMIT 1",
@@ -986,6 +1028,10 @@ class PineaKeeperState:
 
     def current_buttons(self) -> list[Button]:
         """按当前页面生成 640x480 大热区按钮清单。"""
+        if self.pin_stage:
+            keys = list("123456789") + ["取消", "0", "删除"]
+            return [Button("pin_" + k, k, Rect(48 + (i % 3) * 184, 142 + (i // 3) * 81, 172, 70),
+                           C_SLATE, C_SLATE_HI) for i, k in enumerate(keys)]
         # 顶栏公共按钮（高 54px）
         voice_lbl = {
             "online": "语音:开",
@@ -1185,7 +1231,7 @@ class PineaKeeperState:
                 btns.extend([
                     Button(
                         "pat_confirm_disarm",
-                        "验证解除值守",
+                        "验证后输口令",
                         Rect(428, 118, 198, 134),
                         C_GREEN if matched else C_AMBER,
                         C_GREEN_HI if matched else C_AMBER_HI,
@@ -1227,7 +1273,7 @@ class PineaKeeperState:
                     Button("pat_toggle_sim", sim_lbl, Rect(428, 336, 190, 118),
                            C_AMBER if self.patrol_sim_night else C_SLATE,
                            C_AMBER_HI if self.patrol_sim_night else C_SLATE_HI,
-                           "不改系统时钟", tone="tap"),
+                           "仅演示库可模拟", enabled=self.demo_mode, tone="tap"),
                 ])
         elif self.page == "stock":
             short_n = int(self.metrics.get("shortage_count", 0))
@@ -1497,6 +1543,8 @@ class PineaKeeperState:
             self._last_tap_at = now
             self._last_tap_id = f"phys_key_{kind}"
 
+            if self.pin_stage:
+                return {"event": "pin_required"}
             if kind == "long":
                 # 长按实体键：快速切换前置补光灯档位
                 cb = self.callbacks.get("cycle_fill_light")
@@ -1579,6 +1627,12 @@ class PineaKeeperState:
 
     def _dispatch_button(self, btn: Button, x: int, y: int) -> dict:
         bid = btn.id
+        if self.pin_stage:
+            return self._press_pin(bid[4:]) if bid.startswith("pin_") else {"event": "pin_required"}
+        if bid == "go_patrol" and not self.patrol_pin.configured:
+            self.pin_stage = "setup"
+            self.pin_deadline = self._clock() + 90
+            return {"event": "pin_setup"}
         if bid == "open_voice_modal":
             self.voice_modal_open = True
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
@@ -1642,7 +1696,9 @@ class PineaKeeperState:
         if bid == "go_home":
             prev = self.page
             # 闭店值守已录入员工人脸时，退出值守必须经过端侧人脸验证防误关/防入侵者强退
-            if prev == "patrol" and self.has_any_enrolled_faces():
+            if prev == "patrol" and not self.has_any_enrolled_faces():
+                return self.disarm_patrol_verified(staff_id="店长口令", via="touch")
+            if prev == "patrol":
                 if not self.patrol_verify_active:
                     self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
                     self.start_patrol_face_verify()
@@ -1654,13 +1710,7 @@ class PineaKeeperState:
             self.page = "home"
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
             self.refresh_metrics()
-            if prev == "patrol":
-                self.patrol_auto_running = False
-                self.patrol_verify_active = False
-                cb = self.callbacks.get("on_leave_patrol")
-                if cb:
-                    cb()
-            elif prev == "receipt":
+            if prev == "receipt":
                 cb = self.callbacks.get("on_leave_receipt")
                 if cb:
                     cb()
@@ -1777,6 +1827,9 @@ class PineaKeeperState:
                 if cb:
                     cb()
             elif target == "receipt":
+                renew = self.callbacks.get("renew_capture")
+                if renew:
+                    renew()
                 self._reload_pending_receipts()
                 self.receipt_preview_mode = False
                 self.receipt_idle_modal_open = False
@@ -1887,6 +1940,7 @@ class PineaKeeperState:
 
         if bid == "att_toggle_sim":
             order = ("real", "sim_in", "sim_out")
+            self.attendance_last_punched_id = None
             self.attendance_sim_mode = order[(order.index(self.attendance_sim_mode) + 1) % len(order)]
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
             lbl = {"real": "已切回真实时刻", "sim_in": "已切至模拟签到窗 05:15", "sim_out": "已切至模拟签退窗 17:00"}[self.attendance_sim_mode]
@@ -1980,6 +2034,9 @@ class PineaKeeperState:
             return {"event": "pat_clone_voice_noop"}
 
         if bid == "pat_toggle_sim":
+            if not self.demo_mode:
+                self.set_toast("请在独立演示库中模拟巡检", C_AMBER, duration=2.5)
+                return {"event": "simulation_denied"}
             self.patrol_sim_night = not self.patrol_sim_night
             self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
             self.set_toast("模拟闭店已开启（不改系统时钟）" if self.patrol_sim_night else "已恢复真实闭店时段", C_AMBER, duration=2.0)
@@ -1996,7 +2053,9 @@ class PineaKeeperState:
             return {"event": "patrol_once_noop"}
 
         if bid == "pat_toggle_auto":
-            if self.patrol_auto_running and self.has_any_enrolled_faces():
+            if self.patrol_auto_running and not self.has_any_enrolled_faces():
+                return self.disarm_patrol_verified(staff_id="店长口令", via="touch")
+            if self.patrol_auto_running:
                 self._emit_feedback(x, y, btn=btn, ok=True, tone="tap")
                 self.start_patrol_face_verify(msg="关闭定时闭店值守需验证员工人脸，请正对镜头")
                 self.set_toast("停止闭店值守需员工人脸验证，请正对镜头", C_AMBER, duration=3.0)
@@ -2076,6 +2135,8 @@ class PineaKeeperState:
             self.attendance_sim_mode = sim_mode
         staff = self.active_staff()
         moment, is_sim = self.attendance_effective_time()
+        from src import store_data
+        punch_db = store_data.demo_for(self.db_path) if is_sim and not self.demo_mode else self.db_path
         with self._lock:
             faces = list(self.attendance_faces)
             enrolled = set(self.enrolled_staff_ids)
@@ -2089,7 +2150,7 @@ class PineaKeeperState:
         action_zh = "签到" if direction == "in" else "签退"
         if verdict["mode"] == "face_id" and not verdict["allowed"] and verdict["reason"] in ("face_unregistered", "face_mismatch"):
             res = face_id.record_face_rejection(
-                self.db_path,
+                punch_db,
                 staff_id=staff["id"],
                 direction=direction,
                 reason=str(verdict["reason"]),
@@ -2114,10 +2175,10 @@ class PineaKeeperState:
         present = bool(verdict["allowed"])
         face_conf = verdict.get("confidence")
         cb = self.callbacks.get("attendance_punch")
-        if cb:
+        if cb and not is_sim:
             res = cb(staff["id"], direction=direction, present=present, moment=moment, is_sim=is_sim)
         else:
-            with receipt_flow.use_db(self.db_path):
+            with receipt_flow.use_db(punch_db):
                 res = attendance.punch(
                     staff["id"],
                     present=present,
@@ -2238,11 +2299,12 @@ class PineaKeeperState:
                     draft["draft_id"],
                     version=draft["version"],
                     confirmed_by="touch",
-                    allow_duplicates=True,
+                    allow_duplicates=bool(draft.get("has_duplicates")),
                     now_fn=self._now_fn,
                 )
             except chestnut_ops.StallOpError as exc:
                 self._emit_feedback(x, y, btn=btn, ok=False, tone="error")
+                self._reload_pending_receipts()
                 msg = f"整单确认被拒：{exc}"
                 self.receipt_last_msg = msg
                 self.set_toast(msg, C_RED, duration=3.8)
@@ -2307,6 +2369,7 @@ class PineaKeeperState:
             updated = chestnut_ops.edit_draft_line(
                 self.db_path,
                 draft["draft_id"],
+                expected_version=draft["version"],
                 action="remove_duplicates",
                 now_fn=self._now_fn,
             )

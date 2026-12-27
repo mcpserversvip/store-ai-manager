@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import Mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -25,6 +26,27 @@ class WakeWordTests(unittest.TestCase):
 
     def tearDown(self):
         self.td.cleanup()
+
+    def test_empty_audio_recovers_without_treating_silence_as_failure(self):
+        stop, listen = threading.Event(), threading.Event()
+        listen.set()
+        rec, app = Mock(), Mock()
+        app.need_exit.return_value = True
+        rec.record.side_effect = [b"", bytes(3200)]
+        frame = wake_word._read_wake_frame(rec, app, stop, listen, Mock())
+        self.assertEqual(frame, bytes(3200))
+        app.set_exit_flag.assert_called_once_with(False)
+
+    def test_empty_audio_timeout_and_pause(self):
+        stop, listen = threading.Event(), threading.Event()
+        listen.set()
+        rec, app = Mock(), Mock()
+        rec.record.return_value = b""
+        with self.assertRaises(TimeoutError):
+            wake_word._read_wake_frame(rec, app, stop, listen, Mock(), clock=Mock(side_effect=[0, 2]))
+        rec.record.side_effect = lambda ms: listen.clear()
+        self.assertIsNone(wake_word._read_wake_frame(rec, app, stop, listen, Mock()))
+        app.set_exit_flag.assert_not_called()
 
     def test_chinese_to_pinyin_builtin_and_melotts_lexicon(self):
         # 1. 内置常用字兜底转换（离线开发机零依赖可用）
@@ -237,7 +259,7 @@ class WakeWordTests(unittest.TestCase):
             self.assertEqual(ctrl2.pause(), "paused")
             self.assertFalse(ctrl2.is_active())
             # 热恢复：同一个 PID 瞬间恢复并触发唤醒！
-            self.assertEqual(ctrl2.start(wake_word.DEFAULT_CONFIG), "listening")
+            self.assertEqual(ctrl2.start(wake_word.DEFAULT_CONFIG), "loading")
             self.assertEqual(ctrl2._proc.pid, pid1)
             for _ in range(30):
                 if woke2:

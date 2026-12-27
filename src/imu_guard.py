@@ -292,7 +292,8 @@ def record_tamper_event(db_path: Path, detail: str, *, now: Optional[datetime] =
     """将六轴防搬动告警落库到 alerts 与 patrol_checks（网页端只读巡检日志立即可见）。"""
     moment = now or datetime.now(SHANGHAI)
     ts_str = moment.isoformat(timespec="seconds")
-    night_str = moment.date().isoformat()
+    from src.modules.patrol import night_key
+    night_str = night_key(moment)
     with closing(sqlite3.connect(Path(db_path), timeout=10)) as conn:
         conn.execute(
             """CREATE TABLE IF NOT EXISTS alerts(

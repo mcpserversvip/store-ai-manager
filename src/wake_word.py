@@ -809,8 +809,8 @@ class WakeWordController:
                 return "off"
             # 热恢复：常驻进程已加载好模型且词表未变，发 RESUME 在 50ms 内瞬切监听（无需再等 10s 重载！）
             if self._proc is not None and self._proc.poll() is None and self._cfg_sig == sig:
-                if self.state == "listening":
-                    return "listening"
+                if self.state in ("listening", "loading"):
+                    return self.state
                 if self.state == "paused" and self._proc.stdin is not None:
                     if self._gain_setter is not None:
                         try:
@@ -819,11 +819,11 @@ class WakeWordController:
                             pass
                     try:
                         self._paused_ev.clear()
+                        self._set_state("loading")
                         self._proc.stdin.write("RESUME\n")
                         self._proc.stdin.flush()
-                        self._set_state("listening")
-                        return "listening"
-                    except OSError:
+                        return "loading"
+                    except (OSError, ValueError):
                         pass
 
         # 词表变更或尚无常驻进程：先停旧进程再冷启动一次
@@ -909,7 +909,9 @@ class WakeWordController:
                 except ValueError:
                     continue
                 ev_type = evt.get("event")
-                if ev_type in ("ready", "resumed"):
+                if ev_type == "loading":
+                    self._set_state("loading")
+                elif ev_type in ("ready", "resumed"):
                     self._paused_ev.clear()
                     self._set_state("listening")
                 elif ev_type == "paused":
@@ -948,6 +950,12 @@ class WakeWordController:
                     proc.wait(timeout=1.0)
                 except Exception:
                     pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
             with self._lock:
                 if self._proc is proc:
                     self._proc = None
@@ -966,7 +974,7 @@ class WakeWordController:
                 if proc.stdin is not None:
                     proc.stdin.write("QUIT\n")
                     proc.stdin.flush()
-            except OSError:
+            except (OSError, ValueError):
                 pass
             try:
                 proc.send_signal(signal.SIGTERM)
@@ -1084,6 +1092,24 @@ def _append_rotating_log(log_path: Path, msg: str, *, max_bytes: int = 131072, k
         pass
 
 
+def _read_wake_frame(rec, app, stop_ev, listen_ev, log, *, clock=time.monotonic):
+    """Only the parent controls this worker's lifetime. Silence still returns PCM."""
+    deadline = clock() + 2.0
+    while listen_ev.is_set() and not stop_ev.is_set():
+        raw = rec.record(100)
+        if stop_ev.is_set() or not listen_ev.is_set():
+            return None
+        if raw and len(raw) >= 64:
+            return raw
+        if clock() >= deadline:
+            raise TimeoutError("no microphone frames for 2s")
+        if app.need_exit():
+            log("empty PCM with Maix exit flag; clearing worker flag")
+            app.set_exit_flag(False)
+        stop_ev.wait(0.02)
+    return None
+
+
 def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: str = "plughw:0,0") -> int:
     """首选引擎：sherpa-onnx 3.3M 中文 Zipformer KWS + maix.audio.Recorder(16kHz mono) 纯正音频流 + 50ms 热常驻。
 
@@ -1098,7 +1124,12 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
 
     import numpy as np
     import sherpa_onnx
-    from maix import audio as maix_audio
+    from maix import app as maix_app, audio as maix_audio
+    from maix.peripheral import key
+
+    # The main application owns the shutter button. MaixPy's default OK listener
+    # can leave Recorder.record() returning empty buffers after a key press.
+    key.rm_default_listener()
 
     log_path = Path("/tmp/wake_worker.log")
 
@@ -1154,9 +1185,8 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
                     _wlog("CMD PAUSE -> maix.audio.Recorder released")
                     print(json.dumps({"event": "paused"}, ensure_ascii=False), flush=True)
                 elif cmd == "RESUME":
-                    _wlog("CMD RESUME -> listening")
+                    _wlog("CMD RESUME -> awaiting PCM")
                     listen_ev.set()
-                    print(json.dumps({"event": "resumed"}, ensure_ascii=False), flush=True)
                 elif cmd == "QUIT":
                     stop_ev.set()
                     listen_ev.clear()
@@ -1169,7 +1199,9 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
 
     threading.Thread(target=_stdin_loop, name="wake-stdin", daemon=True).start()
 
-    kw_tmp = Path(tempfile.mkstemp(prefix="sherpa_kw_", suffix=".txt")[1])
+    fd, kw_name = tempfile.mkstemp(prefix="sherpa_kw_", suffix=".txt")
+    os.close(fd)
+    kw_tmp = Path(kw_name)
     try:
         kw_tmp.write_text("\n".join(kw_lines) + "\n", encoding="utf-8")
         t_ld = time.monotonic()
@@ -1189,10 +1221,7 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
         stream = spotter.create_stream()
         use_ndarray_feed = [True]
         _wlog(f"loaded sherpa-onnx in {time.monotonic()-t_ld:.2f}s lines={len(kw_lines)} (maix.audio hot-resident, 1-thread)")
-        print(
-            json.dumps({"event": "ready", "engine": "sherpa-onnx", "count": len(kw_lines)}, ensure_ascii=False),
-            flush=True,
-        )
+        initial = True
 
         while not stop_ev.is_set():
             if not listen_ev.is_set():
@@ -1207,6 +1236,7 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
                 rec = maix_audio.Recorder(sample_rate=16000, channel=1, block=True)
                 rec.volume(85)
                 spotter.reset_stream(stream)
+                first_frame = True
 
                 pre_roll: collections.deque[np.ndarray] = collections.deque(maxlen=6)
                 active_tail = 0
@@ -1234,10 +1264,14 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
                     return None
 
                 while not stop_ev.is_set() and listen_ev.is_set():
-                    raw = rec.record(100)
-                    if not raw or len(raw) < 64:
-                        time.sleep(0.02)
-                        continue
+                    raw = _read_wake_frame(rec, maix_app, stop_ev, listen_ev, _wlog)
+                    if raw is None:
+                        break
+                    if first_frame:
+                        _wlog(f"listening PCM bytes={len(raw)}")
+                        print(json.dumps({"event": "ready" if initial else "resumed",
+                                          "engine": "sherpa-onnx", "count": len(kw_lines)}), flush=True)
+                        initial = first_frame = False
                     usable = len(raw) - (len(raw) % 2)
                     samples = np.frombuffer(raw[:usable], dtype=np.int16).astype(np.float32) * (1.0 / 32768.0)
                     rms = float(np.sqrt(np.mean(samples * samples))) + 1e-6
@@ -1310,7 +1344,8 @@ def _run_sherpa_worker(kws: list[dict], files: dict[str, str], *, mic_device: st
                         break
             except Exception as exc:
                 _wlog(f"recorder loop err: {exc}")
-                time.sleep(0.3)
+                print(json.dumps({"event": "loading"}), flush=True)
+                stop_ev.wait(0.3)
             finally:
                 if rec is not None:
                     del rec

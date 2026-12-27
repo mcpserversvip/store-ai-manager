@@ -204,6 +204,11 @@ def load_config(db_path: Path) -> dict:
                 return cfg
         except (OSError, ValueError):
             pass
+    from src import store_data
+    if store_data.is_demo(db_path):
+        # 演示库必须单独配置通知，不沿用正式环境。
+        cfg["enabled"] = False
+        return cfg
     # 未建配置文件时，允许沿用环境变量（方便 CLI / 开发机测试）
     env_url = os.environ.get("FEISHU_WEBHOOK", "").strip()
     if env_url:
@@ -641,7 +646,7 @@ def push_shortage_alert(
 
 def push_shortage_alert_async(db_path: Path, shortages: list[dict], *, draft_summary: str = "") -> None:
     """后台异步推欠库橙卡，异常静默记录不阻断正常卖货。"""
-    if not shortages or not is_enabled(db_path, "notify_shortage"):
+    if not shortages:
         return
 
     def _job() -> None:
@@ -650,7 +655,12 @@ def push_shortage_alert_async(db_path: Path, shortages: list[dict], *, draft_sum
         except Exception:
             pass
 
-    threading.Thread(target=_job, name="pineakeeper-feishu-shortage", daemon=True).start()
+    try:
+        if is_enabled(db_path, "notify_shortage"):
+            threading.Thread(target=_job, name="pineakeeper-feishu-shortage", daemon=True).start()
+    except (OSError, RuntimeError, ValueError):
+        # Local sale is committed even if the notifier cannot be started.
+        return
 
 
 def build_daily_report_fields(
@@ -663,17 +673,14 @@ def build_daily_report_fields(
     day = biz_date or now_fn().date().isoformat()
     cat = chestnut_ops.load_catalog()
     stock = chestnut_ops.query_stock_summary(db_path, biz_date=day, catalog=cat)
-    pending = chestnut_ops.list_pending_drafts(db_path, now_fn=now_fn)
 
     with closing(sqlite3.connect(Path(db_path), timeout=10)) as conn:
         conn.row_factory = sqlite3.Row
         chestnut_ops.ensure_schema(conn)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        sales_row = conn.execute(
-            "SELECT COALESCE(SUM(amount_cents),0) AS cents, COUNT(DISTINCT draft_id) AS cnt "
-            "FROM stall_stock_ledger WHERE kind='sale' AND biz_date=?",
-            (day,),
-        ).fetchone()
+        from src import store_tools
+        sales_row = store_tools.sales_metrics(conn, day)
+        pending_count = sum(store_tools.pending_counts(conn, day, now_fn()))
         pickup_row = conn.execute(
             "SELECT COALESCE(SUM(delta_base_qty),0) AS qty "
             "FROM stall_stock_ledger WHERE kind='pickup' AND biz_date=? AND base_unit='斤'",
@@ -715,7 +722,7 @@ def build_daily_report_fields(
 
     stock_lines = []
     shortage_lines = []
-    for it in stock["items"][:8]:
+    for it in stock["items"]:
         g = f"({it['grade']})" if it.get("grade") else ""
         c = f"[{it['bag_color']}]" if it.get("bag_color") else ""
         if it["shortage_warning"]:
@@ -723,16 +730,22 @@ def build_daily_report_fields(
         else:
             stock_lines.append(f"{it['variety_name']}{g}{c} 剩 {it['balance']:g}{it['base_unit']}")
 
+    def preview(items, fallback):
+        if not items:
+            return fallback
+        suffix = f"（另有 {len(items)-8} 项，共 {len(items)} 项）" if len(items) > 8 else ""
+        return "；".join(items[:8]) + suffix
+
     fields = {
         "营业日期": day,
-        "已确认销售": f"¥{sales_yuan:,.2f}（共 {sale_orders} 笔，不含待核草稿）",
+        "已确认销售": f"¥{sales_yuan:,.2f}（共 {sale_orders} 条明细，不含待核草稿）",
         "库房取货 / 售出": f"取货 {pickup_jin:g} 斤 · 售出 {sold_jin:g} 斤",
-        "门店现货结存": "；".join(stock_lines) if stock_lines else "暂无正结存品种",
-        "2A 欠库提醒": "；".join(shortage_lines) if shortage_lines else "无欠库",
-        "待核草稿": f"{len(pending)} 笔待确认",
+        "门店现货结存": preview(stock_lines, "暂无正结存品种"),
+        "2A 欠库提醒": preview(shortage_lines, "无欠库"),
+        "待核草稿": f"{pending_count} 笔待确认",
         "考勤与值守": f"签到 {clocked_in} 人 / 签退 {clocked_out} 人 · 闭店告警 {patrol_alerts} 次",
     }
-    short_summary = f"{day} 日报已推飞书：已确认销售 ¥{sales_yuan:.2f}（{sale_orders} 笔），取货 {pickup_jin:g} 斤，售出 {sold_jin:g} 斤"
+    short_summary = f"{day} 日报已推飞书：已确认销售 ¥{sales_yuan:.2f}（{sale_orders} 条明细），取货 {pickup_jin:g} 斤，售出 {sold_jin:g} 斤"
     return day, fields, short_summary
 
 

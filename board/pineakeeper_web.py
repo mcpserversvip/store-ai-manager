@@ -367,7 +367,8 @@ class WebAuthManager:
         with self._lock:
             now = self._clock()
             self.pin = f"{secrets.randbelow(1_000_000):06d}"
-            self.qr_token = secrets.token_hex(8)
+            self.qr_token = secrets.token_hex(16)
+            self._qr_used = False
             self._sessions.clear()
             self._fail_count = 0
             self._locked_until = 0.0
@@ -375,6 +376,10 @@ class WebAuthManager:
             self._pin_used = False
             self._pin_used_at = 0.0
             return self.pin, self.qr_token
+
+    def qr_active(self):
+        with self._lock:
+            return not self._qr_used and self._clock() - self._pin_created_at < self.PIN_TTL_SECONDS
 
     def pin_status(self) -> dict[str, Any]:
         """返回当前 6 位口令的一次性状态与 3 分钟倒计时剩余秒数。"""
@@ -445,7 +450,9 @@ class WebAuthManager:
         now = self._clock()
         with self._lock:
             self._prune_expired_sessions_locked(now)
-            if tok and secrets.compare_digest(tok, self.qr_token):
+            if (tok and not self._qr_used and now - self._pin_created_at < self.PIN_TTL_SECONDS
+                    and secrets.compare_digest(tok, self.qr_token)):
+                self._qr_used = True
                 sid = secrets.token_urlsafe(24)
                 self._sessions[sid] = now
                 return sid
@@ -478,7 +485,7 @@ def _open_ro_conn(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def query_ledger_rows(
+def _ledger_batches(
     db_path: Path,
     *,
     biz_date: Optional[str] = None,
@@ -489,8 +496,10 @@ def query_ledger_rows(
     grade: Optional[str] = None,
     region: Optional[str] = None,
     q: Optional[str] = None,
-    limit: int = 300,
-) -> list[dict]:
+    limit: Optional[int] = 300,
+    offset: int = 0,
+    totals: Optional[dict] = None,
+):
     sql = """
         SELECT move_id, draft_id, line_no, biz_date, kind, variety_name, grade,
                bag_color, delta_base_qty, base_unit, pack_desc, amount_cents,
@@ -534,19 +543,31 @@ def query_ledger_rows(
         like = f"%{q.strip()}%"
         sql += " AND (variety_name LIKE ? OR COALESCE(customer,'') LIKE ? OR COALESCE(region,'') LIKE ? OR COALESCE(grade,'') LIKE ? OR COALESCE(bag_color,'') LIKE ? OR COALESCE(weather_summary,'') LIKE ?)"
         params.extend([like, like, like, like, like, like])
-    sql += " ORDER BY biz_date DESC, move_id DESC LIMIT ?"
-    params.append(int(limit))
     with closing(_open_ro_conn(db_path)) as conn:
-        rows = conn.execute(sql, params).fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        d["amount_yuan"] = round(int(d["amount_cents"] or 0) / 100.0, 2)
-        out.append(d)
-    return out
+        conn.execute("BEGIN")
+        if totals is not None:
+            row = conn.execute(f"""SELECT COUNT(*), COALESCE(SUM(
+                CASE WHEN kind='sale' THEN amount_cents ELSE 0 END),0) FROM ({sql})""", params).fetchone()
+            totals.update(count=row[0], sales_cents=row[1])
+        sql += " ORDER BY biz_date DESC, move_id DESC"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([int(limit), int(offset)])
+        cursor = conn.execute(sql, params)
+        while True:
+            batch = [dict(r) for r in cursor.fetchmany(300)]
+            if not batch:
+                return
+            for d in batch:
+                d["amount_yuan"] = d["amount_cents"] / 100
+            yield batch
 
 
-def build_ledger_csv(rows: list[dict]) -> bytes:
+def query_ledger_rows(db_path: Path, **filters) -> list[dict]:
+    return [row for batch in _ledger_batches(db_path, **filters) for row in batch]
+
+
+def build_ledger_csv(rows: list[dict], *, header=True) -> bytes:
     """导出带 UTF-8 BOM 的 Excel 友好对账单 CSV。"""
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -554,6 +575,9 @@ def build_ledger_csv(rows: list[dict]) -> bytes:
         "日期", "记录时间", "类型", "地区", "客户", "板栗品种", "规格", "口袋颜色",
         "包装与换算", "库存变动", "基准单位", "金额(元)", "确认方式", "当时天气", "草稿编号",
     ])
+    if not header:
+        buf.seek(0)
+        buf.truncate()
     confirm_map = {
         "voice_2step": "语音二次确认",
         "touch": "设备触屏确认",
@@ -578,7 +602,7 @@ def build_ledger_csv(rows: list[dict]) -> bytes:
             r.get("weather_summary") or "",
             f"#{r.get('draft_id', '')}",
         ])
-    return ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return (("\ufeff" if header else "") + buf.getvalue()).encode("utf-8")
 
 
 def query_readonly_logs(db_path: Path, *, biz_date: Optional[str] = None) -> dict:
@@ -665,17 +689,15 @@ def query_overview(
     day = biz_date or datetime.now(SHANGHAI).date().isoformat()
     cat = chestnut_ops.load_catalog(catalog_path)
     stock = chestnut_ops.query_stock_summary(db_path, biz_date=day, catalog=cat)
-    pending = chestnut_ops.list_pending_drafts(db_path)
 
     with closing(_open_ro_conn(db_path)) as conn:
         tables = {
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        sales_row = conn.execute(
-            "SELECT COALESCE(SUM(amount_cents),0) AS cents, COUNT(DISTINCT draft_id) AS cnt FROM stall_stock_ledger WHERE kind='sale' AND biz_date=?",
-            (day,),
-        ).fetchone()
+        from src import store_tools
+        sales_row = store_tools.sales_metrics(conn, day)
+        pending_count = sum(store_tools.pending_counts(conn, day))
         pickup_row = conn.execute(
             "SELECT COALESCE(SUM(delta_base_qty),0) AS qty FROM stall_stock_ledger WHERE kind='pickup' AND biz_date=? AND base_unit='斤'",
             (day,),
@@ -710,7 +732,7 @@ def query_overview(
         "confirmed_sale_orders": int(sales_row["cnt"] or 0),
         "today_pickup_jin": round(float(pickup_row["qty"] or 0.0), 3),
         "today_sold_jin": round(float(sold_row["qty"] or 0.0), 3),
-        "pending_count": len(pending),
+        "pending_count": pending_count,
         "clocked_in": clocked_in,
         "last_patrol": last_patrol,
         "shortage_count": stock["shortage_count"],
@@ -1003,6 +1025,8 @@ _APP_HTML = r"""<!doctype html>
         </select>
         <input id="ledger-q" type="search" placeholder="搜地区/客户/品种/袋色/天气">
         <button type="button" class="btn-sm" id="ledger-reset-filter-btn">重置筛选</button>
+        <button type="button" id="ledger-prev" class="btn-sm" disabled>上一页</button>
+        <button type="button" id="ledger-next" class="btn-sm" disabled>下一页</button>
         <span id="ledger-summary-pill" class="pill pill-brand" style="margin-left:auto;">共 0 条</span>
       </div>
       <div tabindex="0" role="region" aria-labelledby="ledger-cap" class="table-wrapper">
@@ -1040,6 +1064,7 @@ _APP_HTML = r"""<!doctype html>
           <div class="field"><label for="m-unit">计量单位</label><select id="m-unit"><option value="袋">袋（需选每袋斤数）</option><option value="斤">斤</option><option value="公斤">公斤</option><option value="箱">箱</option></select></div>
           <div class="field" id="m-bw-wrap"><label for="m-bw">每袋斤数</label><input id="m-bw" type="number" step="any" min="1" value="50" placeholder="30 / 50 / 100"></div>
           <div class="field" id="m-price-wrap"><label for="m-price">单价元（选填）</label><input id="m-price" type="number" step="any" min="0" placeholder="自动反推"></div>
+          <div class="field"><label for="m-basis">计价单位</label><select id="m-basis"><option value="">未指定</option><option>元/斤</option><option>元/公斤</option><option>元/袋</option><option>元/箱</option></select></div>
           <div class="field" id="m-amount-wrap"><label for="m-amount">总金额元</label><input id="m-amount" type="number" step="any" min="0" placeholder="如：900"></div>
         </div>
         <div class="draft-actions" style="margin-top:14px;">
@@ -1276,12 +1301,12 @@ _APP_HTML = r"""<!doctype html>
         </div>
       </form>
     </div>
-    <div class="card" style="border-color:#FECACA;">
+    <div class="card" id="demo-reset-card" style="border-color:#FECACA;">
       <div class="card-head">
         <h2 style="color:var(--rose);">演示数据重置（危险操作）</h2>
         <button type="button" class="btn-danger" id="open-reset-btn">清空演示数据</button>
       </div>
-      <p style="font-size:13px;color:var(--sub);">清空全部销售/取货流水、待核草稿、考勤与闭店巡检记录（保留板栗品种预设词典），方便重新录制演示视频。点击后需二次输入确认口令，防止误删。</p>
+      <p style="font-size:13px;color:var(--sub);">清空全部销售/取货流水、待核草稿、考勤与闭店巡检记录（保留板栗品种预设词典），方便重新录制演示视频。点击后需二次输入确认文字，清空前自动备份演示库。</p>
     </div>
   </section>
 </main>
@@ -1291,6 +1316,7 @@ _APP_HTML = r"""<!doctype html>
   <h1 id="edit-dlg-title">编辑待核草稿</h1>
   <form id="edit-draft-form">
     <input type="hidden" id="ed-id">
+    <div class="field"><label for="ed-index">选择要修改的明细</label><select id="ed-index"></select></div>
     <div class="grid-form">
       <div class="field"><label for="ed-region">地区（选填）</label><input id="ed-region" list="lg-region-dl" placeholder="如：内江 / 唐山"></div>
       <div class="field"><label for="ed-customer">客户</label><input id="ed-customer"></div>
@@ -1300,7 +1326,8 @@ _APP_HTML = r"""<!doctype html>
       <div class="field"><label for="ed-unit">单位</label><select id="ed-unit"><option value="袋">袋</option><option value="斤">斤</option><option value="公斤">公斤</option><option value="箱">箱</option></select></div>
       <div class="field"><label for="ed-bw">每袋斤数</label><input id="ed-bw" type="number" step="any" min="0"></div>
       <div class="field"><label for="ed-price">单价(元)</label><input id="ed-price" type="number" step="any" min="0"></div>
-      <div class="field"><label for="ed-amount">金额(元)</label><input id="ed-amount" type="number" step="any" min="0"></div>
+      <div class="field"><label for="ed-basis">计价单位</label><select id="ed-basis"><option value="">未指定</option><option>元/斤</option><option>元/公斤</option><option>元/袋</option><option>元/箱</option></select></div>
+          <div class="field"><label for="ed-amount">金额(元)</label><input id="ed-amount" type="number" step="any" min="0"></div>
     </div>
     <div class="dlg-actions">
       <button type="button" id="ed-cancel">取消</button>
@@ -1538,7 +1565,7 @@ function updateExportLinks(){
 async function loadOverview(){
   const d = await api('/api/overview?date=' + encodeURIComponent(dateEl.value));
   document.getElementById('kpi-sales').textContent = '¥' + Number(d.confirmed_sales_yuan).toFixed(2);
-  document.getElementById('kpi-sales-sub').textContent = `已确认 ${d.confirmed_sale_orders} 笔销售`;
+  document.getElementById('kpi-sales-sub').textContent = `已确认 ${d.confirmed_sale_orders} 条销售明细`;
   const sc = document.getElementById('kpi-stock-card');
   sc.classList.toggle('danger', d.shortage_count > 0);
   document.getElementById('kpi-shortage').textContent = d.shortage_count > 0 ? `欠库 ${d.shortage_count} 项` : `${d.stock_items.length} 项在库`;
@@ -1606,10 +1633,20 @@ async function loadOverview(){
   }));
 }
 
-async function loadLedger(){
+let ledgerPage = 1, ledgerRequest = 0;
+document.getElementById('ledger-prev').onclick = () => loadLedger(ledgerPage - 1);
+document.getElementById('ledger-next').onclick = () => loadLedger(ledgerPage + 1);
+async function loadLedger(page = 1){
+  if (!Number.isInteger(page)) page = 1;
+  const request = ++ledgerRequest;
   updateExportLinks();
-  const qs = buildLedgerQuery();
-  const res = await api('/api/ledger' + (qs ? ('?' + qs) : ''));
+  const qs = new URLSearchParams(buildLedgerQuery());
+  qs.set('page',page);
+  const res = await api('/api/ledger?' + qs);
+  if (ledgerRequest !== request) return;
+  ledgerPage = res.page;
+  document.getElementById('ledger-prev').disabled = ledgerPage <= 1;
+  document.getElementById('ledger-next').disabled = ledgerPage * 300 >= res.totals.count;
   state.ledgerRows = res.rows || [];
 
   // 动态同步地区下拉列表与自动补全
@@ -1634,9 +1671,8 @@ async function loadLedger(){
   if (prevV && vSet.has(prevV)) vSel.value = prevV;
   if (vDl) vDl.innerHTML = vArr.map(v => `<option value="${esc(v)}"></option>`).join('');
 
-  const saleSum = state.ledgerRows.filter(r => r.kind === 'sale').reduce((a, r) => a + Number(r.amount_yuan || 0), 0);
   const pill = document.getElementById('ledger-summary-pill');
-  if (pill) pill.textContent = `共 ${state.ledgerRows.length} 条 · 销售 ¥${saleSum.toFixed(2)}`;
+  pill.textContent = '第 ' + ledgerPage + ' 页 · 共 ' + res.totals.count + ' 条 · 销售 ¥' + (res.totals.sales_cents/100).toFixed(2);
 
   const tb = document.getElementById('ledger-tbody');
   if (!state.ledgerRows.length){
@@ -1713,7 +1749,7 @@ async function loadDrafts(){
     }).join('');
     const partyHead = [dr.region, dr.customer].filter(Boolean).join(' · ');
     const dupHeadPill = hasDup ? ` <span class="pill pill-rose">疑似今日重复 ×${dupNos.length}</span>` : '';
-    const dedupBtn = canDedup ? `<button type="button" class="btn-primary btn-sm act-dedup" data-id="${dr.draft_id}">一键删重复条(${dupNos.length})</button>` : '';
+    const dedupBtn = canDedup ? `<button type="button" class="btn-primary btn-sm act-dedup" data-ver="${dr.version}" data-id="${dr.draft_id}">一键删重复条(${dupNos.length})</button>` : '';
     return `<div class="draft-card" style="${hasDup ? 'border-color:#FCA5A5;' : ''}">
       <div class="draft-head">
         <strong>#${dr.draft_id} · ${dr.kind==='pickup'?'库房取货草稿':'销售待核草稿'}${partyHead?'（'+esc(partyHead)+'）':''}${dupHeadPill}</strong>
@@ -1734,11 +1770,11 @@ async function loadDrafts(){
       const r = await api(`/api/drafts/${b.dataset.id}/confirm`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({version:Number(b.dataset.ver), allow_duplicates: b.dataset.dup === '1'})});
       toast(r.shortages && r.shortages.length ? '已确认入账（含 2A 欠库提醒）' : '已确认入账并同步设备');
       loadDrafts(); loadOverview();
-    }catch(e){ toast(e.message); }
+    }catch(e){ toast(e.message); loadDrafts(); }
   }));
   box.querySelectorAll('.act-dedup').forEach(b => b.addEventListener('click', async () => {
     try{
-      const r = await api(`/api/drafts/${b.dataset.id}/remove-duplicates`, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+      const r = await api(`/api/drafts/${b.dataset.id}/remove-duplicates`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({version:Number(b.dataset.ver)})});
       toast(`已一键剔除 ${r.removed_dup_count || 0} 条重复项，保留 ${(r.draft && r.draft.lines || []).length} 条新账`);
       loadDrafts(); loadOverview();
     }catch(e){ toast(e.message); }
@@ -1752,19 +1788,24 @@ async function loadDrafts(){
   box.querySelectorAll('.act-edit').forEach(b => b.addEventListener('click', () => {
     const dr = state.drafts.find(x => x.draft_id === Number(b.dataset.id));
     if (!dr || !dr.lines.length) return;
-    const ln = dr.lines[0];
-    document.getElementById('ed-id').value = dr.draft_id;
-    document.getElementById('ed-region').value = ln.region || dr.region || '';
-    document.getElementById('ed-customer').value = ln.customer || dr.customer || '';
-    document.getElementById('ed-variety').value = ln.variety_name || '';
-    document.getElementById('ed-grade').value = ln.grade || '';
-    document.getElementById('ed-qty').value = ln.pack_qty || ln.base_qty;
-    document.getElementById('ed-unit').value = ln.pack_unit || ln.base_unit;
-    document.getElementById('ed-bw').value = ln.bag_weight_jin || '';
-    const priceEl = document.getElementById('ed-price');
-    priceEl.value = ln.unit_price_yuan || '';
-    priceEl.dataset.orig = priceEl.value;
-    document.getElementById('ed-amount').value = ln.amount_cents ? (ln.amount_cents/100) : '';
+    const id = document.getElementById('ed-id');
+    id.value = dr.draft_id;
+    id.dataset.version = dr.version;
+    const selector = document.getElementById('ed-index');
+    selector.replaceChildren(...dr.lines.map(ln => new Option(
+      '#' + ln.line_no + ' ' + (ln.customer || '') + ' ' + ln.variety_name, ln.line_no)));
+    selector.onchange = () => {
+      const ln = dr.lines[selector.selectedIndex];
+      const values = {region:ln.region,customer:ln.customer,variety:ln.variety_name,grade:ln.grade,
+        qty:ln.pack_qty,unit:ln.pack_unit,bw:ln.bag_weight_jin,price:ln.price_explicit ? ln.unit_price_yuan : '',
+        basis:ln.price_explicit ? ln.price_basis : '',amount:ln.amount_cents ? ln.amount_cents/100 : ''};
+      for (const [name,value] of Object.entries(values)) {
+        const el = document.getElementById('ed-'+name);
+        el.value = value ?? '';
+        el.dataset.orig = el.value;
+      }
+    };
+    selector.onchange();
     document.getElementById('edit-draft-dlg').showModal();
   }));
 }
@@ -2134,6 +2175,7 @@ document.getElementById('manual-form').addEventListener('submit', async (e) => {
     qty: Number(document.getElementById('m-qty').value),
     unit,
     bag_weight_jin: unit === '袋' ? Number(document.getElementById('m-bw').value || 0) || null : null,
+    price_basis: document.getElementById('m-basis').value || null,
     unit_price: document.getElementById('m-price').value ? Number(document.getElementById('m-price').value) : null,
     amount: document.getElementById('m-amount').value ? Number(document.getElementById('m-amount').value) : null,
   };
@@ -2152,36 +2194,28 @@ document.getElementById('manual-form').addEventListener('submit', async (e) => {
     document.getElementById('m-qty').value = '';
     document.getElementById('m-amount').value = '';
     loadDrafts(); loadOverview();
-  }catch(err){ toast(err.message); }
+  }catch(err){ toast(err.message); loadDrafts(); }
 });
 
 document.getElementById('ed-cancel').addEventListener('click', () => document.getElementById('edit-draft-dlg').close());
 document.getElementById('edit-draft-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const id = document.getElementById('ed-id').value;
-  const unit = document.getElementById('ed-unit').value;
-  const priceEl = document.getElementById('ed-price');
-  const amtVal = document.getElementById('ed-amount').value ? Number(document.getElementById('ed-amount').value) : null;
-  // 若有填总金额且单价未被用户手动改动，则不回传两位小数反算均价，防止如 400/150=2.67 误触发算术不符
-  const priceChanged = priceEl.value !== (priceEl.dataset.orig || '');
-  const unitPriceVal = (priceEl.value && (priceChanged || amtVal === null)) ? Number(priceEl.value) : null;
-  const line = {
-    variety: document.getElementById('ed-variety').value.trim(),
-    grade: document.getElementById('ed-grade').value || null,
-    qty: Number(document.getElementById('ed-qty').value),
-    unit,
-    bag_weight_jin: unit === '袋' && document.getElementById('ed-bw').value ? Number(document.getElementById('ed-bw').value) : null,
-    unit_price: unitPriceVal,
-    amount: amtVal,
-  };
+  const changes = {line_no:Number(document.getElementById('ed-index').value),
+                   version:Number(document.getElementById('ed-id').dataset.version)};
+  for (const name of ['region','customer','variety','grade','qty','unit','bw','price','basis','amount']) {
+    const el = document.getElementById('ed-'+name);
+    if (el.value === el.dataset.orig) continue;
+    const key = ({bw:'bag_weight_jin',price:'unit_price',basis:'price_basis'})[name] || name;
+    if (el.type === 'number' && !el.value) {
+      if (name === 'bw' && document.getElementById('ed-unit').value !== '袋') continue;
+      return toast('请填入更正后的数字');
+    }
+    changes[key] = el.type === 'number' ? Number(el.value) : el.value.trim();
+  }
   try{
-    await api(`/api/drafts/${id}/update`, {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({
-        region: document.getElementById('ed-region').value.trim() || null,
-        customer: document.getElementById('ed-customer').value.trim() || null,
-        lines:[line]
-      })
+    await api('/api/drafts/'+id+'/edit-line', {
+      method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify(changes)
     });
     document.getElementById('edit-draft-dlg').close();
     toast(`草稿 #${id} 已更新`);
@@ -2323,7 +2357,7 @@ document.getElementById('wk-reset-btn').addEventListener('click', async () => {
 const resetDlg = document.getElementById('reset-dlg');
 const resetIn = document.getElementById('reset-confirm-input');
 const resetDo = document.getElementById('reset-do-btn');
-document.getElementById('open-reset-btn').addEventListener('click', () => {
+document.getElementById('open-reset-btn')?.addEventListener('click', () => {
   resetIn.value = ''; resetDo.disabled = true; resetDlg.showModal();
 });
 resetIn.addEventListener('input', () => { resetDo.disabled = (resetIn.value.trim() !== '清空演示数据'); });
@@ -2511,6 +2545,15 @@ def make_web_console_server(
 ) -> ThreadingHTTPServer:
     """构建设备受控的响应式网页工作台服务器。"""
 
+    from src import store_data
+    demo = store_data.is_demo(db_path)
+
+    page_html = _APP_HTML
+    if not demo:
+        start = page_html.index('<div class="card" id="demo-reset-card"')
+        end = page_html.index("</section>", start)
+        page_html = page_html[:start] + page_html[end:]
+
     class _WebHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = True
         daemon_threads = True
@@ -2602,7 +2645,7 @@ def make_web_console_server(
             # 2. 主页（未登录展示 6 位口令登录页，已登录展示工作台）
             if path == "/":
                 if self._is_authed():
-                    self._send_bytes(200, _APP_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                    self._send_bytes(200, page_html.encode("utf-8"), "text/html; charset=utf-8")
                 else:
                     extra = self._clear_cookie_header() if self._session_id() else None
                     self._send_bytes(200, _LOGIN_HTML.encode("utf-8"), "text/html; charset=utf-8", extra)
@@ -2650,8 +2693,13 @@ def make_web_console_server(
                 grade = (qs.get("grade") or [None])[0] or None
                 region = (qs.get("region") or [None])[0] or None
                 q = (qs.get("q") or [None])[0] or None
+                totals = {}
+                page_arg = qs.get("page", ["1"])[0]
+                page = max(1, int(page_arg)) if page_arg.isascii() and page_arg.isdigit() and len(page_arg) <= 8 else 1
                 rows = query_ledger_rows(
                     db_path,
+                    offset=(page - 1) * 300,
+                    totals=totals,
                     biz_date=day,
                     date_from=d_from,
                     date_to=d_to,
@@ -2674,7 +2722,7 @@ def make_web_console_server(
                             "SELECT DISTINCT region FROM stall_stock_ledger WHERE COALESCE(region,'')<>'' ORDER BY region"
                         ).fetchall()
                     ]
-                self._send_json(200, {"ok": True, "rows": rows, "varieties": v_list, "regions": r_list})
+                self._send_json(200, {"ok": True, "rows": rows, "page": page, "totals": totals, "varieties": v_list, "regions": r_list})
                 return
 
             if path == "/api/export.csv":
@@ -2686,7 +2734,7 @@ def make_web_console_server(
                 grade = (qs.get("grade") or [None])[0] or None
                 region = (qs.get("region") or [None])[0] or None
                 q = (qs.get("q") or [None])[0] or None
-                rows = query_ledger_rows(
+                batches = _ledger_batches(
                     db_path,
                     biz_date=day,
                     date_from=d_from,
@@ -2696,17 +2744,21 @@ def make_web_console_server(
                     grade=grade,
                     region=region,
                     q=q,
-                    limit=5000,
+                    limit=None,
                 )
-                data = build_ledger_csv(rows)
-                tag = day or (f"{d_from}_{d_to}" if (d_from or d_to) else "all")
-                fname = f"pineakeeper_{tag}.csv"
-                self._send_bytes(
-                    200,
-                    data,
-                    "text/csv; charset=utf-8",
-                    {"Content-Disposition": f'attachment; filename="{fname}"'},
-                )
+                tag = "".join(ch for ch in (day or f"{d_from or ''}_{d_to or ''}") if ch in "0123456789-_")
+                with closing(batches):
+                    first = next(batches, [])
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.send_header("Content-Disposition", f'attachment; filename="pineakeeper_{tag}.csv"')
+                    self.end_headers()
+                    self.close_connection = True
+                    self.wfile.write(build_ledger_csv(first))
+                    for batch in batches:
+                        self.wfile.write(build_ledger_csv(batch, header=False))
                 return
 
             if path == "/api/drafts":
@@ -2904,6 +2956,7 @@ def make_web_console_server(
                         unit=body.get("unit") or "斤",
                         bag_weight_jin=body.get("bag_weight_jin"),
                         unit_price=body.get("unit_price"),
+                        price_basis=body.get("price_basis"),
                         amount=body.get("amount"),
                         customer=body.get("customer"),
                         region=body.get("region"),
@@ -2934,6 +2987,7 @@ def make_web_console_server(
                         unit=body["unit"] if "unit" in body else None,
                         bag_weight_jin=body["bag_weight_jin"] if "bag_weight_jin" in body else None,
                         unit_price=body["unit_price"] if "unit_price" in body else None,
+                        price_basis=body.get("price_basis"),
                         amount=body["amount"] if "amount" in body else None,
                         customer=body["customer"] if "customer" in body else None,
                         region=body["region"] if "region" in body else None,
@@ -2953,11 +3007,26 @@ def make_web_console_server(
                     self._send_json(200, res)
                     return
 
+                if path.startswith("/api/drafts/") and path.endswith("/edit-line"):
+                    if type(body.get("version")) is not int:
+                        raise ValueError("请提供待核草稿的版本号")
+                    fields = ("line_no", "region", "customer", "variety", "grade", "qty", "unit",
+                              "bag_weight_jin", "unit_price", "amount", "price_basis")
+                    updated = chestnut_ops.edit_draft_line(
+                        db_path, int(path.split("/")[3]), expected_version=body["version"],
+                        catalog=cat, **{k: body[k] for k in fields if k in body}
+                    )
+                    if on_data_change:
+                        on_data_change("web_update")
+                    self._send_json(200, {"ok": True, "draft": updated})
+                    return
+
                 if path.startswith("/api/drafts/") and path.endswith("/update"):
                     did = int(path.split("/")[3])
                     draft = chestnut_ops.update_draft(
                         db_path,
                         did,
+                        expected_version=body.get("version"),
                         lines=body.get("lines") or [],
                         customer=body.get("customer"),
                         region=body.get("region"),
@@ -2971,8 +3040,10 @@ def make_web_console_server(
 
                 if path.startswith("/api/drafts/") and path.endswith("/remove-duplicates"):
                     did = int(path.split("/")[3])
+                    if type(body.get("version")) is not int:
+                        raise ValueError("请提供待核草稿的版本号")
                     updated = chestnut_ops.edit_draft_line(
-                        db_path, did, action="remove_duplicates", catalog=cat
+                        db_path, did, action="remove_duplicates", expected_version=body["version"], catalog=cat
                     )
                     if on_data_change:
                         on_data_change("web_update")
@@ -2994,7 +3065,7 @@ def make_web_console_server(
                         did,
                         version=body.get("version"),
                         confirmed_by="web",
-                        allow_duplicates=(bool(allow_dup) if allow_dup is not None else None),
+                        allow_duplicates=allow_dup is True,
                     )
                     if res.get("shortages") and not res.get("idempotent"):
                         feishu_notify.push_shortage_alert_async(
@@ -3152,6 +3223,9 @@ def make_web_console_server(
                     return
 
                 if path == "/api/demo/reset":
+                    if not demo:
+                        self._send_json(404, {"ok": False, "error": "正式库不提供演示重置"})
+                        return
                     if str(body.get("confirm_text") or "").strip() != "清空演示数据":
                         self._send_json(400, {"ok": False, "error": "确认口令不匹配，拒绝清空"})
                         return
@@ -3271,7 +3345,7 @@ class WebConsoleController:
             "host_ip": self.host_ip,
             "port": self.port,
             "url": base_url,
-            "qr_url": f"{base_url}/?token={self.auth.qr_token}" if running else "",
+            "qr_url": f"{base_url}/?token={self.auth.qr_token}" if running and self.auth.qr_active() else "",
             "pin": self.auth.pin if running else "",
             "active_sessions": self.auth.active_sessions(),
             "session_idle_timeout_sec": int(self.auth.session_idle_timeout),

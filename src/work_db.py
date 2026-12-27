@@ -121,10 +121,8 @@ def backup(path, new_path) -> Path:
         raise WorkDBError(f"备份目标已存在，拒绝覆盖：{target}")
     if not target.parent.is_dir():
         raise WorkDBError(f"目标目录不存在：{target.parent}")
-    with closing(_connect(source, readonly=True)) as src:
-        dst = sqlite3.connect(target, timeout=_BUSY_TIMEOUT_MS / 1000, isolation_level=None)
-        try:
-            src.backup(dst)
-        finally:
-            dst.close()
-    return target
+    from src.store_data import snapshot
+    try:
+        return snapshot(source, target)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        raise WorkDBError("数据库备份失败") from exc

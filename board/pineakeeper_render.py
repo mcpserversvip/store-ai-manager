@@ -651,6 +651,21 @@ class ModernRenderer:
         # 99% 主体绘制走原生 RGB（比全局 "RGBA" 软合成快 ~10 倍）；仅弹窗遮罩与水波纹局部启用 RGBA
         draw = ImageDraw.Draw(im)
 
+        if state.pin_stage:
+            title = {"setup": "首次使用 · 设置六位值守口令", "repeat": "请再次输入值守口令",
+                     "verify": "解除值守 · 输入六位值守口令"}[state.pin_stage]
+            draw.text((48, 20), title, font=self.fonts.get(23), fill=INK)
+            note = state.pin_notice or "请在本机操作，使用与网页登录不同的口令"
+            draw.text((48, 60), note, font=self.fonts.get(15), fill=ROSE if state.pin_notice else INK_SUB)
+            for i in range(6):
+                x = 204 + i * 46
+                draw.ellipse((x, 102, x+16, 118), fill=CHESTNUT if i < len(state.pin_input) else BORDER)
+            for btn in state.current_buttons():
+                r = btn.rect
+                draw.rounded_rectangle((r.x, r.y, r.x+r.w, r.y+r.h), radius=16, fill=SURFACE, outline=BORDER)
+                draw.text((r.x+r.w//2, r.y+r.h//2), btn.label, anchor="mm", font=self.fonts.get(24), fill=INK)
+            return im
+
         # ── 1. 现代通透顶栏 (0..64，方案 A：增高 6px 便于手指按压) ──
         draw.rectangle((0, 0, SCREEN_W, 64), fill=SURFACE)
         draw.line((0, 64, SCREEN_W, 64), fill=BORDER, width=1)
@@ -666,7 +681,7 @@ class ModernRenderer:
             "web": "网页工作台",
             "location": "门店位置",
         }
-        tag = page_tags.get(state.page, "")
+        tag = "演示库" if state.demo_mode else page_tags.get(state.page, "")
         tag_w = _draw_pill(draw, 134, 20, tag, self.fonts.get(12), bg=SURFACE_ALT, fg=INK_SUB, pad_x=7, h=24)
         if state.battery and state.battery.get("available"):
             _draw_battery_pill(draw, 134 + tag_w + 5, 20, state.battery, self.fonts.get(11))
@@ -792,7 +807,7 @@ class ModernRenderer:
             stk_soft = SURFACE_ALT
 
         cards = [
-            ("今日已确认销售", f"¥{m['confirmed_sales_yuan']:,.2f}", f"已入账 {m['confirmed_count']} 笔", EMERALD, EMERALD_SOFT),
+            ("今日已确认销售", f"¥{m['confirmed_sales_yuan']:,.2f}", f"已入账 {m['confirmed_count']} 条明细", EMERALD, EMERALD_SOFT),
             ("门店板栗现货", stk_val, stk_sub, stk_col, stk_soft),
             ("待核与在岗", f"{m['pending_receipts']} 笔待核", f"在岗 {m['clocked_in']} 人 · {str(m['last_patrol'])[:6]}", SKY, SKY_SOFT),
         ]
@@ -1524,7 +1539,7 @@ class ModernRenderer:
         draw.ellipse((ic_cx - 20, ic_cy - 20, ic_cx + 20, ic_cy + 20), fill=VIOLET_SOFT)
         _draw_icon(draw, "patrol", ic_cx, ic_cy, VIOLET, size=20)
         draw.text((86, 94), "闭店自主值守", font=self.fonts.get(20), fill=INK)
-        status_txt = "运行中 · 每1分钟抽样" if state.patrol_auto_running else "待命 · 喊唤醒词刷脸可关"
+        status_txt = "运行中 · 每1分钟抽样" if state.patrol_auto_running else "待命 · 解除需值守口令"
         _draw_pill(
             draw, 224, 96, status_txt, self.fonts.get(12),
             bg=EMERALD_SOFT if state.patrol_auto_running else SLATE_SOFT,
@@ -1651,7 +1666,7 @@ class ModernRenderer:
             )
 
         draw.text((242, 242), "手机扫码自动登录", font=self.fonts.get(14), fill=EMERALD_DARK)
-        draw.text((242, 264), "免输 IP 与口令", font=self.fonts.get(13), fill=INK_SUB)
+        draw.text((242, 264), "扫码单次有效" if ws.get("qr_url") else "扫码失效，请换新", font=self.fonts.get(13), fill=INK_SUB)
         draw.text((242, 290), "口令用一次或3分过期", font=self.fonts.get(12), fill=INK_SUB)
         draw.text((242, 308), "需点【换新口令】刷新", font=self.fonts.get(12), fill=INK_SUB)
 

@@ -1,6 +1,9 @@
 # 密钥与敏感文件永不入库
 .env
+.env.*
+!.env.example
 *.key
+*.patrol-pin
 *.pem
 feishu.json
 wake_word.json
@@ -19,11 +22,21 @@ __pycache__/
 # 系统
 .DS_Store
 
-# 隐私红线（本仓公开）：台账库、人脸底册、现场帧永不入库
+# 隐私红线：台账库、人脸底册、现场帧永不入库
 data/
 assets/roster/
 assets/frames/
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.log
+*.wav
+*.mp4
 # 社区文档快照（无LICENSE，仅本地参考不入库）
 docs/pineacam-docs/
 # 演示原始大视频与成品视频（本地剪辑与投稿上传使用，不推送到 GitHub 仓库）

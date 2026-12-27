@@ -63,6 +63,8 @@ PACKAGE_FILES = (
     "src/staff_store.py",
     "src/stock.py",
     "src/store_tools.py",
+    "src/store_data.py",
+    "src/patrol_pin.py",
     "src/wake_word.py",
     "src/weather_store.py",
     "src/work_db.py",
@@ -119,6 +121,11 @@ def install(*, upgrade: bool = False) -> None:
             dst = package / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
+
+        # 首次升级保留原有本机词典，后续由持久目录维护。
+        old_catalog = dest / "config" / "catalog.yaml"
+        if upgrade and old_catalog.is_file():
+            shutil.copy2(old_catalog, package / "config" / "catalog.yaml")
 
         subprocess.run([sys.executable, str(APPS / "gen_app_info.py"), str(stage)], check=True)
         generated = (stage / "app.info").read_text(encoding="utf-8")

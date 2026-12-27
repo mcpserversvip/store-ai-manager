@@ -32,8 +32,8 @@ class PineaKeeperWebTests(unittest.TestCase):
 
     def test_pure_python_qr_matrix_dimensions_and_finder(self):
         for sample in (
-            "http://192.168.31.13:8088",
-            "http://192.168.31.13:8088/?token=0123456789abcdef",
+            "http://192.0.2.101:8088",
+            "http://192.0.2.101:8088/?token=" + "x" * 16,
             "http://192.168.100.200:8088/?token=" + "a" * 32,
         ):
             mat = pineakeeper_web.encode_qr_matrix(sample)
@@ -176,8 +176,8 @@ class PineaKeeperWebTests(unittest.TestCase):
 
         # 开启且 0 人在线 -> 网页:0人；2 人在线 -> 网页:2人
         state.web_status = {
-            "running": True, "host_ip": "192.168.31.13", "port": 8088,
-            "url": "http://192.168.31.13:8088", "qr_url": "http://192.168.31.13:8088/?token=abcd",
+            "running": True, "host_ip": "192.0.2.101", "port": 8088,
+            "url": "http://192.0.2.101:8088", "qr_url": "http://192.0.2.101:8088/?token=abcd",
             "pin": "123456", "active_sessions": 0, "pin_state": "active", "pin_remaining_sec": 120,
         }
         btn_0 = next(b for b in state.current_buttons() if b.id == "go_web")
@@ -198,6 +198,8 @@ class PineaKeeperWebTests(unittest.TestCase):
         self.assertEqual(renderer.render(state).size, (640, 480))
 
     def test_web_console_e2e_qr_login_crud_export_catalog_and_reset(self):
+        from src import store_data
+        self.db_path = pineakeeper.ensure_persistent_db(store_data.demo_for(self.db_path))
         changes: list[str] = []
         buf = pineakeeper.ScreenMirrorBuffer()
         st_ui = pineakeeper_ui.PineaKeeperState(self.db_path)
@@ -269,6 +271,7 @@ class PineaKeeperWebTests(unittest.TestCase):
             })
             did = d_res["draft"]["draft_id"]
             u_res = post_json(f"/api/drafts/{did}/update", {
+                "version": d_res["draft"]["version"],
                 "customer": "老王",
                 "lines": [{"variety": "迁西板栗", "grade": "大标", "qty": 6, "unit": "袋", "bag_weight_jin": 50, "amount": 900}],
             })
@@ -367,8 +370,8 @@ class PineaKeeperWebTests(unittest.TestCase):
         today = date.today().isoformat()
         yesterday = (date.today() - timedelta(days=1)).isoformat()
 
-        # 将 S001 改名为肖玉宾，并写入一条考勤记录与一条打卡尝试记录
-        staff_store.update_staff(self.db_path, "S001", name="肖玉宾")
+        # 将 S001 改名为示例店员，并写入一条考勤记录与一条打卡尝试记录
+        staff_store.update_staff(self.db_path, "S001", name="示例店员")
         with sqlite3.connect(str(self.db_path)) as conn:
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS attendance_attempts(
@@ -431,11 +434,11 @@ class PineaKeeperWebTests(unittest.TestCase):
             self.assertIn("ledger-edit-dlg", html)
             self.assertIn("ledger-del-dlg", html)
 
-            # 2. 考勤明细与打卡尝试均带员工姓名 肖玉宾
+            # 2. 考勤明细与打卡尝试均带员工姓名 示例店员
             logs = get_json(f"/api/logs?date={today}")
             self.assertEqual(logs["attendance"][0]["staff_id"], "S001")
-            self.assertEqual(logs["attendance"][0]["staff_name"], "肖玉宾")
-            self.assertEqual(logs["attendance_attempts"][0]["staff_name"], "肖玉宾")
+            self.assertEqual(logs["attendance"][0]["staff_name"], "示例店员")
+            self.assertEqual(logs["attendance_attempts"][0]["staff_name"], "示例店员")
 
             # 3. 流水账本新增：今天取货 500 斤 + 今天两笔销售 + 昨天一笔销售
             r_pick = post_json("/api/ledger", {
@@ -570,6 +573,7 @@ class PineaKeeperWebTests(unittest.TestCase):
             did = dr["draft"]["draft_id"]
             self.assertEqual(dr["draft"]["region"], "内江")
             upd_dr = post_json(f"/api/drafts/{did}/update", {
+                "version": dr["draft"]["version"],
                 "region": "绵阳", "customer": "老王",
                 "lines": [{"variety": "勾七板栗", "qty": 100, "unit": "斤", "amount": 800}],
             })
@@ -632,7 +636,7 @@ class PineaKeeperWebTests(unittest.TestCase):
             self.assertTrue(dup_dr["draft"]["has_duplicates"])
             self.assertEqual(dup_dr["draft"]["duplicate_line_nos"], [1])
             ddid = dup_dr["draft"]["draft_id"]
-            dedup_res = post_json(f"/api/drafts/{ddid}/remove-duplicates", {})
+            dedup_res = post_json(f"/api/drafts/{ddid}/remove-duplicates", {"version": dup_dr["draft"]["version"]})
             self.assertTrue(dedup_res["ok"])
             self.assertEqual(dedup_res["removed_dup_count"], 1)
             self.assertFalse(dedup_res["draft"]["has_duplicates"])

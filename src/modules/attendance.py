@@ -53,6 +53,15 @@ def _window(cfg, direction):
     return start, end
 
 
+def window_text():
+    cfg = yaml.safe_load(_STORE.read_text(encoding="utf-8"))
+    parts = []
+    for direction, label in (("in", "签到"), ("out", "签退")):
+        start, end = _window(cfg, direction)
+        parts.append(f"{label}为{start:%H:%M}至{end:%H:%M}")
+    return "，".join(parts)
+
+
 def _active_direction(cfg, now):
     for direction in ("in", "out"):
         start, end = _window(cfg, direction)

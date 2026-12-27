@@ -98,7 +98,7 @@ class ChestnutOpsTests(unittest.TestCase):
         self.assertEqual(c2["shortages"], [])
 
         # 重复确认幂等：绝不二次扣库存或二次计销售
-        c2_dup = chestnut_ops.confirm_draft(self.db, d2["draft_id"], confirmed_by="voice_2step", now_fn=lambda: self.now)
+        c2_dup = chestnut_ops.confirm_draft(self.db, d2["draft_id"], version=d2["version"], confirmed_by="voice_2step", now_fn=lambda: self.now)
         self.assertTrue(c2_dup["idempotent"])
 
         # 实时查询迁西大标结存：800 - 300 = 500 斤，今日销售额 900 元
@@ -119,7 +119,7 @@ class ChestnutOpsTests(unittest.TestCase):
             lines=[{"variety": "勾八板栗", "grade": "中标", "qty": 300, "unit": "斤", "unit_price": 3, "amount": 900}],
             now_fn=lambda: self.now,
         )
-        res = chestnut_ops.confirm_draft(self.db, d["draft_id"], confirmed_by="voice_2step", now_fn=lambda: self.now)
+        res = chestnut_ops.confirm_draft(self.db, d["draft_id"], version=d["version"], confirmed_by="voice_2step", now_fn=lambda: self.now)
         self.assertEqual(len(res["shortages"]), 1)
         self.assertEqual(res["shortages"][0]["variety_name"], "勾八板栗")
         self.assertEqual(res["shortages"][0]["need_pickup"], 300.0)
@@ -133,7 +133,7 @@ class ChestnutOpsTests(unittest.TestCase):
         )
         self.assertTrue(bad["warnings"])
         with self.assertRaises(chestnut_ops.StallOpError):
-            chestnut_ops.confirm_draft(self.db, bad["draft_id"], confirmed_by="voice_2step", now_fn=lambda: self.now)
+            chestnut_ops.confirm_draft(self.db, bad["draft_id"], version=bad["version"], confirmed_by="voice_2step", now_fn=lambda: self.now)
 
     def test_draft_expiry_and_multiline_printed_document_scan(self):
         # 多行打印单抽取 → 整单一次确认
@@ -162,7 +162,7 @@ class ChestnutOpsTests(unittest.TestCase):
         # 超时（超过 60 秒）拒绝确认
         late = self.now + timedelta(seconds=61)
         with self.assertRaises(chestnut_ops.StallOpError):
-            chestnut_ops.confirm_draft(self.db, draft["draft_id"], now_fn=lambda: late)
+            chestnut_ops.confirm_draft(self.db, draft["draft_id"], version=draft["version"], now_fn=lambda: late)
 
         # 新草稿在 60 秒内整单确认成功
         draft2 = chestnut_ops.scan_document_to_draft(
@@ -171,7 +171,7 @@ class ChestnutOpsTests(unittest.TestCase):
             extractor=fake_extractor,
             now_fn=lambda: self.now,
         )
-        ok = chestnut_ops.confirm_draft(self.db, draft2["draft_id"], confirmed_by="touch", now_fn=lambda: self.now)
+        ok = chestnut_ops.confirm_draft(self.db, draft2["draft_id"], version=draft2["version"], confirmed_by="touch", now_fn=lambda: self.now)
         self.assertTrue(ok["ok"])
         self.assertEqual(len(ok["draft"]["lines"]), 2)
 
@@ -218,7 +218,7 @@ class ChestnutOpsTests(unittest.TestCase):
         self.assertAlmostEqual(draft["ocr_score"], 0.45)
         self.assertTrue(any("Jev 评分偏低" in w for w in draft["warnings"]))
         # Jev 仅提示复核，人工核对无算术错误后可正常确认入账
-        res = chestnut_ops.confirm_draft(self.db, draft["draft_id"], confirmed_by="touch", now_fn=lambda: self.now)
+        res = chestnut_ops.confirm_draft(self.db, draft["draft_id"], version=draft["version"], confirmed_by="touch", now_fn=lambda: self.now)
         self.assertTrue(res["ok"])
         self.assertAlmostEqual(res["draft"]["total_amount_yuan"], 900.0)
 
@@ -265,7 +265,7 @@ class ChestnutOpsTests(unittest.TestCase):
         # 2箱×80元=160 ≠ 180 → 草稿标红警告且严格禁止确认入账
         self.assertTrue(draft["warnings"])
         with self.assertRaises(chestnut_ops.StallOpError):
-            chestnut_ops.confirm_draft(self.db, draft["draft_id"], confirmed_by="touch", now_fn=lambda: self.now)
+            chestnut_ops.confirm_draft(self.db, draft["draft_id"], version=draft["version"], confirmed_by="touch", now_fn=lambda: self.now)
 
     def test_scan_single_page_multiple_entries_one_click_confirm_and_vlm_retry(self):
         """验证一页多笔不同客户账目一次性拍照抽取、VLM 偶发空返回自动重试、以及单次整单确认分客户入账。"""
@@ -309,7 +309,7 @@ class ChestnutOpsTests(unittest.TestCase):
         self.assertAlmostEqual(draft["total_amount_yuan"], 3700.0)
         self.assertIn("共3笔", draft["summary"])
         # Jev=0.18 仅软提示，整单确认一次将 3 笔按各自客户全部入账
-        res = chestnut_ops.confirm_draft(self.db, draft["draft_id"], confirmed_by="touch", now_fn=lambda: self.now)
+        res = chestnut_ops.confirm_draft(self.db, draft["draft_id"], version=draft["version"], confirmed_by="touch", now_fn=lambda: self.now)
         self.assertTrue(res["ok"])
         rows = pineakeeper_web.query_ledger_rows(self.db, biz_date=self.now.date().isoformat())
         self.assertEqual(len(rows), 3)
@@ -334,7 +334,7 @@ class ChestnutOpsTests(unittest.TestCase):
             ],
             now_fn=lambda: self.now,
         )
-        chestnut_ops.confirm_draft(self.db, sale_d["draft_id"], now_fn=lambda: self.now)
+        chestnut_ops.confirm_draft(self.db, sale_d["draft_id"], version=sale_d["version"], now_fn=lambda: self.now)
         day = self.now.date().isoformat()
         self.assertEqual(chestnut_ops.query_stock_summary(self.db, biz_date=day)["shortage_count"], 2)
 
@@ -349,7 +349,7 @@ class ChestnutOpsTests(unittest.TestCase):
         self.assertEqual(len(d_pick["lines"]), 2)
 
         # 4. 整单确认后全部欠库清零，销售额仍为原 2400 元
-        c_res = chestnut_ops.confirm_draft(self.db, d_pick["draft_id"], confirmed_by="voice_2step", now_fn=lambda: self.now)
+        c_res = chestnut_ops.confirm_draft(self.db, d_pick["draft_id"], version=d_pick["version"], confirmed_by="voice_2step", now_fn=lambda: self.now)
         self.assertTrue(c_res["ok"])
         after = chestnut_ops.query_stock_summary(self.db, biz_date=day)
         self.assertEqual(after["shortage_count"], 0)
@@ -370,7 +370,7 @@ class ChestnutOpsTests(unittest.TestCase):
                 lines=[{"variety": "商品A", "qty": 3, "unit": "箱", "amount": 240}],
                 now_fn=lambda: self.now,
             )
-            res = chestnut_ops.confirm_draft(self.db, d["draft_id"], now_fn=lambda: self.now)
+            res = chestnut_ops.confirm_draft(self.db, d["draft_id"], version=d["version"], allow_duplicates=d["has_duplicates"], now_fn=lambda: self.now)
             self.assertTrue(res["ok"])
 
         home_m = pineakeeper_ui.read_dashboard_metrics(self.db, day)
@@ -396,7 +396,7 @@ class ChestnutOpsTests(unittest.TestCase):
         # 即使旧 ledger_meta 缺失，主页口径也以 stall_stock_ledger 为准，不再偏低
         self.assertAlmostEqual(pineakeeper_ui.read_dashboard_metrics(self.db, day)["confirmed_sales_yuan"], 480.0)
 
-        # 启动期 repair_legacy_ledger_sync 可幂等补齐缺失的 ledger_meta
+        # 显式调用 repair_legacy_ledger_sync 可幂等补齐缺失的 ledger_meta
         rep1 = chestnut_ops.repair_legacy_ledger_sync(self.db)
         self.assertEqual(rep1, 1)
         rep2 = chestnut_ops.repair_legacy_ledger_sync(self.db)
@@ -450,7 +450,7 @@ class ChestnutOpsTests(unittest.TestCase):
         self.assertIn("承德·老王", edited["summary"])
 
         # 4. 整单确认后地区落库，支持按地区精准筛选和关键词搜索
-        c_res = chestnut_ops.confirm_draft(self.db, edited["draft_id"], confirmed_by="voice_2step", now_fn=lambda: self.now)
+        c_res = chestnut_ops.confirm_draft(self.db, edited["draft_id"], version=edited["version"], confirmed_by="voice_2step", now_fn=lambda: self.now)
         self.assertTrue(c_res["ok"])
         day = self.now.date().isoformat()
         nj_rows = pineakeeper_web.query_ledger_rows(self.db, biz_date=day, region="内江")
@@ -495,7 +495,7 @@ class ChestnutOpsTests(unittest.TestCase):
             ],
             now_fn=lambda: self.now,
         )
-        self.assertTrue(chestnut_ops.confirm_draft(self.db, d0["draft_id"], now_fn=lambda: self.now)["ok"])
+        self.assertTrue(chestnut_ops.confirm_draft(self.db, d0["draft_id"], version=d0["version"], now_fn=lambda: self.now)["ok"])
 
         # 2. 一次性录入 5 笔（第 1、3 条今日重复；第 2 条同叫老王但地区是绵阳，绝不误判为重复！）
         batch = chestnut_ops.create_draft(
@@ -523,7 +523,7 @@ class ChestnutOpsTests(unittest.TestCase):
         # 3. 语音确认未显式 allow_duplicates=True 时必须拒绝并追问二次确认
         with self.assertRaises(chestnut_ops.ClarificationNeeded) as ctx:
             chestnut_ops.confirm_draft(
-                self.db, batch["draft_id"], confirmed_by="voice_2step", allow_duplicates=False, now_fn=lambda: self.now
+                self.db, batch["draft_id"], version=batch["version"], confirmed_by="voice_2step", allow_duplicates=False, now_fn=lambda: self.now
             )
         self.assertIn("第1条、第3条", str(ctx.exception))
 
@@ -549,7 +549,7 @@ class ChestnutOpsTests(unittest.TestCase):
         self.assertEqual(len(after_d["lines"]), 3)
         self.assertEqual([ln["region"] for ln in after_d["lines"]], ["绵阳", "北京", "承德"])
         c_ok = chestnut_ops.confirm_draft(
-            self.db, batch["draft_id"], confirmed_by="voice_2step", allow_duplicates=False, now_fn=lambda: self.now
+            self.db, batch["draft_id"], version=after_d["version"], confirmed_by="voice_2step", allow_duplicates=False, now_fn=lambda: self.now
         )
         self.assertTrue(c_ok["ok"])
 
@@ -563,7 +563,7 @@ class ChestnutOpsTests(unittest.TestCase):
         self.assertTrue(d_force["has_duplicates"])
         self.assertTrue(
             chestnut_ops.confirm_draft(
-                self.db, d_force["draft_id"], confirmed_by="voice_2step", allow_duplicates=True, now_fn=lambda: self.now
+                self.db, d_force["draft_id"], version=d_force["version"], confirmed_by="voice_2step", allow_duplicates=True, now_fn=lambda: self.now
             )["ok"]
         )
 
@@ -576,7 +576,7 @@ class ChestnutOpsTests(unittest.TestCase):
             lines=[{"region": "内江", "customer": "李三哥", "variety": "勾七板栗", "qty": 200, "unit": "斤", "amount": 1600}],
             now_fn=lambda: self.now,
         )
-        chestnut_ops.confirm_draft(self.db, d0["draft_id"], now_fn=lambda: self.now)
+        chestnut_ops.confirm_draft(self.db, d0["draft_id"], version=d0["version"], now_fn=lambda: self.now)
 
         # 口述 3 笔，其中第 3 笔为 150 斤 400 元（400/150=2.6666... -> 展示均价 2.67，属于除不尽软告警）
         d1 = chestnut_ops.create_draft(
@@ -604,7 +604,7 @@ class ChestnutOpsTests(unittest.TestCase):
 
         # 确认入账应直接成功（不报 400）
         res = chestnut_ops.confirm_draft(
-            self.db, d1["draft_id"], confirmed_by="voice_2step", allow_duplicates=False, now_fn=lambda: self.now
+            self.db, d1["draft_id"], version=after["version"], confirmed_by="voice_2step", allow_duplicates=False, now_fn=lambda: self.now
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["draft"]["total_amount_cents"], 105000)
@@ -621,7 +621,7 @@ class ChestnutOpsTests(unittest.TestCase):
         self.assertTrue(d_round["has_calc_alerts"])
         self.assertIn("单价除不尽", d_round["calc_voice_alert"])
         self.assertIn("廖大姐", d_round["calc_voice_alert"])
-        self.assertTrue(chestnut_ops.confirm_draft(self.db, d_round["draft_id"], now_fn=lambda: self.now)["ok"])
+        self.assertTrue(chestnut_ops.confirm_draft(self.db, d_round["draft_id"], version=d_round["version"], allow_duplicates=True, now_fn=lambda: self.now)["ok"])
 
         # 除得尽的账单（100斤 650元 = 6.50元/斤）不产生任何告警噪音与播报稿
         d_exact = chestnut_ops.create_draft(
@@ -654,7 +654,7 @@ class ChestnutOpsTests(unittest.TestCase):
         )
         self.assertIsNotNone(bad_after["lines"][0]["problem"])
         with self.assertRaises(chestnut_ops.StallOpError):
-            chestnut_ops.confirm_draft(self.db, bad_d["draft_id"], now_fn=lambda: self.now)
+            chestnut_ops.confirm_draft(self.db, bad_d["draft_id"], version=bad_d["version"], now_fn=lambda: self.now)
 
 
 if __name__ == "__main__":

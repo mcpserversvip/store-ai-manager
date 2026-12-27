@@ -25,21 +25,57 @@ def today():
     return datetime.now(SHANGHAI).date().isoformat()
 
 
+def _ledger_source(c):
+    """Read native sales from stock movements and only independent legacy rows."""
+    tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    parts = []
+    if "stall_stock_ledger" in tables:
+        parts.append("""SELECT move_id id, biz_date day, variety_name ||
+            CASE WHEN grade='' THEN '' ELSE '('||grade||')' END item,
+            -delta_base_qty qty, base_unit unit, amount_cents cents, 'sale' direction
+            FROM stall_stock_ledger WHERE kind='sale'""")
+    if "ledger" in tables:
+        meta = "ledger_meta" in tables
+        direction = "m.direction" if meta else "NULL"
+        join = "LEFT JOIN ledger_meta m ON m.ledger_id=l.id" if meta else ""
+        exclude = "AND COALESCE(l.source_image,'') NOT LIKE 'stall_draft:%'" if parts else ""
+        parts.append(f"""SELECT l.id, l.date day, l.item, l.qty, l.unit,
+            CAST(ROUND(l.amount*100) AS INTEGER) cents, {direction} direction
+            FROM ledger l {join} WHERE l.needs_review=0 {exclude}""")
+    if not parts:
+        raise sqlite3.OperationalError("缺少账本")
+    return "(" + " UNION ALL ".join(parts) + ")"
+
+
+def sales_metrics(c, day):
+    row = c.execute(f"""SELECT COUNT(*), COALESCE(SUM(cents),0) FROM {_ledger_source(c)}
+                        WHERE day=? AND direction='sale'""", (day,)).fetchone()
+    return {"cnt": row[0], "cents": row[1]}
+
+
+def pending_counts(c, day, now=None):
+    tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"ledger", "stall_drafts"} & tables:
+        raise sqlite3.OperationalError("缺少账本")
+    legacy = drafts = 0
+    if "ledger" in tables:
+        legacy = c.execute("SELECT COUNT(*) FROM ledger WHERE date=? AND needs_review=1", (day,)).fetchone()[0]
+    if "stall_drafts" in tables:
+        at = (now or datetime.now(SHANGHAI)).isoformat(timespec="seconds")
+        drafts = c.execute("SELECT COUNT(*) FROM stall_drafts WHERE state='pending' AND expires_at>=?",
+                           (at,)).fetchone()[0]
+    return legacy, drafts
+
+
 def _rows(c, day, keyword):
-    """Only confirmed lines. Legacy, unclassified rows cannot be included in sales."""
-    meta = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_meta'").fetchone()
-    direction = "m.direction" if meta else "NULL"
-    join = "LEFT JOIN ledger_meta m ON m.ledger_id=l.id" if meta else ""
-    # Only constant schema fragments are interpolated. User values are bound.
-    source = f"""FROM ledger l {join}
-                 WHERE l.date=? AND l.needs_review=0 AND instr(coalesce(l.item,''),?)>0"""
+    source = f"FROM {_ledger_source(c)} WHERE day=? AND instr(coalesce(item,''),?)>0"
     args = day, keyword
     summary = c.execute(f"""SELECT COUNT(*) n,
-        SUM(CASE WHEN {direction}='sale' THEN CAST(ROUND(l.amount*100) AS INTEGER) ELSE 0 END) sales,
-        SUM(CASE WHEN {direction} IS NULL THEN 1 ELSE 0 END) unclassified
+        SUM(CASE WHEN direction='sale' THEN cents ELSE 0 END) sales,
+        SUM(CASE WHEN direction IS NULL THEN 1 ELSE 0 END) unclassified
         {source}""", args).fetchone()
-    lines = c.execute(f"""SELECT l.id, substr(l.item,1,48) item, l.qty, substr(l.unit,1,12) unit,
-                 l.amount, {direction} direction {source} ORDER BY l.id DESC LIMIT ?""",
+    lines = c.execute(f"""SELECT id, substr(item,1,48) item, qty, substr(unit,1,12) unit,
+                      cents/100.0 amount, direction {source} ORDER BY id DESC LIMIT ?""",
                       (*args, LIMIT)).fetchall()
     unclassified = summary["unclassified"] or 0
     total = None
@@ -88,9 +124,16 @@ def query(db_path, path, args, catalog, *, demo=False):
         c.execute("PRAGMA trusted_schema=OFF")
         c.execute("BEGIN")
         if path == "/tools/pending":
-            n = c.execute("SELECT COUNT(*) FROM ledger WHERE date=? AND needs_review=1", (day,)).fetchone()[0]
+            legacy, drafts = pending_counts(c, day)
+            n = legacy + drafts
             result = {"date": day, "pending_count": n,
                       "answer": ("演示账本，" if demo else "") + f"今天有{n}笔账待确认。"}
+            if drafts:
+                result["drafts"] = [dict(r) for r in c.execute(
+                    """SELECT draft_id, version, kind, total_amount_cents, substr(summary,1,180) AS summary
+                       FROM stall_drafts WHERE state='pending' AND expires_at>=?
+                       ORDER BY draft_id DESC LIMIT ?""",
+                    (datetime.now(SHANGHAI).isoformat(timespec="seconds"), LIMIT))]
         elif path == "/tools/ledger":
             result = _rows(c, day, args.get("keyword", "").strip())
             if demo:

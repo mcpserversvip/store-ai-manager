@@ -219,6 +219,12 @@ class PineaKeeperTests(unittest.TestCase):
         self.assertEqual(ev2["event"], "receipt_capture_started")
         self.assertEqual(captured, ["shot"])
 
+    def _type_pin(self, digits="752964"):
+        for key in digits:
+            self.clock.advance(0.5)
+            res = self.state.tap(*_btn_center(self.state, "pin_" + key))
+        return res
+
     def test_patrol_handoff_and_stock_feature_gate(self):
         events: list[str] = []
         self.state.callbacks["on_enter_patrol"] = lambda: events.append("stop_voice")
@@ -243,11 +249,17 @@ class PineaKeeperTests(unittest.TestCase):
         # 进入闭店值守自动停止语音，返回主页恢复语音
         self.clock.advance(0.5)
         px, py = _btn_center(self.state, "go_patrol")
+        self.assertEqual(self.state.tap(px, py)["event"], "pin_setup")
+        self._type_pin()
+        self.assertEqual(self._type_pin()["event"], "pin_created")
         self.state.tap(px, py)
         self.assertEqual(events, ["stop_voice"])
         self.clock.advance(0.5)
         hx, hy = _btn_center(self.state, "go_home")
         self.state.tap(hx, hy)
+        self.assertEqual(self._type_pin("123456")["event"], "pin_denied")
+        self.assertEqual(events, ["stop_voice"])
+        self._type_pin()
         self.assertEqual(events, ["stop_voice", "start_voice"])
 
         # 开启 --enable-stock 后在库存页显示视觉箱数盘点入口
@@ -308,7 +320,7 @@ class PineaKeeperTests(unittest.TestCase):
 
             p1 = post("/tools/draft_warehouse_pickup", {"variety": "迁西板栗", "grade": "大标", "qty": 800, "unit": "斤"})
             self.assertTrue(p1["ok"])
-            c1 = post("/tools/confirm_draft", {})
+            c1 = post("/tools/confirm_draft", {"draft_id": p1["draft_id"], "version": p1["version"]})
             self.assertTrue(c1["ok"])
 
             # 报袋缺每袋斤数 → 返回追问
@@ -318,7 +330,7 @@ class PineaKeeperTests(unittest.TestCase):
 
             s1 = post("/tools/draft_sale_order", {"customer": "老王", "variety": "迁西大标", "qty": 6, "unit": "袋", "bag_weight_jin": 50, "amount": 900})
             self.assertTrue(s1["ok"])
-            c2 = post("/tools/confirm_draft", {})
+            c2 = post("/tools/confirm_draft", {"draft_id": s1["draft_id"], "version": s1["version"]})
             self.assertTrue(c2["ok"])
             self.assertEqual(c2["shortages"], [])
 
@@ -675,7 +687,7 @@ class PineaKeeperTests(unittest.TestCase):
         # 3. 语音确认最后 1 笔 → 自动返回主页，绝不留在拍单页误开摄像头
         rem = self.state.current_stall_draft()
         self.assertIsNotNone(rem)
-        chestnut_ops.confirm_draft(self.db_path, rem["draft_id"], confirmed_by="voice_2step", now_fn=lambda: self.fixed_now)
+        chestnut_ops.confirm_draft(self.db_path, rem["draft_id"], version=rem["version"], confirmed_by="voice_2step", now_fn=lambda: self.fixed_now)
         self.state.on_voice_event("/tools/confirm_draft", "已入账")
         self.assertTrue(self.state.return_home_if_receipt_empty())
         self.assertEqual(self.state.page, "home")
@@ -754,6 +766,7 @@ class PineaKeeperTests(unittest.TestCase):
 
     def test_voice_control_tools_web_patrol_and_face_attendance(self):
         # 1. 验证 O5 配置已暴露网页开关、闭店值守（含刷脸解除）、人脸打卡开启与确认 4 个语音工具
+        self.state.patrol_pin.setup("752964")
         fake_vendor = self.root / "vendor_ctrl"
         fake_vendor.mkdir()
         (fake_vendor / "config.example.json").write_text(
@@ -903,7 +916,8 @@ class PineaKeeperTests(unittest.TestCase):
             self.assertEqual(self.state.page, "patrol")
             self.state.update_attendance_faces([{"box": (10, 10, 90, 90), "staff_id": "S001", "score": 0.92, "known": True}])
             p_ok = post("/tools/set_patrol_mode", {"action": "close"})
-            self.assertTrue(p_ok["ok"] and p_ok["verified"])
+            self.assertEqual(p_ok["reason"], "pin_required")
+            self.assertEqual(self._type_pin()["event"], "patrol_disarmed")
             self.assertEqual(self.state.page, "home")
 
             # 多人语音连续人脸签到：
@@ -951,7 +965,8 @@ class PineaKeeperTests(unittest.TestCase):
             self.assertEqual(self.state.page, "patrol")
             self.state.update_attendance_faces([{"box": (10, 10, 90, 90), "staff_id": "S001", "score": 0.91, "known": True}])
             gh_ok = post("/tools/go_home", {})
-            self.assertTrue(gh_ok["ok"])
+            self.assertEqual(gh_ok["reason"], "pin_required")
+            self.assertEqual(self._type_pin()["event"], "patrol_disarmed")
             self.assertEqual(self.state.page, "home")
         finally:
             srv.shutdown()
@@ -1162,7 +1177,7 @@ class PineaKeeperTests(unittest.TestCase):
             ],
             now_fn=self.state.now_dt,
         )
-        chestnut_ops.confirm_draft(self.db_path, sd["draft_id"], now_fn=self.state.now_dt)
+        chestnut_ops.confirm_draft(self.db_path, sd["draft_id"], version=sd["version"], now_fn=self.state.now_dt)
         self.state.refresh_metrics()
         self.assertEqual(self.state.metrics["shortage_count"], 2)
 
@@ -1252,7 +1267,7 @@ class PineaKeeperTests(unittest.TestCase):
             self.assertEqual(renderer.render(self.state).size, (640, 480))
 
             # 语音按编号修正第 2 条金额（900 -> 960）且删除第 6 条，自动滚动并重算总账
-            r_edit = post_tool("/tools/edit_draft_line", {"line_no": 2, "amount": 960})
+            r_edit = post_tool("/tools/edit_draft_line", {"draft_id": r_create["draft_id"], "version": r_create["version"], "line_no": 2, "amount": 960})
             self.assertTrue(r_edit["ok"])
             self.assertEqual(r_edit["edited_line_no"], 2)
             self.assertEqual(r_edit["draft"]["lines"][1]["amount_cents"], 96000)
@@ -1260,13 +1275,13 @@ class PineaKeeperTests(unittest.TestCase):
             # 自动滚动到可见窗口包含第 2 条
             self.assertLessEqual(self.state.receipt_lines_scroll, 1)
 
-            r_del = post_tool("/tools/edit_draft_line", {"line_no": 6, "action": "delete"})
+            r_del = post_tool("/tools/edit_draft_line", {"draft_id": r_edit["draft_id"], "version": r_edit["version"], "line_no": 6, "action": "delete"})
             self.assertTrue(r_del["ok"])
             self.assertEqual(len(r_del["draft"]["lines"]), 5)
             self.assertAlmostEqual(r_del["draft"]["total_amount_yuan"], 5690.0)
 
             # 语音追加一条新账目
-            r_add = post_tool("/tools/edit_draft_line", {
+            r_add = post_tool("/tools/edit_draft_line", {"draft_id": r_del["draft_id"], "version": r_del["version"],
                 "action": "add", "customer": "孙姐", "variety": "3113板栗", "qty": 50, "unit": "斤", "amount": 450
             })
             self.assertTrue(r_add["ok"])

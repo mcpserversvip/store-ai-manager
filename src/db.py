@@ -1,9 +1,17 @@
 """SQLite 台账（D3：板子本地唯一源，数据不出档口；可导出 Excel）。"""
 from __future__ import annotations  # py3.9 兼容
 import sqlite3
+from contextvars import ContextVar
 from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "store.db"
+
+_active_path = ContextVar("store_db", default=None)
+
+
+def current_path() -> Path:
+    return _active_path.get() or DB_PATH
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS attendance(
@@ -51,8 +59,9 @@ CREATE TABLE IF NOT EXISTS alerts(
 
 
 def conn() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(DB_PATH)
+    path = current_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(path)
     c.row_factory = sqlite3.Row
     c.executescript(_SCHEMA)
     return c
@@ -61,7 +70,7 @@ def conn() -> sqlite3.Connection:
 def export_excel(path: str | None = None) -> str:
     """导出 CSV（Excel 可直接开）——台账数据主权在店里的兑现出口。"""
     import csv
-    out = Path(path or (DB_PATH.parent / f"ledger_export_{__import__('datetime').datetime.now():%Y%m%d}.csv"))
+    out = Path(path or (current_path().parent / f"ledger_export_{__import__('datetime').datetime.now():%Y%m%d}.csv"))
     with conn() as c:
         for table in ("attendance", "ledger", "inventory_snapshots", "alerts"):
             rows = c.execute(f"SELECT * FROM {table}").fetchall()

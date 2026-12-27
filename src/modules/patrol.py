@@ -58,6 +58,11 @@ def _night_start(store: dict, now: datetime) -> datetime:
     return dt if dt <= now else dt - timedelta(days=1)
 
 
+def night_key(moment: datetime) -> str:
+    store = _config("store.yaml")
+    return _night_start(store, _local_time(store, moment)).date().isoformat()
+
+
 def _unique_keys(pairs):
     obj = dict(pairs)
     if len(obj) != len(pairs):
@@ -101,8 +106,9 @@ def _record(ts: str, night: str, status: str, detail: str, rule: dict,
         if status == "alert":
             # 跨进程记录持续事件。未知不会复位，明确空场或新的闭店班次才能复位。
             last = c.execute(
-                "SELECT status FROM patrol_checks WHERE night=? AND status IN ('alert','clear') "
-                "ORDER BY id DESC LIMIT 1", (night,),
+                "SELECT p.status FROM patrol_checks p LEFT JOIN alerts a ON a.id=p.alert_id "
+                "WHERE p.night=? AND (p.status='clear' OR (p.status='alert' AND a.type=?)) "
+                "ORDER BY p.id DESC LIMIT 1", (night, _EVENT),
             ).fetchone()
             if last and last["status"] == "alert":
                 status = "ongoing"

@@ -22,7 +22,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 
 # 显式清单（本卡负责人接入新模块时在此增补）：runtime = 板端与电脑运行件。
 RUNTIME = (
-    "src/__init__.py", "src/camera.py", "src/db.py", "src/store_tools.py", "src/work_db.py",
+    "src/__init__.py", "src/camera.py", "src/db.py", "src/store_tools.py", "src/work_db.py", "src/store_data.py",
     "src/clients/__init__.py", "src/clients/feishu.py", "src/clients/minicpm.py",
     "src/modules/__init__.py", "src/modules/attendance.py", "src/modules/inventory.py",
     "src/modules/ledger.py", "src/modules/patrol.py",

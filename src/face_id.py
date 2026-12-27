@@ -214,13 +214,14 @@ def record_patrol_disarm_audit(
 ) -> dict:
     """将闭店值守人脸核验解除（通过或拒绝）真实记入 patrol_checks 审计日志。"""
     ts = moment.replace(microsecond=0).isoformat()
-    night = moment.date().isoformat()
+    from src.modules.patrol import night_key
+    night = night_key(moment)
     via_zh = {"voice": "语音", "face_auto": "刷脸", "touch": "触屏"}.get(via, via or "触屏")
     if verified:
         status = "disarmed"
         pct = f" {int(round(confidence * 100))}%" if confidence is not None else ""
         who = f"{staff_id or ''} {staff_name}".strip() or "已录入员工"
-        detail = f"[人脸核验解除·{via_zh}] {who}{pct} 验证通过，已关闭闭店值守"
+        detail = f"[值守解除·{via_zh}] {who}{pct} 本机口令验证通过，已关闭闭店值守"
     else:
         status = "disarm_denied"
         pct = f" ({int(round(confidence * 100))}%)" if confidence is not None else ""
