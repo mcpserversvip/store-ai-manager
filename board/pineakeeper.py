@@ -1132,7 +1132,12 @@ def make_observable_lab_server(
                 ver = args.get("version")
                 allow_dup = args.get("allow_duplicates") is True
                 res = chestnut_ops.confirm_draft(
-                    db_target, did, version=ver, confirmed_by="voice_2step", allow_duplicates=allow_dup
+                    db_target,
+                    did,
+                    version=ver,
+                    confirmed_by="voice_2step",
+                    allow_duplicates=allow_dup,
+                    include_stock_summary=False,
                 )
                 d = res["draft"]
                 extra = ""
@@ -3725,28 +3730,32 @@ def run_app(
                             ck, tx, prompted_key=cur_key_p, wake_o5_after=wake_after
                         )
 
-            # 4. 脏检查 + 自适应帧率推屏（静止页零重绘 CPU < 2%；动效/取景走原生 RGB 高帧率流畅渲染）
+            # 4. 脏检查 + 自适应帧率推屏（静止页零重绘 CPU < 2%；仅在可见动画或触控发生时连续刷新）
             now_r = time.monotonic()
             ripples_active = state.prune_expired_ripples(now_r)
             marquee_active = (
                 state.page == "home"
+                and not state.pin_stage
                 and not state.voice_modal_open
                 and now_r < state.voice_highlight_until
                 and len(state.voice_ticker) > 24
             )
+            voice_waves_active = state.voice_state == "online" and not state.pin_stage
             has_anim = (
                 need_preview
                 or had_input
                 or ripples_active
                 or marquee_active
-                or now_r < state.pressed_until
-                or state.voice_state in ("online", "starting")
-                or state.receipt_busy
-                or state.boss_voice_busy
+                or voice_waves_active
             )
             if has_anim:
-                min_render_interval = 0.025 if need_preview else 0.06
-                if (now_r - last_render_at) >= min_render_interval:
+                if need_preview:
+                    min_render_interval = 0.025
+                elif ripples_active or marquee_active:
+                    min_render_interval = 0.06
+                else:
+                    min_render_interval = 0.10
+                if had_input or (now_r - last_render_at) >= min_render_interval:
                     frame_img = render_frame(
                         state, image, camera_frame=cam_frame, yolo_boxes=yolo_boxes, mirror_buf=mirror_buf
                     )
@@ -3762,7 +3771,7 @@ def run_app(
                     disp.show(frame_img)
                     last_render_at = now_r
                     last_render_key = rkey
-            time.sleep(0.02 if need_preview else (0.025 if has_anim else 0.04))
+            time.sleep(0.02 if need_preview else (0.025 if (ripples_active or marquee_active) else 0.04))
 
         return 0
     finally:

@@ -9,9 +9,11 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
+import re
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -105,10 +107,231 @@ _FONT_CANDIDATES = (
 )
 
 
-class FontKit:
-    """启动时一次性加载并缓存全部字号，避免每帧重复解析 OTF/TTC。"""
+_SENSITIVE_TEXT_RE = re.compile(r"(?:https?://|^\d{3}\s\d{3}$|^\d{6,}$)")
 
-    def __init__(self, font_path: Optional[str] = None):
+
+class _GlyphCache:
+    """渲染器内部有界字宽与字形缓存（限条目数与总字节，避开口令、网址与长转写文本）。"""
+
+    def __init__(
+        self,
+        *,
+        max_length_entries: int = 512,
+        max_bbox_entries: int = 256,
+        max_mask_entries: int = 256,
+        max_mask_bytes: int = 2 * 1024 * 1024,
+        max_text_len: int = 32,
+    ) -> None:
+        self.max_length_entries = max(16, int(max_length_entries))
+        self.max_bbox_entries = max(16, int(max_bbox_entries))
+        self.max_mask_entries = max(16, int(max_mask_entries))
+        self.max_mask_bytes = max(64 * 1024, int(max_mask_bytes))
+        self.max_text_len = max(4, int(max_text_len))
+        self._lengths: OrderedDict[tuple, float] = OrderedDict()
+        self._bboxes: OrderedDict[tuple, tuple] = OrderedDict()
+        self._masks: OrderedDict[tuple, tuple[Any, tuple[int, int], int]] = OrderedDict()
+        self._mask_bytes: int = 0
+        self.length_hits: int = 0
+        self.length_misses: int = 0
+        self.bbox_hits: int = 0
+        self.bbox_misses: int = 0
+        self.mask_hits: int = 0
+        self.mask_misses: int = 0
+
+    def should_cache(self, text: Any) -> bool:
+        if not isinstance(text, str):
+            return False
+        if not text or len(text) > self.max_text_len:
+            return False
+        return _SENSITIVE_TEXT_RE.search(text) is None
+
+    def get_length(self, key: tuple) -> Optional[float]:
+        val = self._lengths.get(key)
+        if val is None:
+            self.length_misses += 1
+            return None
+        self.length_hits += 1
+        self._lengths.move_to_end(key)
+        return val
+
+    def put_length(self, key: tuple, val: float) -> None:
+        self._lengths[key] = val
+        self._lengths.move_to_end(key)
+        while len(self._lengths) > self.max_length_entries:
+            self._lengths.popitem(last=False)
+
+    def get_bbox(self, key: tuple) -> Optional[tuple]:
+        val = self._bboxes.get(key)
+        if val is None:
+            self.bbox_misses += 1
+            return None
+        self.bbox_hits += 1
+        self._bboxes.move_to_end(key)
+        return val
+
+    def put_bbox(self, key: tuple, val: tuple) -> None:
+        self._bboxes[key] = val
+        self._bboxes.move_to_end(key)
+        while len(self._bboxes) > self.max_bbox_entries:
+            self._bboxes.popitem(last=False)
+
+    def get_mask(self, key: tuple) -> Optional[tuple[Any, tuple[int, int]]]:
+        entry = self._masks.get(key)
+        if entry is None:
+            self.mask_misses += 1
+            return None
+        self.mask_hits += 1
+        self._masks.move_to_end(key)
+        return entry[0], entry[1]
+
+    def put_mask(self, key: tuple, mask: Any, offset: tuple[int, int]) -> None:
+        size = getattr(mask, "size", (0, 0))
+        bpp = 4 if getattr(mask, "mode", "L") == "RGBA" else 1
+        nbytes = max(1, int(size[0]) * int(size[1]) * bpp)
+        if nbytes > self.max_mask_bytes // 4:
+            return
+        old = self._masks.pop(key, None)
+        if old is not None:
+            self._mask_bytes -= old[2]
+        while self._masks and (
+            len(self._masks) >= self.max_mask_entries
+            or self._mask_bytes + nbytes > self.max_mask_bytes
+        ):
+            _, (_, _, evicted_bytes) = self._masks.popitem(last=False)
+            self._mask_bytes -= evicted_bytes
+        self._masks[key] = (mask, offset, nbytes)
+        self._mask_bytes += nbytes
+
+    def clear(self) -> None:
+        self._lengths.clear()
+        self._bboxes.clear()
+        self._masks.clear()
+        self._mask_bytes = 0
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "length_entries": len(self._lengths),
+            "length_hits": self.length_hits,
+            "length_misses": self.length_misses,
+            "bbox_entries": len(self._bboxes),
+            "bbox_hits": self.bbox_hits,
+            "bbox_misses": self.bbox_misses,
+            "mask_entries": len(self._masks),
+            "mask_bytes": self._mask_bytes,
+            "mask_hits": self.mask_hits,
+            "mask_misses": self.mask_misses,
+        }
+
+
+class _CachedFont:
+    """绑定到单个 FontKit 实例的字体代理，不修改 Pillow 全局类方法。"""
+
+    __slots__ = ("_base", "_cache", "_font_key")
+
+    def __init__(self, base, cache: _GlyphCache) -> None:
+        self._base = base
+        self._cache = cache
+        self._font_key = (id(base), getattr(base, "size", 0))
+
+    def __getattr__(self, name: str):
+        return getattr(self._base, name)
+
+    def getlength(
+        self,
+        text,
+        mode: str = "",
+        direction=None,
+        features=None,
+        language=None,
+    ) -> float:
+        if not self._cache.should_cache(text):
+            return self._base.getlength(text, mode, direction, features, language)
+        feat_key = tuple(features) if features is not None else None
+        key = (self._font_key, text, mode, direction, feat_key, language)
+        cached = self._cache.get_length(key)
+        if cached is not None:
+            return cached
+        val = self._base.getlength(text, mode, direction, features, language)
+        self._cache.put_length(key, val)
+        return val
+
+    def getbbox(
+        self,
+        text,
+        mode: str = "",
+        direction=None,
+        features=None,
+        language=None,
+        stroke_width: float = 0,
+        anchor=None,
+    ):
+        if not self._cache.should_cache(text):
+            return self._base.getbbox(
+                text, mode, direction, features, language, stroke_width, anchor
+            )
+        feat_key = tuple(features) if features is not None else None
+        key = (self._font_key, text, mode, direction, feat_key, language, stroke_width, anchor)
+        cached = self._cache.get_bbox(key)
+        if cached is not None:
+            return cached
+        val = self._base.getbbox(
+            text, mode, direction, features, language, stroke_width, anchor
+        )
+        self._cache.put_bbox(key, val)
+        return val
+
+    def getmask2(
+        self,
+        text,
+        mode: str = "",
+        direction=None,
+        features=None,
+        language=None,
+        stroke_width: float = 0,
+        anchor=None,
+        ink: int = 0,
+        start=None,
+        *args,
+        **kwargs,
+    ):
+        if (
+            mode == "RGBA"
+            or args
+            or (kwargs and not set(kwargs.keys()).issubset({"stroke_filled"}))
+            or not self._cache.should_cache(text)
+        ):
+            return self._base.getmask2(
+                text, mode, direction, features, language, stroke_width, anchor, ink, start, *args, **kwargs
+            )
+        feat_key = tuple(features) if features is not None else None
+        stroke_filled = bool(kwargs.get("stroke_filled", False))
+        start_key = (0, 0) if start is None else tuple(start)
+        key = (
+            self._font_key,
+            text,
+            mode,
+            direction,
+            feat_key,
+            language,
+            stroke_width,
+            stroke_filled,
+            anchor,
+            start_key,
+        )
+        cached = self._cache.get_mask(key)
+        if cached is not None:
+            return cached
+        mask, offset = self._base.getmask2(
+            text, mode, direction, features, language, stroke_width, anchor, ink, start, *args, **kwargs
+        )
+        self._cache.put_mask(key, mask, offset)
+        return mask, offset
+
+
+class FontKit:
+    """启动时一次性加载并缓存全部字号，并内置有界短文字字形缓存。"""
+
+    def __init__(self, font_path: Optional[str] = None, *, enable_glyph_cache: bool = True):
         chosen = None
         if font_path and Path(font_path).is_file():
             chosen = font_path
@@ -118,9 +341,12 @@ class FontKit:
                     chosen = cand
                     break
         self.path = chosen
-        self._cache: dict[int, ImageFont.FreeTypeFont] = {}
+        self.glyph_cache = _GlyphCache()
+        self._enable_glyph_cache = bool(enable_glyph_cache)
+        self._raw_cache: dict[int, Any] = {}
+        self._cache: dict[int, Any] = {}
         for sz in (12, 13, 14, 15, 16, 18, 20, 22, 26, 28):
-            self._cache[sz] = self._load(sz)
+            self._load_pair(sz)
 
     def _load(self, size: int):
         if self.path:
@@ -130,10 +356,18 @@ class FontKit:
                 pass
         return ImageFont.load_default()
 
-    def get(self, size: int):
-        if size not in self._cache:
-            self._cache[size] = self._load(size)
-        return self._cache[size]
+    def _load_pair(self, size: int) -> None:
+        raw = self._load(size)
+        self._raw_cache[size] = raw
+        if self._enable_glyph_cache and hasattr(raw, "getmask2") and hasattr(raw, "getlength"):
+            self._cache[size] = _CachedFont(raw, self.glyph_cache)
+        else:
+            self._cache[size] = raw
+
+    def get(self, size: int, *, cache: bool = True):
+        if size not in self._raw_cache:
+            self._load_pair(size)
+        return self._cache[size] if cache else self._raw_cache[size]
 
 
 def _truncate(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
@@ -880,7 +1114,7 @@ class ModernRenderer:
         _draw_voice_waves(draw, 32, 242, active=(state.voice_state == "online"), t=now, color=EMERALD if hi else CHESTNUT)
 
         clean_ticker = state.voice_ticker.lstrip("🎙 ").strip()
-        f_tick = self.fonts.get(15)
+        f_tick = self.fonts.get(15, cache=(not hi and len(clean_ticker) <= 24))
         txt_col = EMERALD_DARK if hi else INK_MID
         clip_x, clip_y, clip_w, clip_h = 54, 226, 492, 32
         full_w = float(draw.textlength(clean_ticker, font=f_tick))
@@ -941,7 +1175,7 @@ class ModernRenderer:
             and clean_main.startswith("播报：")
         )
 
-        f_body = self.fonts.get(18)
+        f_body = self.fonts.get(18, cache=False)
         body_max_w = (mx2 - mx1) - 48
         max_main_lines = 4 if show_extra_tool else 7
         main_lines = _wrap_text(draw, clean_main, f_body, body_max_w, max_lines=max_main_lines)
@@ -955,7 +1189,7 @@ class ModernRenderer:
             box_y1 = max(ty + 8, my1 + 196)
             box_y2 = my1 + 266
             draw.rounded_rectangle((mx1 + 20, box_y1, mx2 - 20, box_y2), radius=12, fill=SURFACE_ALT, outline=BORDER, width=1)
-            f_sub = self.fonts.get(13)
+            f_sub = self.fonts.get(13, cache=False)
             sub_lines = _wrap_text(draw, f"台账明细：{tool_detail}", f_sub, body_max_w - 12, max_lines=3)
             sy = box_y1 + 8
             for sln in sub_lines:
@@ -1233,7 +1467,8 @@ class ModernRenderer:
                 else:
                     cust = "入门店现货" if draft["kind"] == "pickup" else "散客"
             avail_cust_w = max(36, vw - w_pill - 34 - jev_w)
-            draw.text((vx + 22 + w_pill, vy + 19), _truncate(draw, cust, self.fonts.get(13), avail_cust_w), font=self.fonts.get(13), fill=SKY_DARK if (not multi_party and draft.get("region")) else INK_SUB)
+            f_cust = self.fonts.get(13, cache=False)
+            draw.text((vx + 22 + w_pill, vy + 19), _truncate(draw, cust, f_cust, avail_cust_w), font=f_cust, fill=SKY_DARK if (not multi_party and draft.get("region")) else INK_SUB)
             draw.line((vx + 14, vy + 50, vx + vw - 14, vy + 50), fill=BORDER, width=1)
 
             # 一页多笔自动排版：每条强制显示 1-based 编号（方便 O5 语音按“第几条”精准修正）；>4 条支持手势滑动 + 右侧滚动条
@@ -1263,8 +1498,9 @@ class ModernRenderer:
                 ln_cust = str(ln.get("customer") or "").strip()
                 ln_party = f"{ln_reg}·{ln_cust}" if (ln_reg and ln_cust) else (ln_reg or ln_cust)
                 if multi_party and ln_party:
-                    c_lbl = _truncate(draw, ln_party, self.fonts.get(11), 86 if is_dup else 96)
-                    px += _draw_pill(draw, px, ly + (0 if compact else 1), c_lbl, self.fonts.get(11), bg=SKY_SOFT, fg=SKY_DARK, pad_x=5, h=19) + 4
+                    f_party = self.fonts.get(11, cache=False)
+                    c_lbl = _truncate(draw, ln_party, f_party, 86 if is_dup else 96)
+                    px += _draw_pill(draw, px, ly + (0 if compact else 1), c_lbl, f_party, bg=SKY_SOFT, fg=SKY_DARK, pad_x=5, h=19) + 4
                 elif (not multi_party) and ln_reg and len(lines_all) == 1:
                     r_lbl = _truncate(draw, ln_reg, self.fonts.get(11), 60)
                     px += _draw_pill(draw, px, ly + (0 if compact else 1), r_lbl, self.fonts.get(11), bg=SKY_SOFT, fg=SKY_DARK, pad_x=5, h=19) + 4
@@ -1649,8 +1885,9 @@ class ModernRenderer:
             _draw_pill(draw, 240, 210, "超3分钟 · 请换新口令", self.fonts.get(12), bg=ROSE_SOFT, fg=ROSE, pad_x=8, h=22)
         else:
             draw.rounded_rectangle((240, 150, 398, 204), radius=12, fill=CHESTNUT_SOFT, outline=CHESTNUT, width=1)
-            pw = draw.textlength(pin_fmt, font=self.fonts.get(28))
-            draw.text((240 + (158 - pw) / 2, 162), pin_fmt, font=self.fonts.get(28), fill=CHESTNUT)
+            f_pin = self.fonts.get(28, cache=False)
+            pw = draw.textlength(pin_fmt, font=f_pin)
+            draw.text((240 + (158 - pw) / 2, 162), pin_fmt, font=f_pin, fill=CHESTNUT)
             mm, ss = divmod(rem_sec, 60)
             low_t = rem_sec <= 30
             _draw_pill(
@@ -1674,7 +1911,8 @@ class ModernRenderer:
         url_txt = str(ws.get("url") or "")
         draw.rounded_rectangle((32, 342, 398, 396), radius=12, fill=SURFACE_ALT, outline=BORDER, width=1)
         draw.text((44, 349), "局域网访问地址（同 Wi-Fi）", font=self.fonts.get(12), fill=INK_SUB)
-        draw.text((44, 369), _truncate(draw, url_txt, self.fonts.get(16), 342), font=self.fonts.get(16), fill=SKY_DARK)
+        f_url = self.fonts.get(16, cache=False)
+        draw.text((44, 369), _truncate(draw, url_txt, f_url, 342), font=f_url, fill=SKY_DARK)
         draw.text((34, 412), "支持导出对账 CSV · 门店位置设置 · 一键重置演示库", font=self.fonts.get(13), fill=INK_SUB)
 
     def _render_location(self, draw: ImageDraw.ImageDraw, state: PineaKeeperState) -> None:

@@ -24,11 +24,13 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -118,13 +120,47 @@ class ClarificationNeeded(StallOpError):
     """信息不足（如报「袋」未说每袋多少斤），需向店长追问后再建草稿。"""
 
 
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_CACHE: dict[str, tuple[tuple[int, int, int, int], dict]] = {}
+_CATALOG_CACHE_MAX = 16
+_CHESTNUT_SCHEMA_VERSION = 20261228
+_SQL_WS = " ' ' || char(9) || char(10) || char(13) "
+
+
+def invalidate_catalog_cache(path: Optional[Path] = None) -> None:
+    """清除商品词典内存缓存（保存或测试覆盖配置文件后调用）。"""
+    with _CATALOG_CACHE_LOCK:
+        if path is None:
+            _CATALOG_CACHE.clear()
+        else:
+            _CATALOG_CACHE.pop(str(Path(path).resolve()), None)
+
+
 def load_catalog(path: Optional[Path] = None) -> dict:
     cfg_path = Path(path) if path else CATALOG_PATH
+    resolved = str(cfg_path.resolve())
+    st = cfg_path.stat()
+    fp = (int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+    with _CATALOG_CACHE_LOCK:
+        hit = _CATALOG_CACHE.get(resolved)
+        if hit is not None and hit[0] == fp:
+            return copy.deepcopy(hit[1])
     data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    return dict(data["catalog"])
+    parsed = dict(data["catalog"])
+    with _CATALOG_CACHE_LOCK:
+        if len(_CATALOG_CACHE) >= _CATALOG_CACHE_MAX and resolved not in _CATALOG_CACHE:
+            _CATALOG_CACHE.pop(next(iter(_CATALOG_CACHE)))
+        _CATALOG_CACHE[resolved] = (fp, copy.deepcopy(parsed))
+    return parsed
 
 
-def ensure_schema(conn: sqlite3.Connection) -> None:
+def ensure_schema(conn: sqlite3.Connection, *, force: bool = False) -> None:
+    if not force:
+        try:
+            if int(conn.execute("PRAGMA user_version").fetchone()[0]) == _CHESTNUT_SCHEMA_VERSION:
+                return
+        except sqlite3.Error:
+            pass
     conn.executescript(_SCHEMA)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(stall_drafts)").fetchall()}
     if "restock" not in cols:
@@ -154,6 +190,13 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE stall_draft_lines ADD COLUMN region TEXT")
     if "duplicate_hint" not in dlcols:
         conn.execute("ALTER TABLE stall_draft_lines ADD COLUMN duplicate_hint TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stall_drafts_state ON stall_drafts(state, expires_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stall_draft_lines_draft_no ON stall_draft_lines(draft_id, line_no)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stall_stock_var ON stall_stock_ledger(variety_name, grade, base_unit)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stall_ledger_date_move ON stall_stock_ledger(biz_date DESC, move_id DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stall_ledger_region ON stall_stock_ledger(region)")
+    conn.execute(f"PRAGMA user_version = {_CHESTNUT_SCHEMA_VERSION}")
+    conn.commit()
 
 
 def _open_conn(db_path: Path) -> sqlite3.Connection:
@@ -525,14 +568,49 @@ def _annotate_today_duplicates(
     kind: str,
 ) -> list[str]:
     """逐行比对当日已确认流水，标记疑似今日重复的条目并返回可读提醒列表（支持一页多笔中部分重复）。"""
-    existing = conn.execute(
-        """SELECT move_id, variety_name, grade, base_unit, delta_base_qty, amount_cents,
-                  customer, COALESCE(region, '') AS region, created_at
-           FROM stall_stock_ledger
-           WHERE biz_date=? AND kind=?
-           ORDER BY move_id DESC""",
-        (biz_date, kind),
-    ).fetchall()
+    if not normalized_lines:
+        return []
+    distinct_keys: list[tuple[str, str, str, str]] = []
+    seen_keys: set[tuple[str, str, str, str]] = set()
+    for ln in normalized_lines:
+        k = (
+            str(ln.get("variety_name") or "").strip(),
+            str(ln.get("grade") or "").strip(),
+            str(ln.get("base_unit") or "").strip(),
+            str(ln.get("customer") or "").strip(),
+        )
+        if k not in seen_keys:
+            seen_keys.add(k)
+            distinct_keys.append(k)
+
+    # 先在 SQLite 侧按规范化四元组缩小候选集，再在 Python 侧沿用完整地区/容差/单内查重规则。
+    ws = _SQL_WS
+    key_cond = (
+        f"(TRIM(COALESCE(variety_name, ''), {ws})=? "
+        f"AND TRIM(COALESCE(grade, ''), {ws})=? "
+        f"AND TRIM(COALESCE(base_unit, ''), {ws})=? "
+        f"AND TRIM(COALESCE(customer, ''), {ws})=?)"
+    )
+    existing: list[Any] = []
+    chunk_size = 40
+    for start in range(0, len(distinct_keys), chunk_size):
+        chunk = distinct_keys[start : start + chunk_size]
+        or_clause = " OR ".join(key_cond for _ in chunk)
+        params: list[Any] = [biz_date, kind]
+        for k in chunk:
+            params.extend(k)
+        existing.extend(
+            conn.execute(
+                f"""SELECT move_id, variety_name, grade, base_unit, delta_base_qty, amount_cents,
+                           customer, COALESCE(region, '') AS region, created_at
+                    FROM stall_stock_ledger
+                    WHERE biz_date=? AND kind=? AND ({or_clause})
+                    ORDER BY move_id DESC""",
+                params,
+            ).fetchall()
+        )
+    if len(distinct_keys) > chunk_size and len(existing) > 1:
+        existing.sort(key=lambda item: int(item["move_id"]), reverse=True)
     # 单内按交易要素归组，再沿用流水匹配规则。只标记第二次及后续出现的行。
     seen = {}
     by_item = {}
@@ -777,17 +855,7 @@ def get_draft(db_path: Path, draft_id: int) -> dict:
         return _read_draft(conn, draft_id)
 
 
-def _read_draft(conn, draft_id):
-    """Read header and details within the caller's snapshot."""
-    row = conn.execute("SELECT * FROM stall_drafts WHERE draft_id=?", (int(draft_id),)).fetchone()
-    if row is None:
-        raise StallOpError(f"草稿 #{draft_id} 不存在")
-    lines = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM stall_draft_lines WHERE draft_id=? ORDER BY line_no", (int(draft_id),)
-        ).fetchall()
-    ]
+def _format_draft_dict(row, lines: list[dict]) -> dict:
     d = dict(row)
     d.pop("request_data", None)
     d.pop("request_key", None)
@@ -805,6 +873,20 @@ def _read_draft(conn, draft_id):
     return d
 
 
+def _read_draft(conn, draft_id):
+    """Read header and details within the caller's snapshot."""
+    row = conn.execute("SELECT * FROM stall_drafts WHERE draft_id=?", (int(draft_id),)).fetchone()
+    if row is None:
+        raise StallOpError(f"草稿 #{draft_id} 不存在")
+    lines = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM stall_draft_lines WHERE draft_id=? ORDER BY line_no", (int(draft_id),)
+        ).fetchall()
+    ]
+    return _format_draft_dict(row, lines)
+
+
 def list_pending_drafts(db_path: Path, *, now_fn: Optional[Callable[[], datetime]] = None) -> list[dict]:
     now = now_fn() if now_fn else datetime.now(SHANGHAI)
     with closing(_open_conn(db_path)) as conn:
@@ -812,14 +894,35 @@ def list_pending_drafts(db_path: Path, *, now_fn: Optional[Callable[[], datetime
         conn.execute("BEGIN IMMEDIATE")
         try:
             rows = conn.execute(
-                "SELECT draft_id, expires_at FROM stall_drafts WHERE state='pending' ORDER BY draft_id DESC"
+                "SELECT * FROM stall_drafts WHERE state='pending' ORDER BY draft_id DESC"
             ).fetchall()
-            active = []
+            expired_ids: list[int] = []
+            active_rows = []
             for row in rows:
                 if now > datetime.fromisoformat(row["expires_at"]):
-                    conn.execute("UPDATE stall_drafts SET state='expired' WHERE draft_id=?", (row["draft_id"],))
+                    expired_ids.append(int(row["draft_id"]))
                 else:
-                    active.append(_read_draft(conn, row["draft_id"]))
+                    active_rows.append(row)
+            if expired_ids:
+                ph = ",".join("?" for _ in expired_ids)
+                conn.execute(f"UPDATE stall_drafts SET state='expired' WHERE draft_id IN ({ph})", expired_ids)
+            active: list[dict] = []
+            if active_rows:
+                active_ids = [int(r["draft_id"]) for r in active_rows]
+                lines_by_draft: dict[int, list[dict]] = {did: [] for did in active_ids}
+                chunk_size = 200
+                for start in range(0, len(active_ids), chunk_size):
+                    chunk = active_ids[start : start + chunk_size]
+                    ph = ",".join("?" for _ in chunk)
+                    for lr in conn.execute(
+                        f"SELECT * FROM stall_draft_lines WHERE draft_id IN ({ph}) ORDER BY draft_id, line_no",
+                        chunk,
+                    ).fetchall():
+                        lines_by_draft[int(lr["draft_id"])].append(dict(lr))
+                active = [
+                    _format_draft_dict(r, lines_by_draft.get(int(r["draft_id"]), []))
+                    for r in active_rows
+                ]
             conn.commit()
             return active
         except Exception:
@@ -834,6 +937,7 @@ def confirm_draft(
     version: Optional[int] = None,
     confirmed_by: str = "voice_2step",
     allow_duplicates: bool = False,
+    include_stock_summary: bool = True,
     now_fn: Optional[Callable[[], datetime]] = None,
 ) -> dict:
     """两阶段强确认（语音二次确认、触屏确认或受控网页端确认通用）：单事务写正式台账与库存并处理 2A 欠库提醒。"""
@@ -930,6 +1034,8 @@ def confirm_draft(
                 except Exception:
                     weather_tag = ""
 
+            sale_keys: list[tuple[str, str, str]] = []
+            sale_keys_seen: set[tuple[str, str, str]] = set()
             for ln in lines:
                 grade = ln["grade"] or ""
                 bag_color = ln["bag_color"] or ""
@@ -955,21 +1061,11 @@ def confirm_draft(
                     ),
                 )
 
-                # 2A 策略：销售允许入账，但若该品种当前结存 < 0，记录明确欠库补录提醒
                 if row["kind"] == "sale":
-                    bal = conn.execute(
-                        """SELECT COALESCE(SUM(delta_base_qty), 0) FROM stall_stock_ledger
-                           WHERE variety_name=? AND grade=? AND base_unit=?""",
-                        (ln["variety_name"], grade, ln["base_unit"]),
-                    ).fetchone()[0]
-                    if float(bal) < 0:
-                        shortages[(ln["variety_name"], grade, ln["base_unit"])] = {
-                            "variety_name": ln["variety_name"],
-                            "grade": grade or None,
-                            "balance": round(float(bal), 3),
-                            "base_unit": ln["base_unit"],
-                            "need_pickup": round(abs(float(bal)), 3),
-                        }
+                    skey = (ln["variety_name"], grade, ln["base_unit"])
+                    if skey not in sale_keys_seen:
+                        sale_keys_seen.add(skey)
+                        sale_keys.append(skey)
 
                     # 同步写入旧 ledger 正式销售行，保证原有 /tools/ledger 销售额统计完全一致
                     if has_legacy_ledger:
@@ -1020,6 +1116,24 @@ def confirm_draft(
                             ),
                         )
 
+            # 2A 策略：销售允许入账；按去重后的 (品种, 规格, 单位) 批量核对最终结存，避免同单多行重复汇总
+            if sale_keys:
+                for skey in sale_keys:
+                    bal = conn.execute(
+                        """SELECT COALESCE(SUM(delta_base_qty), 0) FROM stall_stock_ledger
+                           WHERE variety_name=? AND grade=? AND base_unit=?""",
+                        skey,
+                    ).fetchone()[0]
+                    if float(bal) < 0:
+                        v_nm, g_nm, u_nm = skey
+                        shortages[skey] = {
+                            "variety_name": v_nm,
+                            "grade": g_nm or None,
+                            "balance": round(float(bal), 3),
+                            "base_unit": u_nm,
+                            "need_pickup": round(abs(float(bal)), 3),
+                        }
+
             conn.execute(
                 """UPDATE stall_drafts
                    SET state='confirmed', version=version+1, confirmed_by=?, confirmed_at=?
@@ -1032,11 +1146,13 @@ def confirm_draft(
             conn.rollback()
             raise
 
-    # 库存预览失败不改变已经提交的回执。
-    try:
-        stock_items = query_stock_summary(db_path)["items"]
-    except (sqlite3.Error, OSError, yaml.YAMLError, KeyError, ValueError):
-        stock_items = None
+    # 库存预览按需加载，避免触屏/语音确认链路在提交后再做一次全量库存汇总。
+    stock_items = None
+    if include_stock_summary:
+        try:
+            stock_items = query_stock_summary(db_path)["items"]
+        except (sqlite3.Error, OSError, yaml.YAMLError, KeyError, ValueError):
+            stock_items = None
     return {
         "ok": True,
         "idempotent": False,
@@ -1703,6 +1819,7 @@ def save_catalog(new_catalog: dict, path: Optional[Path] = None) -> dict:
     )
     tmp.write_text(content, encoding="utf-8")
     tmp.replace(cfg_path)
+    invalidate_catalog_cache(cfg_path)
     return cleaned
 
 
@@ -1754,11 +1871,11 @@ def query_stock_summary(
     catalog: Optional[dict] = None,
 ) -> dict:
     """按 (品种, 规格, 基准单位) 查询门店实时库存结存、今日取货量、今日销量与 2A 欠库提醒。"""
-    cat = catalog or load_catalog()
     day = biz_date or datetime.now(SHANGHAI).date().isoformat()
     filter_name = None
     filter_grade = None
     if variety_query and str(variety_query).strip():
+        cat = catalog or load_catalog()
         norm = normalize_variety(variety_query, catalog=cat)
         filter_name = norm["variety_name"]
         filter_grade = norm["grade"]

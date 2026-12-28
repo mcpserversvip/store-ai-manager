@@ -578,6 +578,8 @@ class PineaKeeperState:
         # 外部动作回调（由 board/pineakeeper.py 挂载实际硬件/业务执行函数）
         self.callbacks: dict[str, Callable] = {}
         self._lock = threading.RLock()
+        self._metrics_epoch: int = 0
+        self._metrics_published_epoch: int = 0
 
     def now_dt(self) -> datetime:
         return self._now_fn()
@@ -585,14 +587,21 @@ class PineaKeeperState:
     def refresh_metrics(self, *, force: bool = True) -> dict:
         with self._lock:
             day = self.now_dt().date().isoformat()
-            sig = (day, _db_file_signature(self.db_path))
+            db_path = self.db_path
+            sig = (day, _db_file_signature(db_path))
             if not force and self._metrics_sig == sig:
                 return dict(self.metrics)
-            new_m = read_dashboard_metrics(self.db_path, biz_date=day)
-            if new_m != self.metrics:
-                self._metrics_rev += 1
-            self.metrics = new_m
-            self._metrics_sig = sig
+            self._metrics_epoch += 1
+            req_epoch = self._metrics_epoch
+        new_m = read_dashboard_metrics(db_path, biz_date=day)
+        with self._lock:
+            if req_epoch >= self._metrics_published_epoch:
+                self._metrics_published_epoch = req_epoch
+                if new_m != self.metrics:
+                    self._metrics_rev += 1
+                self.metrics = new_m
+                if req_epoch == self._metrics_epoch:
+                    self._metrics_sig = sig
             return dict(self.metrics)
 
     def refresh_weather_cache(self) -> dict:
@@ -2300,6 +2309,7 @@ class PineaKeeperState:
                     version=draft["version"],
                     confirmed_by="touch",
                     allow_duplicates=bool(draft.get("has_duplicates")),
+                    include_stock_summary=False,
                     now_fn=self._now_fn,
                 )
             except chestnut_ops.StallOpError as exc:

@@ -478,6 +478,65 @@ class WebAuthManager:
 
 
 # ── 数据查询辅助函数（复用同一持久化 SQLite）─────────────────────
+_LEDGER_OPTIONS_LOCK = threading.Lock()
+_LEDGER_OPTIONS_CACHE: dict[str, tuple[tuple[int, int, int, int, int, int], list[str], list[str]]] = {}
+_LEDGER_OPTIONS_MAX = 16
+
+
+def _web_db_signature(db_path: Path) -> tuple[int, int, int, int, int, int]:
+    p = Path(db_path)
+    try:
+        st = p.stat()
+        d1, i1, m1, s1 = int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return (0, 0, 0, 0, 0, 0)
+    wal = p.with_name(p.name + "-wal")
+    try:
+        wst = wal.stat()
+        m2, s2 = int(wst.st_mtime_ns), int(wst.st_size)
+    except OSError:
+        m2, s2 = 0, 0
+    return (d1, i1, m1, s1, m2, s2)
+
+
+def _invalidate_ledger_options_cache(db_path: Optional[Path] = None) -> None:
+    with _LEDGER_OPTIONS_LOCK:
+        if db_path is None:
+            _LEDGER_OPTIONS_CACHE.clear()
+        else:
+            _LEDGER_OPTIONS_CACHE.pop(str(Path(db_path).resolve()), None)
+
+
+def query_ledger_filter_options(db_path: Path) -> tuple[list[str], list[str]]:
+    """按数据库文件签名缓存网页流水筛选项（品种与地区列表），避免每次翻页全表去重。"""
+    resolved = str(Path(db_path).resolve())
+    sig = _web_db_signature(db_path)
+    with _LEDGER_OPTIONS_LOCK:
+        hit = _LEDGER_OPTIONS_CACHE.get(resolved)
+        if hit is not None and hit[0] == sig and sig != (0, 0, 0, 0, 0, 0):
+            return list(hit[1]), list(hit[2])
+    with closing(_open_ro_conn(db_path)) as conn:
+        v_list = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT variety_name FROM stall_stock_ledger WHERE variety_name <> '' ORDER BY variety_name"
+            ).fetchall()
+        ]
+        r_list = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT region FROM stall_stock_ledger WHERE region <> '' ORDER BY region"
+            ).fetchall()
+        ]
+    after_sig = _web_db_signature(db_path)
+    if after_sig == sig and sig != (0, 0, 0, 0, 0, 0):
+        with _LEDGER_OPTIONS_LOCK:
+            if len(_LEDGER_OPTIONS_CACHE) >= _LEDGER_OPTIONS_MAX and resolved not in _LEDGER_OPTIONS_CACHE:
+                _LEDGER_OPTIONS_CACHE.pop(next(iter(_LEDGER_OPTIONS_CACHE)))
+            _LEDGER_OPTIONS_CACHE[resolved] = (sig, list(v_list), list(r_list))
+    return v_list, r_list
+
+
 def _open_ro_conn(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(Path(db_path), timeout=10)
     conn.row_factory = sqlite3.Row
@@ -500,54 +559,59 @@ def _ledger_batches(
     offset: int = 0,
     totals: Optional[dict] = None,
 ):
-    sql = """
-        SELECT move_id, draft_id, line_no, biz_date, kind, variety_name, grade,
-               bag_color, delta_base_qty, base_unit, pack_desc, amount_cents,
-               customer, COALESCE(region, '') AS region, confirmed_by,
-               COALESCE(weather_summary, '') AS weather_summary, created_at
-        FROM stall_stock_ledger
-        WHERE 1=1
-    """
+    where_sql = " WHERE 1=1"
     params: list[Any] = []
     if date_from or date_to:
         if date_from:
-            sql += " AND biz_date >= ?"
+            where_sql += " AND biz_date >= ?"
             params.append(date_from)
         if date_to:
-            sql += " AND biz_date <= ?"
+            where_sql += " AND biz_date <= ?"
             params.append(date_to)
     elif biz_date:
-        sql += " AND biz_date = ?"
+        where_sql += " AND biz_date = ?"
         params.append(biz_date)
     if kind in ("sale", "pickup"):
-        sql += " AND kind = ?"
+        where_sql += " AND kind = ?"
         params.append(kind)
     if variety and variety.strip():
-        sql += " AND variety_name = ?"
+        where_sql += " AND variety_name = ?"
         params.append(variety.strip())
     if grade is not None and str(grade).strip() != "":
         g_val = str(grade).strip()
         if g_val == "__NONE__":
-            sql += " AND COALESCE(grade, '') = ''"
+            where_sql += " AND COALESCE(grade, '') = ''"
         else:
-            sql += " AND grade = ?"
+            where_sql += " AND grade = ?"
             params.append(g_val)
     if region is not None and str(region).strip() != "":
         r_val = str(region).strip()
         if r_val == "__NONE__":
-            sql += " AND COALESCE(region, '') = ''"
+            where_sql += " AND COALESCE(region, '') = ''"
         else:
-            sql += " AND COALESCE(region, '') = ?"
+            where_sql += " AND region = ?"
             params.append(r_val)
     if q and q.strip():
         like = f"%{q.strip()}%"
-        sql += " AND (variety_name LIKE ? OR COALESCE(customer,'') LIKE ? OR COALESCE(region,'') LIKE ? OR COALESCE(grade,'') LIKE ? OR COALESCE(bag_color,'') LIKE ? OR COALESCE(weather_summary,'') LIKE ?)"
+        where_sql += " AND (variety_name LIKE ? OR COALESCE(customer,'') LIKE ? OR COALESCE(region,'') LIKE ? OR COALESCE(grade,'') LIKE ? OR COALESCE(bag_color,'') LIKE ? OR COALESCE(weather_summary,'') LIKE ?)"
         params.extend([like, like, like, like, like, like])
+    sql = (
+        "SELECT move_id, draft_id, line_no, biz_date, kind, variety_name, grade,"
+        " bag_color, delta_base_qty, base_unit, pack_desc, amount_cents,"
+        " customer, COALESCE(region, '') AS region, confirmed_by,"
+        " COALESCE(weather_summary, '') AS weather_summary, created_at"
+        " FROM stall_stock_ledger"
+        + where_sql
+    )
     with closing(_open_ro_conn(db_path)) as conn:
         conn.execute("BEGIN")
         if totals is not None:
-            row = conn.execute(f"""SELECT COUNT(*), COALESCE(SUM(
-                CASE WHEN kind='sale' THEN amount_cents ELSE 0 END),0) FROM ({sql})""", params).fetchone()
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind='sale' THEN amount_cents ELSE 0 END), 0)"
+                " FROM stall_stock_ledger"
+                + where_sql,
+                params,
+            ).fetchone()
             totals.update(count=row[0], sales_cents=row[1])
         sql += " ORDER BY biz_date DESC, move_id DESC"
         if limit is not None:
@@ -687,8 +751,15 @@ def query_overview(
     device_status: Optional[dict] = None,
 ) -> dict:
     day = biz_date or datetime.now(SHANGHAI).date().isoformat()
-    cat = chestnut_ops.load_catalog(catalog_path)
-    stock = chestnut_ops.query_stock_summary(db_path, biz_date=day, catalog=cat)
+    stock = chestnut_ops.query_stock_summary(db_path, biz_date=day)
+    today_pickup_jin = round(
+        sum(float(it.get("today_pickup") or 0.0) for it in stock["items"] if it.get("base_unit") == "斤"),
+        3,
+    )
+    today_sold_jin = round(
+        sum(float(it.get("today_sold") or 0.0) for it in stock["items"] if it.get("base_unit") == "斤"),
+        3,
+    )
 
     with closing(_open_ro_conn(db_path)) as conn:
         tables = {
@@ -698,14 +769,6 @@ def query_overview(
         from src import store_tools
         sales_row = store_tools.sales_metrics(conn, day)
         pending_count = sum(store_tools.pending_counts(conn, day))
-        pickup_row = conn.execute(
-            "SELECT COALESCE(SUM(delta_base_qty),0) AS qty FROM stall_stock_ledger WHERE kind='pickup' AND biz_date=? AND base_unit='斤'",
-            (day,),
-        ).fetchone()
-        sold_row = conn.execute(
-            "SELECT COALESCE(SUM(-delta_base_qty),0) AS qty FROM stall_stock_ledger WHERE kind='sale' AND biz_date=? AND base_unit='斤'",
-            (day,),
-        ).fetchone()
         clocked_in = 0
         if "attendance" in tables:
             r = conn.execute(
@@ -730,8 +793,8 @@ def query_overview(
         "fill_light": dev.get("fill_light") or {"available": False, "mode": "off"},
         "confirmed_sales_yuan": round(int(sales_row["cents"] or 0) / 100.0, 2),
         "confirmed_sale_orders": int(sales_row["cnt"] or 0),
-        "today_pickup_jin": round(float(pickup_row["qty"] or 0.0), 3),
-        "today_sold_jin": round(float(sold_row["qty"] or 0.0), 3),
+        "today_pickup_jin": today_pickup_jin,
+        "today_sold_jin": today_sold_jin,
         "pending_count": pending_count,
         "clocked_in": clocked_in,
         "last_patrol": last_patrol,
@@ -2709,19 +2772,7 @@ def make_web_console_server(
                     region=region,
                     q=q,
                 )
-                with closing(_open_ro_conn(db_path)) as conn:
-                    v_list = [
-                        str(r[0])
-                        for r in conn.execute(
-                            "SELECT DISTINCT variety_name FROM stall_stock_ledger WHERE COALESCE(variety_name,'')<>'' ORDER BY variety_name"
-                        ).fetchall()
-                    ]
-                    r_list = [
-                        str(r[0])
-                        for r in conn.execute(
-                            "SELECT DISTINCT region FROM stall_stock_ledger WHERE COALESCE(region,'')<>'' ORDER BY region"
-                        ).fetchall()
-                    ]
+                v_list, r_list = query_ledger_filter_options(db_path)
                 self._send_json(200, {"ok": True, "rows": rows, "page": page, "totals": totals, "varieties": v_list, "regions": r_list})
                 return
 
@@ -2854,8 +2905,8 @@ def make_web_console_server(
                             break
                         seq, data = mirror_buf.get_jpeg()
                         now_t = time.monotonic()
-                        # 首帧立即推且附带下一个边界，确保 Chrome/Safari 零等待首帧即显示
-                        if data and (seq != last_seq or now_t - last_sent_at >= 0.4):
+                        # 首帧与画面变更立即推，静止画面降低保活重传频率（2s）以节省 Wi-Fi 带宽与 CPU
+                        if data and (seq != last_seq or now_t - last_sent_at >= 2.0):
                             header = (
                                 b"Content-Type: image/jpeg\r\n"
                                 + f"Content-Length: {len(data)}\r\n\r\n".encode("ascii")
@@ -2931,6 +2982,7 @@ def make_web_console_server(
                         res = chestnut_ops.confirm_draft(
                             db_path, draft["draft_id"], version=draft["version"], confirmed_by="web"
                         )
+                        _invalidate_ledger_options_cache(db_path)
                         if res.get("shortages") and not res.get("idempotent"):
                             feishu_notify.push_shortage_alert_async(
                                 db_path, res["shortages"], draft_summary=res["draft"].get("summary", "")
@@ -2964,6 +3016,7 @@ def make_web_console_server(
                         confirmed_by="web",
                         catalog=cat,
                     )
+                    _invalidate_ledger_options_cache(db_path)
                     if res.get("shortages"):
                         feishu_notify.push_shortage_alert_async(
                             db_path, res["shortages"], draft_summary=f"网页新增流水：{res['entry'].get('variety_name', '')}"
@@ -2994,6 +3047,7 @@ def make_web_console_server(
                         weather_summary=body["weather_summary"] if "weather_summary" in body else None,
                         catalog=cat,
                     )
+                    _invalidate_ledger_options_cache(db_path)
                     if on_data_change:
                         on_data_change("ledger_updated")
                     self._send_json(200, res)
@@ -3002,6 +3056,7 @@ def make_web_console_server(
                 if path.startswith("/api/ledger/") and path.endswith("/delete"):
                     mid = int(path.split("/")[3])
                     res = chestnut_ops.delete_ledger_entry(db_path, mid)
+                    _invalidate_ledger_options_cache(db_path)
                     if on_data_change:
                         on_data_change("ledger_updated")
                     self._send_json(200, res)
@@ -3067,6 +3122,7 @@ def make_web_console_server(
                         confirmed_by="web",
                         allow_duplicates=allow_dup is True,
                     )
+                    _invalidate_ledger_options_cache(db_path)
                     if res.get("shortages") and not res.get("idempotent"):
                         feishu_notify.push_shortage_alert_async(
                             db_path, res["shortages"], draft_summary=res["draft"].get("summary", "")
@@ -3230,6 +3286,7 @@ def make_web_console_server(
                         self._send_json(400, {"ok": False, "error": "确认口令不匹配，拒绝清空"})
                         return
                     res = chestnut_ops.reset_demo_data(db_path)
+                    _invalidate_ledger_options_cache(db_path)
                     if on_data_change:
                         on_data_change("demo_reset")
                     self._send_json(200, res)
